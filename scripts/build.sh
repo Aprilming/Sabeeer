@@ -6,7 +6,10 @@ CONFIG="${1:-release}"
 ARCH_MODE="${ARCH_MODE:-host}"          # host | universal | arm64 | x86_64
 APP_VERSION="${APP_VERSION:-}"          # optional override for CFBundleShortVersionString
 BUILD_NUMBER="${BUILD_NUMBER:-}"        # optional override for CFBundleVersion
-CODESIGN_IDENTITY="${CODESIGN_IDENTITY:--}"
+LOCAL_SIGN_IDENTITY="Sabeeer Local Sign"
+LOCAL_SIGN_P12="$ROOT_DIR/Resources/Signing/SabeeerLocalSign.p12"
+LOCAL_SIGN_P12_PASSWORD="sabeeer"
+CODESIGN_IDENTITY="${CODESIGN_IDENTITY:-$LOCAL_SIGN_IDENTITY}"
 
 DIST_DIR="$ROOT_DIR/dist"
 APP_BUNDLE="$DIST_DIR/Sabeeer.app"
@@ -136,22 +139,44 @@ if [[ -n "$BUILD_NUMBER" ]]; then
 fi
 
 SIGN_EXTRA_ARGS=()
-if [[ "$CODESIGN_IDENTITY" != "-" ]]; then
+SIGN_KEYCHAIN_ARGS=()
+SIGN_KEYCHAIN_DIR=""
+SIGN_KEYCHAIN=""
+
+cleanup_signing_keychain() {
+  if [[ -n "$SIGN_KEYCHAIN_DIR" && -d "$SIGN_KEYCHAIN_DIR" ]]; then
+    rm -rf "$SIGN_KEYCHAIN_DIR"
+  fi
+}
+trap cleanup_signing_keychain EXIT
+
+rm -rf "$MERGED_BIN_DIR"
+
+if [[ "$CODESIGN_IDENTITY" == "$LOCAL_SIGN_IDENTITY" ]]; then
+  if [[ ! -f "$LOCAL_SIGN_P12" ]]; then
+    echo "❌ Missing bundled signing certificate: $LOCAL_SIGN_P12" >&2
+    exit 1
+  fi
+  SIGN_KEYCHAIN_DIR="$(mktemp -d)"
+  SIGN_KEYCHAIN="$SIGN_KEYCHAIN_DIR/SabeeerSigning.keychain-db"
+  security create-keychain -p "$LOCAL_SIGN_P12_PASSWORD" "$SIGN_KEYCHAIN"
+  security unlock-keychain -p "$LOCAL_SIGN_P12_PASSWORD" "$SIGN_KEYCHAIN"
+  security import "$LOCAL_SIGN_P12" -k "$SIGN_KEYCHAIN" -P "$LOCAL_SIGN_P12_PASSWORD" -A >/dev/null
+  security set-key-partition-list -S apple-tool:,apple: -s -k "$LOCAL_SIGN_P12_PASSWORD" "$SIGN_KEYCHAIN" >/dev/null 2>&1 || true
+  SIGN_KEYCHAIN_ARGS=(--keychain "$SIGN_KEYCHAIN")
+  echo "==> [4/4] Code signing bundle (self-signed identity: $CODESIGN_IDENTITY)..."
+elif [[ "$CODESIGN_IDENTITY" != "-" ]]; then
   SIGN_EXTRA_ARGS=(--options runtime --timestamp)
-  rm -rf "$MERGED_BIN_DIR"
-
-echo "==> [4/4] Code signing bundle (identity: $CODESIGN_IDENTITY)..."
+  echo "==> [4/4] Code signing bundle (identity: $CODESIGN_IDENTITY)..."
 else
-  rm -rf "$MERGED_BIN_DIR"
-
-echo "==> [4/4] Code signing bundle (ad-hoc)..."
+  echo "==> [4/4] Code signing bundle (ad-hoc)..."
 fi
 
 if [[ -f "$APP_BUNDLE/Contents/Helpers/SabeeerBatteryHelper" ]]; then
-  codesign --force "${SIGN_EXTRA_ARGS[@]}" --sign "$CODESIGN_IDENTITY" "$APP_BUNDLE/Contents/Helpers/SabeeerBatteryHelper"
+  codesign --force "${SIGN_EXTRA_ARGS[@]}" "${SIGN_KEYCHAIN_ARGS[@]}" --sign "$CODESIGN_IDENTITY" "$APP_BUNDLE/Contents/Helpers/SabeeerBatteryHelper"
 fi
-codesign --force "${SIGN_EXTRA_ARGS[@]}" --sign "$CODESIGN_IDENTITY" --entitlements "$ROOT_DIR/Resources/FinderSync.entitlements" "$APPEX_BUNDLE"
-codesign --force "${SIGN_EXTRA_ARGS[@]}" --sign "$CODESIGN_IDENTITY" "$APP_BUNDLE"
+codesign --force "${SIGN_EXTRA_ARGS[@]}" "${SIGN_KEYCHAIN_ARGS[@]}" --sign "$CODESIGN_IDENTITY" --entitlements "$ROOT_DIR/Resources/FinderSync.entitlements" "$APPEX_BUNDLE"
+codesign --force "${SIGN_EXTRA_ARGS[@]}" "${SIGN_KEYCHAIN_ARGS[@]}" --sign "$CODESIGN_IDENTITY" "$APP_BUNDLE"
 
 echo ""
 echo "✅ Build complete: $APP_BUNDLE"

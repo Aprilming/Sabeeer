@@ -97,7 +97,7 @@ git tag v1.0.1 && git push origin v1.0.1
 ./scripts/package-release.sh               # 默认 universal，可用 ARCH_MODE=arm64|x86_64 指定
 ```
 
-> 发布包为 ad-hoc 签名，首次打开若提示"已损坏"，执行 `xattr -cr /Applications/Sabeeer.app` 即可。
+> 发布包使用项目内置自签名证书（`Resources/Signing`）签名，更新后系统权限可保留；首次打开若提示"已损坏"，执行 `xattr -cr /Applications/Sabeeer.app` 即可。
 
 ### 权限说明
 
@@ -116,7 +116,7 @@ git tag v1.0.1 && git push origin v1.0.1
 ├── Package.swift                 # SwiftPM 清单（macOS 13+，零外部依赖）
 ├── Resources/                    # AppIcon、Info.plist 与 FinderSync entitlements
 ├── scripts/
-│   ├── build.sh                  # 一键编译打包并 ad-hoc 签名 Sabeeer.app
+│   ├── build.sh                  # 一键编译打包并用项目内置自签证书签名 Sabeeer.app
 │   └── install.sh                # 安装到 /Applications、注册 Finder 扩展并启动
 └── Sources/
     ├── MacSaberApp/              # 宿主应用入口、菜单栏托盘与主设置窗口
