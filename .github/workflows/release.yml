@@ -1,9 +1,6 @@
-name: Release macOS App
+name: Release macOS App (manual CI fallback)
 
 on:
-  push:
-    tags:
-      - 'v*'
   workflow_dispatch:
     inputs:
       version:
@@ -11,15 +8,6 @@ on:
         required: false
         default: ''
         type: string
-      arch:
-        description: '目标架构'
-        required: false
-        default: 'universal'
-        type: choice
-        options:
-          - universal
-          - arm64
-          - x86_64
       prerelease:
         description: '标记为预发布版本 (Pre-release)'
         required: false
@@ -34,9 +22,13 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  build-and-release:
-    name: Build & Publish Sabeeer (${{ inputs.arch || 'universal' }})
-    runs-on: macos-15
+  build:
+    name: Build Sabeeer (${{ matrix.arch }})
+    runs-on: macos-14
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [arm64, x86_64]
 
     steps:
       - name: Checkout repository
@@ -48,41 +40,25 @@ jobs:
           swift --version
           xcodebuild -version || true
 
-      - name: Resolve release version & tag
+      - name: Resolve release version
         id: meta
         shell: zsh {0}
         run: |
           set -euo pipefail
-          ARCH_MODE="${{ inputs.arch || 'universal' }}"
-
-          if [[ "${{ github.event_name }}" == "push" ]]; then
-            TAG_NAME="${GITHUB_REF_NAME}"
-            APP_VERSION="${TAG_NAME#v}"
-            if [[ "$TAG_NAME" == *-* ]]; then
-              IS_PRERELEASE="true"
-            else
-              IS_PRERELEASE="false"
-            fi
-          else
-            RAW_VER="${{ inputs.version }}"
-            if [[ -z "$RAW_VER" ]]; then
-              RAW_VER="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' Resources/AppInfo.plist)"
-            fi
-            APP_VERSION="${RAW_VER#v}"
-            TAG_NAME="v${APP_VERSION}"
-            IS_PRERELEASE="${{ inputs.prerelease || false }}"
+          RAW_VER="${{ inputs.version }}"
+          if [[ -z "$RAW_VER" ]]; then
+            RAW_VER="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' Resources/AppInfo.plist)"
           fi
-
+          APP_VERSION="${RAW_VER#v}"
+          TAG_NAME="v${APP_VERSION}"
           echo "tag_name=${TAG_NAME}" >> "$GITHUB_OUTPUT"
           echo "app_version=${APP_VERSION}" >> "$GITHUB_OUTPUT"
-          echo "arch_mode=${ARCH_MODE}" >> "$GITHUB_OUTPUT"
-          echo "is_prerelease=${IS_PRERELEASE}" >> "$GITHUB_OUTPUT"
-          echo "Resolved: tag=${TAG_NAME}, version=${APP_VERSION}, arch=${ARCH_MODE}, prerelease=${IS_PRERELEASE}"
+          echo "Resolved: tag=${TAG_NAME}, version=${APP_VERSION}"
 
-      - name: Build & package macOS release artifacts
+      - name: Build & package ${{ matrix.arch }}
         shell: zsh {0}
         env:
-          ARCH_MODE: ${{ steps.meta.outputs.arch_mode }}
+          ARCH_MODE: ${{ matrix.arch }}
           APP_VERSION: ${{ steps.meta.outputs.app_version }}
           BUILD_NUMBER: ${{ github.run_number }}
         run: |
@@ -92,9 +68,44 @@ jobs:
       - name: Upload workflow artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: Sabeeer-${{ steps.meta.outputs.app_version }}-macOS-${{ steps.meta.outputs.arch_mode }}
+          name: Sabeeer-${{ steps.meta.outputs.app_version }}-macOS-${{ matrix.arch }}
           path: dist/release/*
           retention-days: 30
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: macos-14
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release version
+        id: meta
+        shell: zsh {0}
+        run: |
+          set -euo pipefail
+          RAW_VER="${{ inputs.version }}"
+          if [[ -z "$RAW_VER" ]]; then
+            RAW_VER="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' Resources/AppInfo.plist)"
+          fi
+          APP_VERSION="${RAW_VER#v}"
+          TAG_NAME="v${APP_VERSION}"
+          IS_PRERELEASE="false"
+          if [[ "${{ inputs.prerelease || false }}" == "true" || "$APP_VERSION" == *-* ]]; then
+            IS_PRERELEASE="true"
+          fi
+          echo "tag_name=${TAG_NAME}" >> "$GITHUB_OUTPUT"
+          echo "app_version=${APP_VERSION}" >> "$GITHUB_OUTPUT"
+          echo "is_prerelease=${IS_PRERELEASE}" >> "$GITHUB_OUTPUT"
+
+      - name: Download all arch artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist/release
+          pattern: Sabeeer-${{ steps.meta.outputs.app_version }}-macOS-*
+          merge-multiple: true
 
       - name: Publish GitHub Release
         shell: zsh {0}
@@ -102,25 +113,27 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG_NAME: ${{ steps.meta.outputs.tag_name }}
           APP_VERSION: ${{ steps.meta.outputs.app_version }}
-          ARCH_MODE: ${{ steps.meta.outputs.arch_mode }}
           IS_PRERELEASE: ${{ steps.meta.outputs.is_prerelease }}
         run: |
           set -euo pipefail
 
-          case "$ARCH_MODE" in
-            universal) ARCH_DESC="universal（Apple Silicon & Intel 通用包）" ;;
-            arm64)     ARCH_DESC="arm64（Apple Silicon）" ;;
-            x86_64)    ARCH_DESC="x86_64（Intel）" ;;
-            *)         ARCH_DESC="$ARCH_MODE" ;;
-          esac
+          # 合并各架构产物后重新生成统一的校验和文件
+          (
+            cd dist/release
+            rm -f SHA256SUMS.txt
+            shasum -a 256 *.dmg *.zip > SHA256SUMS.txt
+          )
 
           CHECKSUMS="$(cat dist/release/SHA256SUMS.txt)"
           cat > release_notes.md <<EOF
           ## Sabeeer ${TAG_NAME}
 
           - **系统要求**：macOS 13.0 (Ventura) 及以上
-          - **架构支持**：${ARCH_DESC}
-          - **安装方式**：下载下方 \`.dmg\` 拖动 \`Sabeeer.app\` 到 \`Applications\`，或解压 \`.zip\` 后移入 \`/Applications\`。
+          - **架构支持**（按机器芯片选择对应安装包）：
+            - \`arm64\`：Apple Silicon（M1 / M2 / M3 / M4 等）
+            - \`x86_64\`：Intel 芯片
+          - **安装方式**：下载对应架构的 \`.dmg\` 拖动 \`Sabeeer.app\` 到 \`Applications\`，或解压 \`.zip\` 后移入 \`/Applications\`。
+          - **查看本机架构**：终端执行 \`uname -m\`（\`arm64\` 或 \`x86_64\`）。
 
           > **首次打开提示**：由于当前发布包为开源自签名（ad-hoc）构建，如 macOS 提示"已损坏"或"无法验证开发者"，请在终端执行以下命令后即可正常打开：
           > \`\`\`zsh

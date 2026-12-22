@@ -205,12 +205,7 @@ public struct BatteryPopoverView: View {
                     .foregroundStyle(.orange)
                     .lineLimit(2)
             } else {
-                let effective = controller.effectiveUpperLimit
-                let configured = configStore.config.battery.upperLimit
-                let text = (controller.isUsingNativeMCLOnlyForLimit && effective != configured)
-                    ? "\(controller.activeMode.displayTitle) · 实际 \(effective)%"
-                    : controller.activeMode.displayTitle
-                Text(text)
+                Text(statusPillText)
                     .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
@@ -225,7 +220,23 @@ public struct BatteryPopoverView: View {
         )
     }
 
+    private var statusPillText: String {
+        if controller.activeMode == .charging && snap.isExternalConnected && !snap.isCharging && !snap.isFullyCharged {
+            // Never claim "charging" when the hardware says otherwise.
+            return "已接通电源 · 系统未在充电"
+        }
+        let effective = controller.effectiveUpperLimit
+        let configured = configStore.config.battery.upperLimit
+        if controller.isUsingNativeMCLOnlyForLimit && effective != configured {
+            return "\(controller.activeMode.displayTitle) · 实际 \(effective)%"
+        }
+        return controller.activeMode.displayTitle
+    }
+
     private var statusDotColor: Color {
+        if controller.activeMode == .charging && snap.isExternalConnected && !snap.isCharging && !snap.isFullyCharged {
+            return .orange
+        }
         switch controller.activeMode {
         case .holdingAtLimit, .sailingWait: return .green
         case .charging, .toppingUp: return .blue

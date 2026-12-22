@@ -636,7 +636,10 @@ public final class BatteryChargeController: ObservableObject {
                 }
             } else if useNativeMCL && desiredUpperLimit < 100 {
                 let target = nativeMCL.nearestSupportedLimit(for: desiredUpperLimit)
-                if forceApply || lastAppliedNativeLimit != target || !didApplyNativeMCL {
+                // Reconcile against the OS's real MCL state every tick so an external reset
+                // (e.g. macOS reverting to 80%) can never leave the UI and hardware diverging.
+                let osLimitMatches = nativeMCL.currentMCLLimit() == target && nativeMCL.isMCLCurrentlyEnabled()
+                if forceApply || lastAppliedNativeLimit != target || !didApplyNativeMCL || !osLimitMatches {
                     switch nativeMCL.setMCLLimit(target) {
                     case .success(let applied):
                         didApplyNativeMCL = true

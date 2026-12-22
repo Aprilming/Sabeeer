@@ -26,8 +26,9 @@ if [[ -f "$APP_BUNDLE/Contents/Helpers/SabeeerBatteryHelper" ]]; then
 fi
 lipo -info "$APP_BUNDLE/Contents/PlugIns/MacSaberFinderSync.appex/Contents/MacOS/MacSaberFinderSync"
 
-rm -rf "$RELEASE_DIR"
 mkdir -p "$RELEASE_DIR"
+# Only clear this arch's artifacts so arm64 and x86_64 can accumulate in dist/release
+rm -f "$ZIP_PATH" "$DMG_PATH" "$RELEASE_DIR/SHA256SUMS.txt"
 
 echo "==> Creating ZIP archive: $ZIP_PATH"
 ditto -c -k --sequesterRsrc --keepParent "$APP_BUNDLE" "$ZIP_PATH"
@@ -51,7 +52,7 @@ trap - EXIT
 echo "==> Generating SHA256SUMS.txt..."
 (
   cd "$RELEASE_DIR"
-  shasum -a 256 "$(basename "$DMG_PATH")" "$(basename "$ZIP_PATH")" > SHA256SUMS.txt
+  shasum -a 256 *.dmg *.zip > SHA256SUMS.txt
 )
 
 echo ""

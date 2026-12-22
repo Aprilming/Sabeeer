@@ -116,19 +116,46 @@ public final class PowerUIMCLClient {
             return .failure(NSError(domain: "PowerUIMCL", code: -1, userInfo: [NSLocalizedDescriptionKey: "当前系统不支持原生充电上限接口"]))
         }
         let target = nearestSupportedLimit(for: desiredPercent)
-        var err: NSError?
-        let ok = proxy.setMCLLimit(UInt8(min(max(target, 80), 100)), error: &err)
-        if !ok {
-            return .failure(err ?? NSError(domain: "PowerUIMCL", code: -2, userInfo: [NSLocalizedDescriptionKey: "设置系统充电上限失败"]))
+        let clamped = UInt8(min(max(target, 80), 100))
+
+        // NOTE: setMCLLimit alone enables MCL and persists the requested limit.
+        // Calling enableMCL() *after* setMCLLimit() resets the limit back to macOS's
+        // default (80%), which leaves the Mac silently not charging at 80% while the
+        // app believes the limit is e.g. 90%. Only enable first if needed, then set.
+        func writeLimit() -> Error? {
+            var err: NSError?
+            let ok = proxy.setMCLLimit(clamped, error: &err)
+            return ok ? nil : (err ?? NSError(domain: "PowerUIMCL", code: -2, userInfo: [NSLocalizedDescriptionKey: "设置系统充电上限失败"]))
         }
-        if target < 100, obj.responds(to: NSSelectorFromString("enableMCL:")) {
-            var enableErr: NSError?
-            let enabledOK = proxy.enableMCL(&enableErr)
-            if !enabledOK {
-                return .failure(enableErr ?? NSError(
+
+        if let error = writeLimit() {
+            return .failure(error)
+        }
+
+        // Verify the OS actually kept the limit and that MCL is enabled; if not, try enable-then-set.
+        let appliedLimit = currentMCLLimit()
+        let appliedEnabled = isMCLCurrentlyEnabled()
+        if appliedLimit != target || !appliedEnabled {
+            if !appliedEnabled, obj.responds(to: NSSelectorFromString("enableMCL:")) {
+                var enableErr: NSError?
+                if !proxy.enableMCL(&enableErr) {
+                    return .failure(enableErr ?? NSError(
+                        domain: "PowerUIMCL",
+                        code: -4,
+                        userInfo: [NSLocalizedDescriptionKey: "已设置上限 \(target)%，但启用 macOS 原生充电限制失败"]
+                    ))
+                }
+            }
+            if let error = writeLimit() {
+                return .failure(error)
+            }
+            let verifiedLimit = currentMCLLimit()
+            let verifiedEnabled = isMCLCurrentlyEnabled()
+            guard verifiedLimit == target, verifiedEnabled else {
+                return .failure(NSError(
                     domain: "PowerUIMCL",
-                    code: -4,
-                    userInfo: [NSLocalizedDescriptionKey: "已设置上限 \(target)%，但启用 macOS 原生充电限制失败"]
+                    code: -5,
+                    userInfo: [NSLocalizedDescriptionKey: "系统未接受充电上限 \(target)%（当前 \(verifiedLimit.map { "\($0)%" } ?? "未知")）"]
                 ))
             }
         }

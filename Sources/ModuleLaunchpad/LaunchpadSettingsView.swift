@@ -145,7 +145,7 @@ public struct LaunchpadSettingsModalView: View {
             }
             .padding(12)
             .frame(width: 156)
-            .background(Color(nsColor: .underPageBackgroundColor).opacity(0.95))
+            .background(Color(nsColor: .windowBackgroundColor))
 
             Divider()
 

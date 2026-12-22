@@ -1125,12 +1125,14 @@ public struct LaunchpadWidgetLayerView: View {
                         .foregroundStyle(secondaryText)
                         .frame(width: 28, alignment: .leading)
                     WidgetMiniBar(progress: s.cpuUsageFraction, color: cpuColor, trackColor: primaryText.opacity(0.16))
-                        .frame(width: 68, height: 5)
+                        .frame(width: 58, height: 5)
                     Text("\(s.cpuPercent)%")
                         .font(.system(size: 11, weight: .semibold, design: .rounded))
                         .monospacedDigit()
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.75)
                         .foregroundStyle(primaryText)
-                        .frame(width: 34, alignment: .trailing)
+                        .frame(width: 44, alignment: .trailing)
                 }
 
                 HStack(spacing: 6) {
@@ -1139,12 +1141,14 @@ public struct LaunchpadWidgetLayerView: View {
                         .foregroundStyle(secondaryText)
                         .frame(width: 28, alignment: .leading)
                     WidgetMiniBar(progress: s.memoryFraction, color: memColor, trackColor: primaryText.opacity(0.16))
-                        .frame(width: 68, height: 5)
+                        .frame(width: 58, height: 5)
                     Text("\(s.memoryUsedGBText)G")
                         .font(.system(size: 11, weight: .semibold, design: .rounded))
                         .monospacedDigit()
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.75)
                         .foregroundStyle(primaryText)
-                        .frame(width: 34, alignment: .trailing)
+                        .frame(width: 44, alignment: .trailing)
                 }
             }
             .padding(.horizontal, 14)
