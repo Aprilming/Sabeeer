@@ -427,20 +427,48 @@ public final class MenuBarOrganizerController: NSObject, ObservableObject {
         let waitSeconds = max(1, ConfigStore.shared.config.menuBar.waitClickSeconds)
 
         Task { @MainActor [weak self] in
-            // Wait for macOS MenuBarAgent to show the item
-            try? await Task.sleep(nanoseconds: 220_000_000)
             guard let self else { return }
 
-            if MenuBarWindowService.isAccessibilityTrusted {
-                if let freshFrame = MenuBarWindowService.currentFrame(for: item), freshFrame.maxX > 0 {
-                    let center = CGPoint(x: freshFrame.midX, y: freshFrame.midY)
-                    _ = await MenuBarWindowService.synthesizeClick(at: center, rightClick: rightClick)
-                }
+            if MenuBarWindowService.isAccessibilityTrusted,
+               let freshFrame = await self.revealFrameLeftOfSeparator(for: item) {
+                let center = CGPoint(x: freshFrame.midX, y: freshFrame.midY)
+                _ = await MenuBarWindowService.synthesizeClick(at: center, rightClick: rightClick)
             }
 
             // Wait for user interaction / menu close before re-collapsing
             self.installAutoCollapseMonitor(seconds: waitSeconds)
         }
+    }
+
+    /// macOS 27's visibility assertion can reveal a hidden item at its old position
+    /// on the right of the organizer separator. Move it left of the separator before
+    /// clicking, so the temporarily revealed icon stays in the hidden-icon area.
+    private func revealFrameLeftOfSeparator(for item: MenuBarStatusItemInfo) async -> CGRect? {
+        // Wait for macOS MenuBarAgent to show the temporarily allowed item.
+        try? await Task.sleep(nanoseconds: 200_000_000)
+
+        var revealedFrame: CGRect?
+        for _ in 0..<6 {
+            if let frame = MenuBarWindowService.currentFrame(for: item),
+               frame.width >= 4, frame.height >= 10, frame.maxX > 0 {
+                revealedFrame = frame
+                break
+            }
+            try? await Task.sleep(nanoseconds: 60_000_000)
+        }
+        guard let itemFrame = revealedFrame else { return nil }
+        guard let controlFrame = organizerControlFrameInQuartz() else { return itemFrame }
+
+        // The item must sit completely to the left of the organizer separator.
+        guard itemFrame.maxX > controlFrame.minX + 1 else { return itemFrame }
+
+        let targetX = max(20, controlFrame.minX - 18)
+        _ = await MenuBarWindowService.performCommandDrag(
+            from: CGPoint(x: itemFrame.midX, y: itemFrame.midY),
+            to: CGPoint(x: targetX, y: itemFrame.midY)
+        )
+        try? await Task.sleep(nanoseconds: 180_000_000)
+        return MenuBarWindowService.currentFrame(for: item) ?? itemFrame
     }
 
     // MARK: - Scanning & Categorization
