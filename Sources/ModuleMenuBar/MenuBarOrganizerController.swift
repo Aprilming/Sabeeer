@@ -419,7 +419,7 @@ public final class MenuBarOrganizerController: NSObject, ObservableObject {
     public func triggerHiddenItem(_ item: MenuBarStatusItemInfo, rightClick: Bool) {
         floatingPanel.hide(notify: false)
 
-        // Temporarily reveal this item (or all hidden items) on the menu bar so we can click it
+        // Reveal the item so the app's own menu anchors at a real on-screen position.
         isExpanded = true
         updateControlButtonAppearance()
         applyVisibilityForCurrentState(temporarilyAllowing: item.bundleIdentifier)
@@ -429,46 +429,31 @@ public final class MenuBarOrganizerController: NSObject, ObservableObject {
         Task { @MainActor [weak self] in
             guard let self else { return }
 
-            if MenuBarWindowService.isAccessibilityTrusted,
-               let freshFrame = await self.revealFrameLeftOfSeparator(for: item) {
-                let center = CGPoint(x: freshFrame.midX, y: freshFrame.midY)
-                _ = await MenuBarWindowService.synthesizeClick(at: center, rightClick: rightClick)
+            // Wait briefly for macOS MenuBarAgent to show the temporarily allowed item.
+            for _ in 0..<10 where MenuBarWindowService.currentFrame(for: item) == nil {
+                try? await Task.sleep(nanoseconds: 60_000_000)
+            }
+
+            var pressed = MenuBarWindowService.performAXPress(for: item, rightClick: rightClick)
+            if !pressed, let freshFrame = MenuBarWindowService.currentFrame(for: item) {
+                // AX action unavailable — fall back to a synthesized click at the revealed icon.
+                pressed = await MenuBarWindowService.synthesizeClick(
+                    at: CGPoint(x: freshFrame.midX, y: freshFrame.midY),
+                    rightClick: rightClick
+                )
+            }
+
+            if !pressed {
+                if MenuBarWindowService.currentFrame(for: item) != nil {
+                    lastStatusMessage = "「\(item.displayName)」已回到菜单栏，可直接亲手点开。"
+                } else {
+                    lastStatusMessage = "「\(item.displayName)」暂时无法呼出，请重试。"
+                }
             }
 
             // Wait for user interaction / menu close before re-collapsing
             self.installAutoCollapseMonitor(seconds: waitSeconds)
         }
-    }
-
-    /// macOS 27's visibility assertion can reveal a hidden item at its old position
-    /// on the right of the organizer separator. Move it left of the separator before
-    /// clicking, so the temporarily revealed icon stays in the hidden-icon area.
-    private func revealFrameLeftOfSeparator(for item: MenuBarStatusItemInfo) async -> CGRect? {
-        // Wait for macOS MenuBarAgent to show the temporarily allowed item.
-        try? await Task.sleep(nanoseconds: 200_000_000)
-
-        var revealedFrame: CGRect?
-        for _ in 0..<6 {
-            if let frame = MenuBarWindowService.currentFrame(for: item),
-               frame.width >= 4, frame.height >= 10, frame.maxX > 0 {
-                revealedFrame = frame
-                break
-            }
-            try? await Task.sleep(nanoseconds: 60_000_000)
-        }
-        guard let itemFrame = revealedFrame else { return nil }
-        guard let controlFrame = organizerControlFrameInQuartz() else { return itemFrame }
-
-        // The item must sit completely to the left of the organizer separator.
-        guard itemFrame.maxX > controlFrame.minX + 1 else { return itemFrame }
-
-        let targetX = max(20, controlFrame.minX - 18)
-        _ = await MenuBarWindowService.performCommandDrag(
-            from: CGPoint(x: itemFrame.midX, y: itemFrame.midY),
-            to: CGPoint(x: targetX, y: itemFrame.midY)
-        )
-        try? await Task.sleep(nanoseconds: 180_000_000)
-        return MenuBarWindowService.currentFrame(for: item) ?? itemFrame
     }
 
     // MARK: - Scanning & Categorization

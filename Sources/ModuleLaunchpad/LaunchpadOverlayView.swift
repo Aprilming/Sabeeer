@@ -144,23 +144,34 @@ public struct LaunchpadFolderMetrics: Equatable {
         gridMetrics: LaunchpadGridMetrics,
         config cfg: LaunchpadConfig
     ) -> LaunchpadFolderMetrics {
+        let desiredIcon = gridMetrics.iconSize
+        let minCellW = desiredIcon + 24
+        let minCellH = desiredIcon + 38
+
         let ratio = CGFloat(min(max(cfg.folderWidthRatio, 0.40), 0.90))
         let maxW = max(440, canvasSize.width - 72)
-        let cardWidth = min(maxW, max(440, canvasSize.width * ratio))
-        let cardHeight = min(max(canvasSize.height * 0.56, 380), max(560, canvasSize.height * 0.64))
+        let minCardW = 3 * minCellW + 64
+        let preferredW = min(maxW, max(440, canvasSize.width * ratio))
+        let cardWidth = min(maxW, max(preferredW, minCardW))
+
+        let preferredH = min(max(canvasSize.height * 0.56, 380), max(560, canvasSize.height * 0.64))
+        let maxH = max(380, canvasSize.height - 100)
+        let cardHeight = min(maxH, max(preferredH, 3 * minCellH + 72))
 
         let innerW = max(360, cardWidth - 64)
         let innerH = max(300, cardHeight - 72)
 
-        // Adapt columns smoothly to custom folder width so wider folders show more apps per row
-        let targetCellW = max(gridMetrics.cellWidth * 0.92, 132)
-        let columns = min(max(Int((innerW / targetCellW).rounded()), 3), 9)
-        let rows = innerH >= 480 ? 4 : 3
+        // Keep folder icons the same rendered size as page icons: reserve enough room
+        // for iconSize + label, then fit the grid around that target.
+        let targetCellW = max(gridMetrics.cellWidth * 0.92, 132, minCellW)
+        let fittedColumns = max(3, Int((innerW / minCellW).rounded(.down)))
+        let columns = min(max(Int((innerW / targetCellW).rounded()), 3), 9, fittedColumns)
+        let rows = min(max(Int((innerH / minCellH).rounded(.down)), 3), 4)
         let perPage = columns * rows
 
         let cellW = innerW / CGFloat(columns)
         let cellH = innerH / CGFloat(rows)
-        let fIconSize = min(gridMetrics.iconSize * 0.96, min(cellW * 0.62, cellH * 0.58))
+        let fIconSize = min(desiredIcon, min(cellW - 24, cellH - 38))
 
         return LaunchpadFolderMetrics(
             cardWidth: cardWidth,
@@ -365,7 +376,7 @@ private struct LaunchpadFloatingDragOverlay: View {
                     case .folder(let folder):
                         LaunchpadFolderIconArtwork(
                             previewPaths: Array(folder.apps.prefix(9)),
-                            containerSize: pointerState.iconSize * 0.96,
+                            containerSize: pointerState.iconSize * 1.08,
                             isMergeHighlighted: false
                         )
                     case .empty:
@@ -1546,7 +1557,7 @@ private struct LaunchpadFolderTileView: View {
 
     var body: some View {
         let previewPaths = Array(folder.apps.prefix(9))
-        let containerSize = iconSize * 0.90
+        let containerSize = iconSize
         let cornerRadius = containerSize * 0.23
 
         VStack(spacing: 7) {

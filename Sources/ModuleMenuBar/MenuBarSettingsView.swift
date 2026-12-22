@@ -545,7 +545,7 @@ public struct MenuBarSettingsView: View {
                         VStack(alignment: .leading, spacing: 2) {
                             Text("等你点击的时间")
                                 .font(.body)
-                            Text("有的图标要回到菜单栏上由你亲手点开，到时间没点就收起。点开后会留到菜单关闭。")
+                            Text("到时间没点就自动收起；点过的图标会在你点完其他位置后收回。")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }

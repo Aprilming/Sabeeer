@@ -588,9 +588,11 @@ public enum MenuBarWindowService {
     }
 
     /// Synthesizes a left or right click at a Quartz screen coordinate (origin top-left).
+    /// The cursor is warped to `point` for the click and returned to its original position afterwards.
     public static func synthesizeClick(at point: CGPoint, rightClick: Bool = false) async -> Bool {
         guard isAccessibilityTrusted else { return false }
         guard let source = CGEventSource(stateID: .hidSystemState) else { return false }
+        let originalCursor = CGEvent(source: nil)?.location
 
         let downType: CGEventType = rightClick ? .rightMouseDown : .leftMouseDown
         let upType: CGEventType = rightClick ? .rightMouseUp : .leftMouseUp
@@ -609,6 +611,45 @@ public enum MenuBarWindowService {
         if let up = CGEvent(mouseEventSource: source, mouseType: upType, mouseCursorPosition: point, mouseButton: button) {
             up.post(tap: .cghidEventTap)
         }
+
+        if let originalCursor {
+            CGWarpMouseCursorPosition(originalCursor)
+        }
         return true
+    }
+
+    /// Performs the accessibility "press" (left click) or "show menu" (right click)
+    /// action on a menu bar status item directly, without moving the real cursor.
+    public static func performAXPress(for item: MenuBarStatusItemInfo, rightClick: Bool) -> Bool {
+        guard isAccessibilityTrusted else { return false }
+        let axApp = AXUIElementCreateApplication(item.ownerPID)
+        var extrasRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(axApp, kAXExtrasMenuBarAttribute as CFString, &extrasRef) == .success,
+              let extras = extrasRef
+        else { return false }
+
+        var childrenRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(extras as! AXUIElement, kAXChildrenAttribute as CFString, &childrenRef) == .success,
+              let children = childrenRef as? [AXUIElement], !children.isEmpty
+        else { return false }
+
+        let prefix = stablePrefix(bundleID: item.bundleIdentifier, ownerName: item.ownerName)
+        let orderedChildren = children.sorted { axFrame(of: $0).minX < axFrame(of: $1).minX }
+        var counts: [String: Int] = [:]
+        for child in orderedChildren {
+            let bounds = axFrame(of: child)
+            guard bounds.width >= 6, bounds.width <= 320, bounds.height >= 10, bounds.height <= 48 else { continue }
+            let count = counts[prefix, default: 0]
+            counts[prefix] = count + 1
+            guard "\(prefix)::item\(count)" == item.id else { continue }
+
+            let wantedAction = rightClick ? "AXShowMenu" : "AXPress"
+            var namesRef: CFArray?
+            guard AXUIElementCopyActionNames(child, &namesRef) == .success,
+                  let names = namesRef as? [String], names.contains(wantedAction)
+            else { return false }
+            return AXUIElementPerformAction(child, wantedAction as CFString) == .success
+        }
+        return false
     }
 }

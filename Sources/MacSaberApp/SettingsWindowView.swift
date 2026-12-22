@@ -167,8 +167,69 @@ struct GeneralSettingsView: View {
                             }
                             .buttonStyle(.link)
                         }
+
+                        Divider()
+
+                        VStack(alignment: .leading, spacing: 6) {
+                            Label("开发初衷", systemImage: "lightbulb")
+                                .font(.headline)
+                            Text("最初开发 Sabeeer，是因为日常使用的许多工具都需要开机自启，又得逐个安装更新，部分还涉及付费。于是把常用的工具功能整合进同一个 App：只需管理一个开机自启、更新一个 App 即可。")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+
+                        Divider()
+
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack(spacing: 6) {
+                                Text("作者：")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                Text("AprilMing")
+                                    .font(.system(size: 13, weight: .medium))
+                                    .textSelection(.enabled)
+                            }
+                            HStack(spacing: 6) {
+                                Text("联系方式：")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                Link("7w0v0w7@gmail.com", destination: URL(string: "mailto:7w0v0w7@gmail.com")!)
+                                    .font(.system(size: 13))
+                            }
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text("其他开源项目：")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                Link("maiknote — github.com/Aprilming/maiknote", destination: URL(string: "https://github.com/Aprilming/maiknote")!)
+                                    .font(.system(size: 13))
+                                Link("opencyvis-silly-girl — github.com/Aprilming/opencyvis-silly-girl", destination: URL(string: "https://github.com/Aprilming/opencyvis-silly-girl")!)
+                                    .font(.system(size: 13))
+                            }
+                        }
+
+                        Divider()
+
+                        VStack(alignment: .leading, spacing: 6) {
+                            Label("隐私说明", systemImage: "hand.raised")
+                                .font(.headline)
+                            Text("Sabeeer 完全开源：不收集任何隐私数据，不请求任何外部接口，不含任何隐藏功能，永久免费，永不商业化。")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                            Text("任何人都可以自由获取、修改并使用本项目代码，但禁止将其用于任何商业用途。")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
                     }
                     .padding(6)
+                }
+
+                // Storage Usage
+                GroupBox("空间占用") {
+                    StorageInfoSection()
+                        .padding(6)
                 }
 
                 // Module Dashboard
@@ -328,4 +389,105 @@ struct UpdateSettingsSection: View {
             return .secondary
         }
     }
+}
+
+struct StorageInfoSection: View {
+    @State private var appBundleSize: Int64?
+    @State private var dataSize: Int64?
+    @State private var isRefreshing = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            sizeRow(title: "程序包", detail: "Sabeeer.app", value: appBundleSize)
+            sizeRow(title: "用户数据", detail: "配置、截图、剪贴板等", value: dataSize)
+
+            Divider()
+
+            HStack {
+                Text("合计占用")
+                    .font(.system(size: 13, weight: .semibold))
+                Spacer()
+                if let appBundleSize, let dataSize {
+                    Text(Self.format(appBundleSize + dataSize))
+                        .font(.system(size: 13, weight: .semibold))
+                        .monospacedDigit()
+                } else {
+                    ProgressView()
+                        .controlSize(.small)
+                }
+            }
+
+            HStack {
+                Button("在访达中显示数据目录") {
+                    NSWorkspace.shared.open(MacSaberConstants.appSupportDirectory)
+                }
+                .buttonStyle(.link)
+                Spacer()
+                Button {
+                    Task { await refresh() }
+                } label: {
+                    Label("刷新", systemImage: "arrow.clockwise")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(isRefreshing)
+            }
+        }
+        .task {
+            await refresh()
+        }
+    }
+
+    private func sizeRow(title: String, detail: String, value: Int64?) -> some View {
+        HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(.system(size: 13, weight: .medium))
+                Text(detail)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            Spacer()
+            if let value {
+                Text(Self.format(value))
+                    .font(.system(size: 13))
+                    .monospacedDigit()
+            } else {
+                ProgressView()
+                    .controlSize(.small)
+            }
+        }
+    }
+
+    private func refresh() async {
+        isRefreshing = true
+        let bundleURL = Bundle.main.bundleURL
+        let dataURL = MacSaberConstants.appSupportDirectory
+        let bundleSize = await Task.detached(priority: .utility) { directoryTotalSize(at: bundleURL) }.value
+        let dataSizeValue = await Task.detached(priority: .utility) { directoryTotalSize(at: dataURL) }.value
+        appBundleSize = bundleSize
+        dataSize = dataSizeValue
+        isRefreshing = false
+    }
+
+    private static func format(_ bytes: Int64) -> String {
+        ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+    }
+}
+
+private func directoryTotalSize(at url: URL) -> Int64 {
+    let fm = FileManager.default
+    guard let enumerator = fm.enumerator(
+        at: url,
+        includingPropertiesForKeys: [.fileSizeKey, .isRegularFileKey],
+        options: []
+    ) else { return 0 }
+
+    var total: Int64 = 0
+    for case let fileURL as URL in enumerator {
+        guard let values = try? fileURL.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey]),
+              values.isRegularFile == true else { continue }
+        total += Int64(values.fileSize ?? 0)
+    }
+    return total
 }
