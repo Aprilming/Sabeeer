@@ -429,18 +429,32 @@ public final class MenuBarOrganizerController: NSObject, ObservableObject {
         Task { @MainActor [weak self] in
             guard let self else { return }
 
-            // Wait briefly for macOS MenuBarAgent to show the temporarily allowed item.
-            for _ in 0..<10 where MenuBarWindowService.currentFrame(for: item) == nil {
-                try? await Task.sleep(nanoseconds: 60_000_000)
+            // Wait for macOS MenuBarAgent to show the temporarily allowed item (up to ~2s).
+            var revealFrame: CGRect?
+            for _ in 0..<40 {
+                if let frame = MenuBarWindowService.currentFrame(for: item) {
+                    revealFrame = frame
+                    break
+                }
+                try? await Task.sleep(nanoseconds: 50_000_000)
             }
 
-            var pressed = MenuBarWindowService.performAXPress(for: item, rightClick: rightClick)
-            if !pressed, let freshFrame = MenuBarWindowService.currentFrame(for: item) {
-                // AX action unavailable — fall back to a synthesized click at the revealed icon.
-                pressed = await MenuBarWindowService.synthesizeClick(
-                    at: CGPoint(x: freshFrame.midX, y: freshFrame.midY),
-                    rightClick: rightClick
-                )
+            var pressed = false
+            if revealFrame != nil {
+                // Retry briefly in case the revealed item is still settling in Accessibility.
+                for _ in 0..<3 where !pressed {
+                    pressed = MenuBarWindowService.performAXPress(for: item, rightClick: rightClick)
+                    if !pressed {
+                        try? await Task.sleep(nanoseconds: 50_000_000)
+                    }
+                }
+                if !pressed, let freshFrame = MenuBarWindowService.currentFrame(for: item) {
+                    // AX action unavailable — fall back to a synthesized click at the revealed icon.
+                    pressed = await MenuBarWindowService.synthesizeClick(
+                        at: CGPoint(x: freshFrame.midX, y: freshFrame.midY),
+                        rightClick: rightClick
+                    )
+                }
             }
 
             if !pressed {

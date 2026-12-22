@@ -276,6 +276,9 @@ private final class ClickCatcherNSView: NSView {
     var onLeftClick: (() -> Void)?
     var onRightClick: (() -> Void)?
 
+    // 面板以非激活方式弹出，默认首击会被用来激活窗口而吞掉，这里让第一下点击直接落到图标上
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
     override func mouseUp(with event: NSEvent) {
         onLeftClick?()
     }
