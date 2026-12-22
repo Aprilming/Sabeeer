@@ -1,0 +1,151 @@
+name: Release macOS App
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: '发布版本号（如 1.0.0，留空则读取 AppInfo.plist）'
+        required: false
+        default: ''
+        type: string
+      arch:
+        description: '目标架构'
+        required: false
+        default: 'universal'
+        type: choice
+        options:
+          - universal
+          - arm64
+          - x86_64
+      prerelease:
+        description: '标记为预发布版本 (Pre-release)'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-and-release:
+    name: Build & Publish Sabeeer (${{ inputs.arch || 'universal' }})
+    runs-on: macos-15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Show toolchain info
+        run: |
+          sw_vers
+          swift --version
+          xcodebuild -version || true
+
+      - name: Resolve release version & tag
+        id: meta
+        shell: zsh {0}
+        run: |
+          set -euo pipefail
+          ARCH_MODE="${{ inputs.arch || 'universal' }}"
+
+          if [[ "${{ github.event_name }}" == "push" ]]; then
+            TAG_NAME="${GITHUB_REF_NAME}"
+            APP_VERSION="${TAG_NAME#v}"
+            if [[ "$TAG_NAME" == *-* ]]; then
+              IS_PRERELEASE="true"
+            else
+              IS_PRERELEASE="false"
+            fi
+          else
+            RAW_VER="${{ inputs.version }}"
+            if [[ -z "$RAW_VER" ]]; then
+              RAW_VER="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' Resources/AppInfo.plist)"
+            fi
+            APP_VERSION="${RAW_VER#v}"
+            TAG_NAME="v${APP_VERSION}"
+            IS_PRERELEASE="${{ inputs.prerelease || false }}"
+          fi
+
+          echo "tag_name=${TAG_NAME}" >> "$GITHUB_OUTPUT"
+          echo "app_version=${APP_VERSION}" >> "$GITHUB_OUTPUT"
+          echo "arch_mode=${ARCH_MODE}" >> "$GITHUB_OUTPUT"
+          echo "is_prerelease=${IS_PRERELEASE}" >> "$GITHUB_OUTPUT"
+          echo "Resolved: tag=${TAG_NAME}, version=${APP_VERSION}, arch=${ARCH_MODE}, prerelease=${IS_PRERELEASE}"
+
+      - name: Build & package macOS release artifacts
+        shell: zsh {0}
+        env:
+          ARCH_MODE: ${{ steps.meta.outputs.arch_mode }}
+          APP_VERSION: ${{ steps.meta.outputs.app_version }}
+          BUILD_NUMBER: ${{ github.run_number }}
+        run: |
+          chmod +x scripts/build.sh scripts/package-release.sh
+          ./scripts/package-release.sh
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: Sabeeer-${{ steps.meta.outputs.app_version }}-macOS-${{ steps.meta.outputs.arch_mode }}
+          path: dist/release/*
+          retention-days: 30
+
+      - name: Publish GitHub Release
+        shell: zsh {0}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_NAME: ${{ steps.meta.outputs.tag_name }}
+          APP_VERSION: ${{ steps.meta.outputs.app_version }}
+          ARCH_MODE: ${{ steps.meta.outputs.arch_mode }}
+          IS_PRERELEASE: ${{ steps.meta.outputs.is_prerelease }}
+        run: |
+          set -euo pipefail
+
+          case "$ARCH_MODE" in
+            universal) ARCH_DESC="universal（Apple Silicon & Intel 通用包）" ;;
+            arm64)     ARCH_DESC="arm64（Apple Silicon）" ;;
+            x86_64)    ARCH_DESC="x86_64（Intel）" ;;
+            *)         ARCH_DESC="$ARCH_MODE" ;;
+          esac
+
+          CHECKSUMS="$(cat dist/release/SHA256SUMS.txt)"
+          cat > release_notes.md <<EOF
+          ## Sabeeer ${TAG_NAME}
+
+          - **系统要求**：macOS 13.0 (Ventura) 及以上
+          - **架构支持**：${ARCH_DESC}
+          - **安装方式**：下载下方 \`.dmg\` 拖动 \`Sabeeer.app\` 到 \`Applications\`，或解压 \`.zip\` 后移入 \`/Applications\`。
+
+          > **首次打开提示**：由于当前发布包为开源自签名（ad-hoc）构建，如 macOS 提示"已损坏"或"无法验证开发者"，请在终端执行以下命令后即可正常打开：
+          > \`\`\`zsh
+          > xattr -cr /Applications/Sabeeer.app
+          > \`\`\`
+
+          ### SHA-256 校验和
+          \`\`\`text
+          ${CHECKSUMS}
+          \`\`\`
+          EOF
+
+          if gh release view "$TAG_NAME" >/dev/null 2>&1; then
+            echo "==> Release $TAG_NAME already exists, updating assets & notes..."
+            gh release upload "$TAG_NAME" dist/release/* --clobber
+            gh release edit "$TAG_NAME" --notes-file release_notes.md
+          else
+            EXTRA_FLAGS=()
+            if [[ "$IS_PRERELEASE" == "true" ]]; then
+              EXTRA_FLAGS+=(--prerelease)
+            fi
+            gh release create "$TAG_NAME" dist/release/* \
+              --target "$GITHUB_SHA" \
+              --title "Sabeeer ${TAG_NAME}" \
+              --notes-file release_notes.md \
+              --generate-notes \
+              "${EXTRA_FLAGS[@]}"
+          fi

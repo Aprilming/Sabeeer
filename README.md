@@ -82,6 +82,23 @@
 open dist/Sabeeer.app
 ```
 
+### 自动编译与发布（GitHub Actions）
+
+- **CI**（`.github/workflows/ci.yml`）：推送或 PR 到 `main` 时自动编译 `Sabeeer.app` 验证构建。
+- **发布**（`.github/workflows/release.yml`）：推送 `v*` 标签（如 `v1.0.1`）后，自动编译 Apple Silicon + Intel 通用包，生成 `.dmg`、`.zip` 与 `SHA256SUMS.txt`，并创建 GitHub Release；也可在 Actions 页手动触发并选择版本与架构。
+
+```zsh
+git tag v1.0.1 && git push origin v1.0.1
+```
+
+本地打包同样的发布产物（输出到 `dist/release/`）：
+
+```zsh
+./scripts/package-release.sh               # 默认 universal，可用 ARCH_MODE=arm64|x86_64 指定
+```
+
+> 发布包为 ad-hoc 签名，首次打开若提示"已损坏"，执行 `xattr -cr /Applications/Sabeeer.app` 即可。
+
 ### 权限说明
 
 按实际使用的模块授予对应系统权限即可：

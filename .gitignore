@@ -9,8 +9,9 @@ DerivedData/
 *.xcworkspace/
 xcuserdata/
 
-# macOS
+# macOS & IDE
 .DS_Store
 .AppleDouble
 .LSOverride
 ._*
+.openidea/
