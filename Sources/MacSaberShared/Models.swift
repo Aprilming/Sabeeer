@@ -1461,6 +1461,7 @@ public struct LaunchpadConfig: Codable, Equatable {
 public struct AppConfig: Codable, Equatable {
     public var launchAtLogin: Bool
     public var showMenuBarIcon: Bool
+    public var confirmBeforeQuit: Bool
     public var superRightClick: SuperRightClickConfig
     public var quickShelf: QuickShelfConfig
     public var clipboard: ClipboardConfig
@@ -1472,6 +1473,7 @@ public struct AppConfig: Codable, Equatable {
     public init(
         launchAtLogin: Bool = false,
         showMenuBarIcon: Bool = true,
+        confirmBeforeQuit: Bool = true,
         superRightClick: SuperRightClickConfig = SuperRightClickConfig(),
         quickShelf: QuickShelfConfig = QuickShelfConfig(),
         clipboard: ClipboardConfig = ClipboardConfig(),
@@ -1482,6 +1484,7 @@ public struct AppConfig: Codable, Equatable {
     ) {
         self.launchAtLogin = launchAtLogin
         self.showMenuBarIcon = showMenuBarIcon
+        self.confirmBeforeQuit = confirmBeforeQuit
         self.superRightClick = superRightClick
         self.quickShelf = quickShelf
         self.clipboard = clipboard
@@ -1492,13 +1495,14 @@ public struct AppConfig: Codable, Equatable {
     }
 
     enum CodingKeys: String, CodingKey {
-        case launchAtLogin, showMenuBarIcon, superRightClick, quickShelf, clipboard, menuBar, screenshot, battery, launchpad
+        case launchAtLogin, showMenuBarIcon, confirmBeforeQuit, superRightClick, quickShelf, clipboard, menuBar, screenshot, battery, launchpad
     }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         self.launchAtLogin = try c.decodeIfPresent(Bool.self, forKey: .launchAtLogin) ?? false
         self.showMenuBarIcon = try c.decodeIfPresent(Bool.self, forKey: .showMenuBarIcon) ?? true
+        self.confirmBeforeQuit = try c.decodeIfPresent(Bool.self, forKey: .confirmBeforeQuit) ?? true
         self.superRightClick = try c.decodeIfPresent(SuperRightClickConfig.self, forKey: .superRightClick) ?? SuperRightClickConfig()
         self.quickShelf = try c.decodeIfPresent(QuickShelfConfig.self, forKey: .quickShelf) ?? QuickShelfConfig()
         self.clipboard = try c.decodeIfPresent(ClipboardConfig.self, forKey: .clipboard) ?? ClipboardConfig()

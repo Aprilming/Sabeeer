@@ -123,7 +123,6 @@ public enum MenuBarWindowService {
         }
 
         let canCapture = captureSnapshots && isScreenRecordingGranted
-        var seenKeyCounts: [String: Int] = [:]
         var results: [MenuBarStatusItemInfo] = []
 
         for dict in allList {
@@ -159,11 +158,6 @@ public enum MenuBarWindowService {
             // Check if this is a system-fixed (non-movable) status item
             let isSystemFixed = isFixedSystemItem(bundleID: bundleID, ownerName: ownerName, windowName: windowName)
 
-            let baseKey = makeStableKey(bundleID: bundleID, ownerName: ownerName, windowName: windowName)
-            let count = seenKeyCounts[baseKey, default: 0]
-            seenKeyCounts[baseKey] = count + 1
-            let stableID = count == 0 ? baseKey : "\(baseKey)#\(count)"
-
             let displayName = resolveDisplayName(
                 bundleID: bundleID,
                 ownerName: ownerName,
@@ -184,7 +178,7 @@ public enum MenuBarWindowService {
             }
 
             let info = MenuBarStatusItemInfo(
-                id: stableID,
+                id: "",
                 windowID: windowNum,
                 ownerPID: ownerPID,
                 ownerName: ownerName,
@@ -208,6 +202,7 @@ public enum MenuBarWindowService {
             }
             return lhs.windowID < rhs.windowID
         }
+        assignStableIDs(&results)
 
         return results
     }
@@ -218,7 +213,6 @@ public enum MenuBarWindowService {
         guard isAccessibilityTrusted else { return [] }
 
         let ownPID = ProcessInfo.processInfo.processIdentifier
-        var seenKeyCounts: [String: Int] = [:]
         var results: [MenuBarStatusItemInfo] = []
 
         for app in NSWorkspace.shared.runningApplications {
@@ -238,7 +232,9 @@ public enum MenuBarWindowService {
             let ownerName = app.localizedName ?? ""
             let bundleID = app.bundleIdentifier
 
-            for child in children {
+            // 按屏幕 X 排序，保证同一 App 多个状态项的序号稳定
+            let orderedChildren = children.sorted { axFrame(of: $0).minX < axFrame(of: $1).minX }
+            for child in orderedChildren {
                 let bounds = axFrame(of: child)
                 // Skip spacer windows or tiny invisible 0-4px placeholders
                 guard bounds.width >= 6, bounds.width <= 320,
@@ -266,11 +262,6 @@ public enum MenuBarWindowService {
                     subrole: subrole
                 )
 
-                let baseKey = makeStableKey(bundleID: bundleID, ownerName: ownerName, windowName: windowName)
-                let count = seenKeyCounts[baseKey, default: 0]
-                seenKeyCounts[baseKey] = count + 1
-                let stableID = count == 0 ? baseKey : "\(baseKey)#\(count)"
-
                 let displayName = resolveDisplayName(
                     bundleID: bundleID,
                     ownerName: ownerName,
@@ -287,7 +278,7 @@ public enum MenuBarWindowService {
                 let isOnScreen = bounds.minY >= -5 && bounds.minY <= 60 && bounds.maxX > 0
 
                 let info = MenuBarStatusItemInfo(
-                    id: stableID,
+                    id: "",
                     windowID: 0,
                     ownerPID: pid,
                     ownerName: ownerName,
@@ -309,8 +300,10 @@ public enum MenuBarWindowService {
             if abs(lhs.frame.minX - rhs.frame.minX) > 0.5 {
                 return lhs.frame.minX < rhs.frame.minX
             }
-            return lhs.id < rhs.id
+            if lhs.ownerPID != rhs.ownerPID { return lhs.ownerPID < rhs.ownerPID }
+            return lhs.ownerName < rhs.ownerName
         }
+        assignStableIDs(&results)
 
         return results
     }
@@ -361,17 +354,15 @@ public enum MenuBarWindowService {
               let children = childrenRef as? [AXUIElement]
         else { return nil }
 
-        var seenKeyCounts: [String: Int] = [:]
-        for child in children {
+        let orderedChildren = children.sorted { axFrame(of: $0).minX < axFrame(of: $1).minX }
+        var counts: [String: Int] = [:]
+        let prefix = stablePrefix(bundleID: item.bundleIdentifier, ownerName: item.ownerName)
+        for child in orderedChildren {
             let bounds = axFrame(of: child)
             guard bounds.width >= 6, bounds.width <= 320, bounds.height >= 10, bounds.height <= 48 else { continue }
-            let title = axString(child, kAXTitleAttribute) ?? ""
-            let desc = axString(child, kAXDescriptionAttribute) ?? ""
-            let windowName = !desc.isEmpty ? desc : title
-            let baseKey = makeStableKey(bundleID: item.bundleIdentifier, ownerName: item.ownerName, windowName: windowName)
-            let count = seenKeyCounts[baseKey, default: 0]
-            seenKeyCounts[baseKey] = count + 1
-            let stableID = count == 0 ? baseKey : "\(baseKey)#\(count)"
+            let count = counts[prefix, default: 0]
+            counts[prefix] = count + 1
+            let stableID = "\(prefix)::item\(count)"
             if stableID == item.id {
                 return bounds
             }
@@ -389,10 +380,20 @@ public enum MenuBarWindowService {
         return NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width / 2, height: cgImage.height / 2))
     }
 
-    private static func makeStableKey(bundleID: String?, ownerName: String, windowName: String) -> String {
-        let prefix = bundleID ?? ownerName
-        let suffix = windowName.isEmpty ? "default" : windowName
-        return "\(prefix)::\(suffix)"
+    /// 状态项身份只由所属 App + 同类项序号决定，不包含会随状态变化的标题文字（例如电池百分比、天气、未读数）。
+    private static func stablePrefix(bundleID: String?, ownerName: String) -> String {
+        if let bundleID, !bundleID.isEmpty { return bundleID }
+        return ownerName.isEmpty ? "unknown" : ownerName
+    }
+
+    private static func assignStableIDs(_ items: inout [MenuBarStatusItemInfo]) {
+        var counts: [String: Int] = [:]
+        for index in items.indices {
+            let prefix = stablePrefix(bundleID: items[index].bundleIdentifier, ownerName: items[index].ownerName)
+            let occurrence = counts[prefix, default: 0]
+            counts[prefix] = occurrence + 1
+            items[index].id = "\(prefix)::item\(occurrence)"
+        }
     }
 
     private static func isFixedSystemItem(

@@ -59,7 +59,10 @@ public final class MenuBarFloatingPanelController {
             }
         }
 
-        let frame = NSRect(x: originX, y: originY, width: panelWidth, height: panelHeight)
+        let contentFrame = NSRect(x: originX, y: originY, width: panelWidth, height: panelHeight)
+        // 留出透明边距承载圆角阴影，避免无边框窗口按矩形窗口边界投影
+        let shadowMargin: CGFloat = 24
+        let frame = contentFrame.insetBy(dx: -shadowMargin, dy: -shadowMargin)
         let panel = MenuBarFloatingPanel(
             contentRect: frame,
             styleMask: [.borderless, .nonactivatingPanel],
@@ -69,26 +72,46 @@ public final class MenuBarFloatingPanelController {
         panel.level = .statusBar
         panel.isOpaque = false
         panel.backgroundColor = .clear
-        panel.hasShadow = true
+        panel.hasShadow = false
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
         panel.hidesOnDeactivate = false
         panel.isMovableByWindowBackground = false
 
-        let container = NSVisualEffectView(frame: NSRect(origin: .zero, size: frame.size))
+        let cornerRadius = min(panelHeight / 2, 22)
+        let containerFrame = NSRect(origin: .zero, size: frame.size)
+            .insetBy(dx: shadowMargin, dy: shadowMargin)
+
+        let shadowHost = NSView(frame: NSRect(origin: .zero, size: frame.size))
+        shadowHost.wantsLayer = true
+        shadowHost.layer?.backgroundColor = NSColor.clear.cgColor
+        shadowHost.layer?.masksToBounds = false
+        shadowHost.layer?.shadowColor = NSColor.black.cgColor
+        shadowHost.layer?.shadowOpacity = 0.28
+        shadowHost.layer?.shadowRadius = 16
+        shadowHost.layer?.shadowOffset = CGSize(width: 0, height: -5)
+        shadowHost.layer?.shadowPath = CGPath(
+            roundedRect: containerFrame,
+            cornerWidth: cornerRadius,
+            cornerHeight: cornerRadius,
+            transform: nil
+        )
+
+        let container = NSVisualEffectView(frame: containerFrame)
         container.material = .popover
         container.blendingMode = .behindWindow
         container.state = .active
         container.wantsLayer = true
-        container.layer?.cornerRadius = min(panelHeight / 2, 22)
+        container.layer?.cornerRadius = cornerRadius
         container.layer?.masksToBounds = true
         container.layer?.borderWidth = 0.75
         container.layer?.borderColor = NSColor.separatorColor.withAlphaComponent(0.45).cgColor
+        shadowHost.addSubview(container)
 
         hosting.frame = container.bounds
         hosting.autoresizingMask = [.width, .height]
         container.addSubview(hosting)
 
-        panel.contentView = container
+        panel.contentView = shadowHost
         panel.alphaValue = 0
         panel.orderFrontRegardless()
 

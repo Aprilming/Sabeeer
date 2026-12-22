@@ -108,6 +108,8 @@ struct GeneralSettingsView: View {
 
                         Toggle("在菜单栏显示 Sabeeer 图标", isOn: $store.config.showMenuBarIcon)
 
+                        Toggle("退出前二次确认（⌘Q）", isOn: $store.config.confirmBeforeQuit)
+
                         if !store.config.showMenuBarIcon {
                             Text("图标已隐藏。之后重新启动 Sabeeer 会打开本窗口，可在此重新开启。")
                                 .font(.caption)
@@ -140,6 +142,33 @@ struct GeneralSettingsView: View {
                 GroupBox("软件更新") {
                     UpdateSettingsSection()
                         .padding(6)
+                }
+
+                // Project Info
+                GroupBox("关于项目") {
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack(spacing: 8) {
+                            Text("项目地址：")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Text(MacSaberConstants.githubRepoDisplayURL)
+                                .font(.system(size: 13, weight: .medium))
+                                .textSelection(.enabled)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                            Spacer()
+                            Button("复制") {
+                                NSPasteboard.general.clearContents()
+                                NSPasteboard.general.setString(MacSaberConstants.githubRepoDisplayURL, forType: .string)
+                            }
+                            .buttonStyle(.link)
+                            Button("打开") {
+                                NSWorkspace.shared.open(MacSaberConstants.githubRepoURL)
+                            }
+                            .buttonStyle(.link)
+                        }
+                    }
+                    .padding(6)
                 }
 
                 // Module Dashboard

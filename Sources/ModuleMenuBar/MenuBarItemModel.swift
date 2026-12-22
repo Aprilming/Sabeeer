@@ -4,7 +4,7 @@ import Foundation
 import MacSaberShared
 
 public struct MenuBarStatusItemInfo: Identifiable {
-    public let id: String
+    public var id: String
     public let windowID: CGWindowID
     public let ownerPID: pid_t
     public let ownerName: String

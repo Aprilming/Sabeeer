@@ -166,29 +166,6 @@ public struct MenuBarSettingsView: View {
 
     private var iconsTabContent: some View {
         VStack(alignment: .leading, spacing: 20) {
-            // Preview Strip
-            VStack(alignment: .leading, spacing: 8) {
-                HStack {
-                    Text("预览")
-                        .font(.headline)
-                    Spacer()
-                    Button {
-                        controller.refreshItems()
-                    } label: {
-                        Label("刷新", systemImage: "arrow.clockwise")
-                            .font(.caption)
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                }
-
-                previewBar
-
-                Text("菜单栏当前的排列。顺序由系统决定，按住 ⌘ 拖动可自行调整。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-
             // Three Section Buckets: 常显 / 隐藏 / 永久隐藏
             ZStack(alignment: .topLeading) {
                 VStack(alignment: .leading, spacing: 20) {
@@ -249,49 +226,6 @@ public struct MenuBarSettingsView: View {
             }
             .padding(.top, 2)
         }
-    }
-
-    private var previewBar: some View {
-        HStack(spacing: 0) {
-            Spacer(minLength: 16)
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 10) {
-                    // Show our own organizer control icon in the preview
-                    Image(nsImage: MenuBarOrganizerController.makeControlIcon(
-                        style: configStore.config.menuBar.iconStyle,
-                        isExpanded: false
-                    ))
-                    .renderingMode(.template)
-                    .foregroundStyle(.white.opacity(0.92))
-                    .frame(width: 18, height: 18)
-                    .help("Sabeeer 菜单栏收纳图标")
-
-                    ForEach(controller.previewItems) { item in
-                        if let snapshot = item.menuBarSnapshot {
-                            Image(nsImage: snapshot)
-                                .resizable()
-                                .interpolation(.high)
-                                .aspectRatio(contentMode: .fit)
-                                .frame(height: 18)
-                                .help(item.displayName)
-                        } else {
-                            Image(nsImage: item.appIcon)
-                                .resizable()
-                                .interpolation(.high)
-                                .aspectRatio(contentMode: .fit)
-                                .frame(width: 16, height: 16)
-                                .help(item.displayName)
-                        }
-                    }
-                }
-                .padding(.horizontal, 12)
-            }
-        }
-        .frame(height: 34)
-        .background(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .fill(Color(nsColor: NSColor(calibratedWhite: 0.24, alpha: 1.0)))
-        )
     }
 
     private func sectionCard(for section: MenuBarItemSection) -> some View {

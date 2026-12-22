@@ -472,9 +472,14 @@ public final class MenuBarOrganizerController: NSObject, ObservableObject {
         let controlFrame = organizerControlFrameInQuartz()
         let controlIconLeftX = controlFrame?.minX
         let savedAssignments = ConfigStore.shared.config.menuBar.itemAssignments
+        let scannedPrefixCounts = Dictionary(
+            grouping: scanned.filter { !$0.isSystemFixed },
+            by: { itemPrefix($0.id) }
+        ).mapValues(\.count)
 
         var updatedManaged: [MenuBarStatusItemInfo] = []
         var updatedPreview: [MenuBarStatusItemInfo] = []
+        var migratedAssignments: [String: MenuBarItemSection] = [:]
 
         for var item in scanned {
             if item.isOnScreen {
@@ -488,6 +493,13 @@ public final class MenuBarOrganizerController: NSObject, ObservableObject {
             // 2. Otherwise infer from live X position relative to the ○ icon.
             if let assigned = savedAssignments[item.id] {
                 item.section = assigned
+            } else if let legacy = legacySection(
+                for: item,
+                in: savedAssignments,
+                scannedPrefixCounts: scannedPrefixCounts
+            ) {
+                item.section = legacy
+                migratedAssignments[item.id] = legacy
             } else if let controlIconLeftX, item.isOnScreen {
                 item.section = (item.frame.midX < controlIconLeftX) ? .hidden : .alwaysShow
             } else if !item.isOnScreen {
@@ -499,11 +511,25 @@ public final class MenuBarOrganizerController: NSObject, ObservableObject {
             updatedManaged.append(item)
         }
 
+        if !migratedAssignments.isEmpty {
+            var assignments = ConfigStore.shared.config.menuBar.itemAssignments
+            var didChange = false
+            for (id, section) in migratedAssignments where assignments[id] == nil {
+                assignments[id] = section
+                didChange = true
+            }
+            if didChange {
+                ConfigStore.shared.config.menuBar.itemAssignments = assignments
+            }
+        }
+
         // Merge any previously known hidden items whose apps are still running, because
         // macOS 26/27 removes overflowed menu bar items from AX while collapsed.
         let scannedIDs = Set(updatedManaged.map(\.id))
         let runningPIDs = Set(NSWorkspace.shared.runningApplications.map(\.processIdentifier))
         for prev in self.managedItems where !scannedIDs.contains(prev.id) && runningPIDs.contains(prev.ownerPID) {
+            // 旧版按标题生成的 ID 会随标题变化产生幽灵项，不再重新并入
+            guard isIndexedItemID(prev.id) else { continue }
             var kept = prev
             if let assigned = savedAssignments[prev.id] {
                 kept.section = assigned
@@ -519,12 +545,19 @@ public final class MenuBarOrganizerController: NSObject, ObservableObject {
         let savedOrder = ConfigStore.shared.config.menuBar.itemOrder
         guard !savedOrder.isEmpty else { return items }
         var rank: [String: Int] = [:]
+        var legacyRank: [String: Int] = [:]
         for (idx, id) in savedOrder.enumerated() where rank[id] == nil {
             rank[id] = idx
+            if !isIndexedItemID(id) {
+                let prefix = itemPrefix(id)
+                if legacyRank[prefix] == nil {
+                    legacyRank[prefix] = idx
+                }
+            }
         }
         return items.enumerated().sorted { lhs, rhs in
-            let lRank = rank[lhs.element.id]
-            let rRank = rank[rhs.element.id]
+            let lRank = rank[lhs.element.id] ?? legacyRank[itemPrefix(lhs.element.id)]
+            let rRank = rank[rhs.element.id] ?? legacyRank[itemPrefix(rhs.element.id)]
             switch (lRank, rRank) {
             case let (l?, r?):
                 return l < r
@@ -536,6 +569,29 @@ public final class MenuBarOrganizerController: NSObject, ObservableObject {
                 return lhs.offset < rhs.offset
             }
         }.map(\.element)
+    }
+
+    private func itemPrefix(_ id: String) -> String {
+        id.components(separatedBy: "::").first ?? id
+    }
+
+    private func isIndexedItemID(_ id: String) -> Bool {
+        id.range(of: "::item\\d+$", options: .regularExpression) != nil
+    }
+
+    /// 从旧版按标题生成的配置里迁移分组设置（仅当该 App 只有一个状态项且旧分组一致时）。
+    private func legacySection(
+        for item: MenuBarStatusItemInfo,
+        in saved: [String: MenuBarItemSection],
+        scannedPrefixCounts: [String: Int]
+    ) -> MenuBarItemSection? {
+        let prefix = itemPrefix(item.id)
+        guard scannedPrefixCounts[prefix] == 1 else { return nil }
+        var sections = Set<MenuBarItemSection>()
+        for (key, section) in saved where itemPrefix(key) == prefix && !isIndexedItemID(key) {
+            sections.insert(section)
+        }
+        return sections.count == 1 ? sections.first : nil
     }
 
     private func scanForNewItemsIfNeeded() {
@@ -630,10 +686,14 @@ public final class MenuBarOrganizerController: NSObject, ObservableObject {
             if sectionChanged {
                 applyVisibilityForCurrentState()
             }
+            scheduleMenuBarOrderSync(for: targetSection)
             return
         }
 
-        guard sectionChanged else { return }
+        guard sectionChanged else {
+            scheduleMenuBarOrderSync(for: targetSection)
+            return
+        }
 
         guard MenuBarWindowService.isAccessibilityTrusted else {
             lastStatusMessage = "已更新分组；授予「辅助功能」权限后将自动同步拖动菜单栏图标位置。"
@@ -649,6 +709,60 @@ public final class MenuBarOrganizerController: NSObject, ObservableObject {
                 self.lastStatusMessage = nil
             }
             self.refreshItems()
+            self.scheduleMenuBarOrderSync(for: targetSection)
+        }
+    }
+
+    /// 设置页里拖动排序后，把「常显」分组的顺序用 ⌘ 拖动同步到真实菜单栏。
+    private func scheduleMenuBarOrderSync(for section: MenuBarItemSection) {
+        guard section == .alwaysShow else { return }
+        guard MenuBarWindowService.isAccessibilityTrusted else { return }
+        let desired = managedItems.filter { $0.section == section }
+        guard desired.count > 1 else { return }
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 400_000_000)
+            await self?.syncMenuBarOrder(desired)
+        }
+    }
+
+    private func syncMenuBarOrder(_ desired: [MenuBarStatusItemInfo]) async {
+        guard !isReorganizing else { return }
+        isReorganizing = true
+        defer { isReorganizing = false }
+
+        let desiredIDs = desired.map(\.id)
+
+        for _ in 0..<desired.count {
+            var current: [(id: String, frame: CGRect)] = []
+            for item in desired {
+                if let frame = MenuBarWindowService.currentFrame(for: item), frame.maxX > 0 {
+                    current.append((item.id, frame))
+                }
+            }
+            current.sort { $0.frame.minX < $1.frame.minX }
+
+            let visibleDesiredIDs = desiredIDs.filter { id in current.contains(where: { $0.id == id }) }
+            guard current.map(\.id) != visibleDesiredIDs else { return }
+
+            var mismatch = 0
+            while mismatch < min(current.count, visibleDesiredIDs.count),
+                  current[mismatch].id == visibleDesiredIDs[mismatch] {
+                mismatch += 1
+            }
+            guard mismatch < visibleDesiredIDs.count else { return }
+
+            let movingID = visibleDesiredIDs[mismatch]
+            guard let movingIndex = current.firstIndex(where: { $0.id == movingID }),
+                  movingIndex > mismatch
+            else { return }
+
+            let dragged = current[movingIndex]
+            let anchor = current[mismatch]
+            // 拖到锚点图标的左半边，松手后落在它前面
+            let start = CGPoint(x: dragged.frame.midX, y: dragged.frame.midY)
+            let end = CGPoint(x: anchor.frame.midX - 3, y: anchor.frame.midY)
+            _ = await MenuBarWindowService.performCommandDrag(from: start, to: end)
+            try? await Task.sleep(nanoseconds: 220_000_000)
         }
     }
 

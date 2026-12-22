@@ -11,6 +11,8 @@ public enum MacSaberConstants {
     public static let urlScheme = "sabeeer"
 
     public static let githubRepoSlug = "Aprilming/Sabeeer"
+    public static let githubRepoDisplayURL = "https://github.com/Aprilming/Sabeeer"
+    public static let githubRepoURL = URL(string: "https://github.com/Aprilming/Sabeeer")!
     public static let githubLatestReleaseAPI = URL(string: "https://api.github.com/repos/Aprilming/Sabeeer/releases/latest")!
     public static let githubReleasesPageURL = URL(string: "https://github.com/Aprilming/Sabeeer/releases")!
 

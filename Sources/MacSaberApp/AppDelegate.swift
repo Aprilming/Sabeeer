@@ -62,6 +62,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             }
         ))
 
+        setupMainMenu()
         setupMenuBar()
 
         ConfigStore.shared.$config
@@ -82,6 +83,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
         false
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        // 自动更新安装完成后由 UpdateService 主动重启，无需二次确认
+        if UpdateService.shared.phase == .installing {
+            return .terminateNow
+        }
+        guard ConfigStore.shared.config.confirmBeforeQuit else {
+            return .terminateNow
+        }
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "确认退出 Sabeeer？"
+        alert.informativeText = "退出后菜单栏图标、全局快捷键和后台模块都将停止运行。"
+        alert.addButton(withTitle: "退出")
+        alert.addButton(withTitle: "取消")
+        NSApp.activate(ignoringOtherApps: true)
+        return alert.runModal() == .alertFirstButtonReturn ? .terminateNow : .terminateCancel
     }
 
     func application(_ application: NSApplication, open urls: [URL]) {
@@ -106,6 +125,43 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                 SuperRightClickExecutor.shared.execute(payload)
             }
         }
+    }
+
+    private func setupMainMenu() {
+        let mainMenu = NSMenu()
+
+        let appMenuItem = NSMenuItem()
+        let appMenu = NSMenu(title: "Sabeeer")
+        appMenu.addItem(
+            withTitle: "关于 Sabeeer",
+            action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)),
+            keyEquivalent: ""
+        )
+        appMenu.addItem(.separator())
+        appMenu.addItem(
+            withTitle: "隐藏 Sabeeer",
+            action: #selector(NSApplication.hide(_:)),
+            keyEquivalent: "h"
+        )
+        appMenu.addItem(.separator())
+        appMenu.addItem(
+            withTitle: "退出 Sabeeer",
+            action: #selector(NSApplication.terminate(_:)),
+            keyEquivalent: "q"
+        )
+        appMenuItem.submenu = appMenu
+        mainMenu.addItem(appMenuItem)
+
+        let editMenuItem = NSMenuItem()
+        let editMenu = NSMenu(title: "编辑")
+        editMenu.addItem(withTitle: "剪切", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        editMenu.addItem(withTitle: "复制", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        editMenu.addItem(withTitle: "粘贴", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        editMenu.addItem(withTitle: "全选", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        editMenuItem.submenu = editMenu
+        mainMenu.addItem(editMenuItem)
+
+        NSApp.mainMenu = mainMenu
     }
 
     private func setupMenuBar() {
@@ -175,6 +231,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         updateItem.target = self
         menu.addItem(updateItem)
 
+        let projectItem = NSMenuItem(title: "项目地址", action: #selector(handleOpenProjectURL), keyEquivalent: "")
+        projectItem.target = self
+        menu.addItem(projectItem)
+
         let quitItem = NSMenuItem(title: "退出 Sabeeer", action: #selector(quitApp), keyEquivalent: "q")
         quitItem.target = self
         menu.addItem(quitItem)
@@ -196,6 +256,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         settingsNavigation.selection = .general
         openSettingsWindow()
         Task { await UpdateService.shared.checkForUpdates() }
+    }
+
+    @objc private func handleOpenProjectURL() {
+        NSWorkspace.shared.open(MacSaberConstants.githubRepoURL)
     }
 
     func openSettingsWindow(selectingModuleID moduleID: String? = nil) {
