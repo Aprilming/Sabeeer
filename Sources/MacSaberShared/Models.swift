@@ -1270,6 +1270,7 @@ public struct LaunchpadConfig: Codable, Equatable {
     public var optionKeyGrouping: Bool
     public var hotCorner: LaunchpadHotCorner
     public var trackpadGesture: LaunchpadTrackpadGesture
+    public var autoDisableSystemPinch: Bool
     public var hideDock: Bool
     public var backgroundStyle: LaunchpadBackgroundStyle
     public var solidBackgroundHex: String
@@ -1306,6 +1307,7 @@ public struct LaunchpadConfig: Codable, Equatable {
         optionKeyGrouping: Bool = true,
         hotCorner: LaunchpadHotCorner = .none,
         trackpadGesture: LaunchpadTrackpadGesture = .fourFingerPinch,
+        autoDisableSystemPinch: Bool = true,
         hideDock: Bool = false,
         backgroundStyle: LaunchpadBackgroundStyle = .systemWallpaper,
         solidBackgroundHex: String = "#23252A",
@@ -1339,6 +1341,7 @@ public struct LaunchpadConfig: Codable, Equatable {
         self.optionKeyGrouping = optionKeyGrouping
         self.hotCorner = hotCorner
         self.trackpadGesture = trackpadGesture
+        self.autoDisableSystemPinch = autoDisableSystemPinch
         self.hideDock = hideDock
         self.backgroundStyle = backgroundStyle
         self.solidBackgroundHex = solidBackgroundHex
@@ -1367,6 +1370,7 @@ public struct LaunchpadConfig: Codable, Equatable {
         case enabled, showInMenuBar, displayLocation, openBehavior
         case hotkey, previousPageHotkey, nextPageHotkey
         case optionKeyGrouping, hotCorner, trackpadGesture
+        case autoDisableSystemPinch
         case hideDock, backgroundStyle, solidBackgroundHex, customBackgroundImagePath
         case blurLevel, textColorMode, hideSearchMenuButton
         case rows, columns, iconSizeScale, gridMarginScale, folderWidthRatio, freeLayout
@@ -1399,6 +1403,7 @@ public struct LaunchpadConfig: Codable, Equatable {
         self.optionKeyGrouping = try c.decodeIfPresent(Bool.self, forKey: .optionKeyGrouping) ?? true
         self.hotCorner = try c.decodeIfPresent(LaunchpadHotCorner.self, forKey: .hotCorner) ?? .none
         self.trackpadGesture = try c.decodeIfPresent(LaunchpadTrackpadGesture.self, forKey: .trackpadGesture) ?? .fourFingerPinch
+        self.autoDisableSystemPinch = try c.decodeIfPresent(Bool.self, forKey: .autoDisableSystemPinch) ?? true
         self.hideDock = try c.decodeIfPresent(Bool.self, forKey: .hideDock) ?? false
         self.backgroundStyle = try c.decodeIfPresent(LaunchpadBackgroundStyle.self, forKey: .backgroundStyle) ?? .systemWallpaper
         self.solidBackgroundHex = try c.decodeIfPresent(String.self, forKey: .solidBackgroundHex) ?? "#23252A"

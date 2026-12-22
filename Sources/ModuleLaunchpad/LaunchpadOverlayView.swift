@@ -142,11 +142,13 @@ public struct LaunchpadFolderMetrics: Equatable {
     public static func compute(
         canvasSize: CGSize,
         gridMetrics: LaunchpadGridMetrics,
-        config cfg: LaunchpadConfig
+        config cfg: LaunchpadConfig,
+        appCount: Int
     ) -> LaunchpadFolderMetrics {
         let desiredIcon = gridMetrics.iconSize
         let minCellW = desiredIcon + 24
         let minCellH = desiredIcon + 38
+        let rowSpacing: CGFloat = 12
 
         let ratio = CGFloat(min(max(cfg.folderWidthRatio, 0.40), 0.90))
         let maxW = max(440, canvasSize.width - 72)
@@ -154,24 +156,36 @@ public struct LaunchpadFolderMetrics: Equatable {
         let preferredW = min(maxW, max(440, canvasSize.width * ratio))
         let cardWidth = min(maxW, max(preferredW, minCardW))
 
-        let preferredH = min(max(canvasSize.height * 0.56, 380), max(560, canvasSize.height * 0.64))
-        let maxH = max(380, canvasSize.height - 100)
-        let cardHeight = min(maxH, max(preferredH, 3 * minCellH + 72))
-
         let innerW = max(360, cardWidth - 64)
-        let innerH = max(300, cardHeight - 72)
 
         // Keep folder icons the same rendered size as page icons: reserve enough room
         // for iconSize + label, then fit the grid around that target.
         let targetCellW = max(gridMetrics.cellWidth * 0.92, 132, minCellW)
         let fittedColumns = max(3, Int((innerW / minCellW).rounded(.down)))
         let columns = min(max(Int((innerW / targetCellW).rounded()), 3), 9, fittedColumns)
-        let rows = min(max(Int((innerH / minCellH).rounded(.down)), 3), 4)
+
+        // Only lay out as many rows as the folder content needs (1...4), so a folder
+        // with one or two rows doesn't show an empty trailing row.
+        let contentRows = appCount <= 0 ? 1 : Int(ceil(Double(appCount) / Double(columns)))
+        let rows = min(max(contentRows, 1), 4)
         let perPage = columns * rows
+        let totalPages = max(1, Int(ceil(Double(appCount) / Double(perPage))))
+
+        // Card height follows the rows: top inset (26) + row grid + pager / bottom inset.
+        let topInset: CGFloat = 26
+        let pagerHeight: CGFloat = 8 + 7 + 16
+        let bottomInset = totalPages > 1 ? pagerHeight : topInset
+        let rowGridHeight = CGFloat(rows) * minCellH + CGFloat(max(rows - 1, 0)) * rowSpacing
+        let maxH = max(380, canvasSize.height - 100)
+        let cardHeight = min(maxH, max(rowGridHeight + topInset + bottomInset, 160))
+        let gridHeight = max(1, cardHeight - topInset - bottomInset)
 
         let cellW = innerW / CGFloat(columns)
-        let cellH = innerH / CGFloat(rows)
-        let fIconSize = min(desiredIcon, min(cellW - 24, cellH - 38))
+        let rowHeight = max(1, (gridHeight - CGFloat(max(rows - 1, 0)) * rowSpacing) / CGFloat(rows))
+        let fIconSize = min(desiredIcon, min(cellW - 24, rowHeight - 38))
+        let iconSize = max(36, fIconSize)
+        // Row pitch (tile + spacing) so hit-testing/drag rows follow the visible rows.
+        let cellH = iconSize + 38 + rowSpacing
 
         return LaunchpadFolderMetrics(
             cardWidth: cardWidth,
@@ -181,7 +195,7 @@ public struct LaunchpadFolderMetrics: Equatable {
             perPage: perPage,
             cellWidth: cellW,
             cellHeight: cellH,
-            iconSize: max(36, fIconSize)
+            iconSize: iconSize
         )
     }
 }
@@ -908,7 +922,7 @@ public struct LaunchpadOverlayView: View {
         canvasSize: CGSize,
         metrics: LaunchpadGridMetrics
     ) -> some View {
-        let fm = LaunchpadFolderMetrics.compute(canvasSize: canvasSize, gridMetrics: metrics, config: cfg)
+        let fm = LaunchpadFolderMetrics.compute(canvasSize: canvasSize, gridMetrics: metrics, config: cfg, appCount: folder.apps.count)
         let cardWidth = fm.cardWidth
         let cardHeight = fm.cardHeight
         let folderCols = fm.columns

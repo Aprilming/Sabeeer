@@ -406,7 +406,7 @@ public final class LaunchpadWindowController: NSObject, NSMenuDelegate {
         // 1. Open Folder right-click hit test
         if let folder = store.openFolder {
             if viewModel.folderGridFrameInCanvas.contains(canvasPoint) {
-                let fm = LaunchpadFolderMetrics.compute(canvasSize: canvasSize, gridMetrics: metrics, config: cfg)
+                let fm = LaunchpadFolderMetrics.compute(canvasSize: canvasSize, gridMetrics: metrics, config: cfg, appCount: folder.apps.count)
                 let folderCols = fm.columns
                 let perPage = fm.perPage
                 let totalPages = max(1, Int(ceil(Double(folder.apps.count) / Double(perPage))))
@@ -759,7 +759,7 @@ public final class LaunchpadWindowController: NSObject, NSMenuDelegate {
             let canvasSize = panel?.contentView?.bounds.size ?? NSScreen.main?.frame.size ?? CGSize(width: 1440, height: 900)
             let cfg = ConfigStore.shared.config.launchpad
             let gm = LaunchpadGridMetrics.compute(canvasSize: canvasSize, safeInsets: viewModel.safeInsets, config: cfg)
-            let fm = LaunchpadFolderMetrics.compute(canvasSize: canvasSize, gridMetrics: gm, config: cfg)
+            let fm = LaunchpadFolderMetrics.compute(canvasSize: canvasSize, gridMetrics: gm, config: cfg, appCount: folder.apps.count)
             let maxP = max(0, Int(ceil(Double(folder.apps.count) / Double(fm.perPage))) - 1)
             withAnimation(.easeOut(duration: 0.18)) {
                 viewModel.folderPageIndex = min(maxP, viewModel.folderPageIndex + 1)

@@ -197,6 +197,13 @@ struct GeneralSettingsView: View {
                                 Link("7w0v0w7@gmail.com", destination: URL(string: "mailto:7w0v0w7@gmail.com")!)
                                     .font(.system(size: 13))
                             }
+                            HStack(spacing: 6) {
+                                Text("主页：")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                Link("https://www.91kfc.vip/", destination: URL(string: "https://www.91kfc.vip/")!)
+                                    .font(.system(size: 13))
+                            }
                             VStack(alignment: .leading, spacing: 4) {
                                 Text("其他开源项目：")
                                     .font(.caption)

@@ -267,6 +267,19 @@ private struct LaunchpadSettingsTabContent: View {
 
     private var cfg: LaunchpadConfig { configStore.config.launchpad }
 
+    private var systemPinchTakeoverStatusText: String {
+        guard cfg.enabled else { return "系统捏合手势接管：经典启动台未启用" }
+        guard cfg.trackpadGesture != .none else { return "系统捏合手势接管：未选择捏合手势" }
+        guard cfg.autoDisableSystemPinch else { return "系统捏合手势接管：已关闭自动接管" }
+        if module.triggerService.isSystemPinchTakeoverActive {
+            return "已临时关闭系统四/五指捏合手势，退出 Sabeeer 或关闭此选项时恢复"
+        }
+        if !module.triggerService.isSystemPinchTakeoverAvailable {
+            return "当前系统不支持自动接管系统捏合手势"
+        }
+        return "系统捏合手势接管：等待生效"
+    }
+
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 12) {
@@ -518,7 +531,15 @@ private struct LaunchpadSettingsTabContent: View {
                                         : "未加载到多点触控框架")
                                         .font(.caption)
                                 }
-                                Text("提示：使用四指/五指在触控板上向内捏合可呼出经典启动台，向外张开可快速关闭。若系统自带手势产生冲突，可在「系统设置 → 触控板 → 更多手势」中关闭系统「启动台」手势。")
+                                HStack(spacing: 6) {
+                                    Circle()
+                                        .fill(module.triggerService.isSystemPinchTakeoverActive ? Color.green : Color.secondary)
+                                        .frame(width: 8, height: 8)
+                                    Text(systemPinchTakeoverStatusText)
+                                        .font(.caption)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                                Text("提示：使用四指/五指在触控板上向内捏合可呼出经典启动台，向外张开可快速关闭。开启「自动关闭系统捏合手势」后，Sabeeer 会临时关闭系统自带的多指捏合，避免呼出系统启动台 / Apps。")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                                     .fixedSize(horizontal: false, vertical: true)
@@ -530,6 +551,22 @@ private struct LaunchpadSettingsTabContent: View {
                     Text("通过原生多点触控监听识别捏合手势（向内捏合打开、向外张开关闭），点击右侧 ⓘ 查看状态与排查建议。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                    Divider()
+                        .padding(.top, 4)
+                    HStack(alignment: .top, spacing: 12) {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("自动关闭系统捏合手势")
+                                .font(.system(size: 13))
+                            Text("避免呼出系统自带的启动台 / Apps；macOS 26 起会一并关闭「显示桌面」的捏合手势。退出 Sabeeer 或关闭此项时恢复系统原设置。")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        Spacer(minLength: 8)
+                        Toggle("", isOn: $configStore.config.launchpad.autoDisableSystemPinch)
+                            .labelsHidden()
+                            .toggleStyle(.switch)
+                    }
                 }
             }
         }

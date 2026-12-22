@@ -279,6 +279,7 @@ public final class LaunchpadTriggerService {
 
     private var currentHotCorner: LaunchpadHotCorner = .none
     private var currentGesture: LaunchpadTrackpadGesture = .none
+    private var autoDisableSystemPinch = true
     private var isRunning = false
 
     private var globalMouseMonitor: Any?
@@ -296,22 +297,40 @@ public final class LaunchpadTriggerService {
         MultitouchPinchBridge.shared.connectedDeviceCount
     }
 
+    public var isSystemPinchTakeoverActive: Bool {
+        SystemPinchGestureTakeover.shared.isActive
+    }
+
+    public var isSystemPinchTakeoverAvailable: Bool {
+        SystemPinchGestureTakeover.shared.isAvailable
+    }
+
     public init() {}
 
-    public func start(hotCorner: LaunchpadHotCorner, gesture: LaunchpadTrackpadGesture) {
+    public func start(
+        hotCorner: LaunchpadHotCorner,
+        gesture: LaunchpadTrackpadGesture,
+        autoDisableSystemPinch: Bool = true
+    ) {
         isRunning = true
         currentHotCorner = hotCorner
         currentGesture = gesture
+        self.autoDisableSystemPinch = autoDisableSystemPinch
         configureHotCornerMonitor()
         configureMultitouchGesture()
         installWakeObserver()
     }
 
-    public func update(hotCorner: LaunchpadHotCorner, gesture: LaunchpadTrackpadGesture) {
+    public func update(
+        hotCorner: LaunchpadHotCorner,
+        gesture: LaunchpadTrackpadGesture,
+        autoDisableSystemPinch: Bool
+    ) {
         let cornerChanged = currentHotCorner != hotCorner
-        let gestureChanged = currentGesture != gesture
+        let gestureChanged = currentGesture != gesture || self.autoDisableSystemPinch != autoDisableSystemPinch
         currentHotCorner = hotCorner
         currentGesture = gesture
+        self.autoDisableSystemPinch = autoDisableSystemPinch
         guard isRunning else { return }
         if cornerChanged {
             configureHotCornerMonitor()
@@ -325,6 +344,7 @@ public final class LaunchpadTriggerService {
         isRunning = false
         teardownHotCornerMonitor()
         MultitouchPinchBridge.shared.stop()
+        SystemPinchGestureTakeover.shared.setActive(false)
         if let wakeObserver {
             NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)
             self.wakeObserver = nil
@@ -346,6 +366,9 @@ public final class LaunchpadTriggerService {
     }
 
     private func configureMultitouchGesture() {
+        let shouldTakeOverSystemPinch = isRunning && currentGesture != .none && autoDisableSystemPinch
+        SystemPinchGestureTakeover.shared.setActive(shouldTakeOverSystemPinch)
+
         guard isRunning, currentGesture != .none else {
             MultitouchPinchBridge.shared.stop()
             return

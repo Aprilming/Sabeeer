@@ -4,6 +4,12 @@ import MacSaberCore
 import MacSaberShared
 import SwiftUI
 
+private struct LaunchpadTriggerConfig: Equatable {
+    let hotCorner: LaunchpadHotCorner
+    let gesture: LaunchpadTrackpadGesture
+    let autoDisableSystemPinch: Bool
+}
+
 @MainActor
 public final class LaunchpadModule: ToolModule {
     public let id = "launchpad"
@@ -32,6 +38,9 @@ public final class LaunchpadModule: ToolModule {
         self.onOpenSettings = onOpenSettings
         self.onOpenBatterySettings = onOpenBatterySettings
         wireControllers()
+        if !ConfigStore.shared.config.launchpad.enabled {
+            SystemPinchGestureTakeover.shared.restoreIfNeeded()
+        }
     }
 
     private func wireControllers() {
@@ -80,7 +89,11 @@ public final class LaunchpadModule: ToolModule {
 
         let cfg = ConfigStore.shared.config.launchpad
         registerHotkey(cfg.hotkey)
-        triggerService.start(hotCorner: cfg.hotCorner, gesture: cfg.trackpadGesture)
+        triggerService.start(
+            hotCorner: cfg.hotCorner,
+            gesture: cfg.trackpadGesture,
+            autoDisableSystemPinch: cfg.autoDisableSystemPinch
+        )
         statusBarController.setVisible(cfg.showInMenuBar)
         windowController.prewarmBackgroundAsync()
 
@@ -94,11 +107,21 @@ public final class LaunchpadModule: ToolModule {
             .store(in: &cancellables)
 
         ConfigStore.shared.$config
-            .map { ($0.launchpad.hotCorner, $0.launchpad.trackpadGesture) }
-            .removeDuplicates { $0 == $1 }
+            .map { config in
+                LaunchpadTriggerConfig(
+                    hotCorner: config.launchpad.hotCorner,
+                    gesture: config.launchpad.trackpadGesture,
+                    autoDisableSystemPinch: config.launchpad.autoDisableSystemPinch
+                )
+            }
+            .removeDuplicates()
             .dropFirst()
-            .sink { [weak self] hotCorner, gesture in
-                self?.triggerService.update(hotCorner: hotCorner, gesture: gesture)
+            .sink { [weak self] triggerConfig in
+                self?.triggerService.update(
+                    hotCorner: triggerConfig.hotCorner,
+                    gesture: triggerConfig.gesture,
+                    autoDisableSystemPinch: triggerConfig.autoDisableSystemPinch
+                )
             }
             .store(in: &cancellables)
 
