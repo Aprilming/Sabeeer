@@ -3,7 +3,7 @@ import MacSaberCore
 import MacSaberShared
 import SwiftUI
 
-// MARK: - Native Right-Click & Hover Bridge
+// MARK: - Native Right-Click Bridge
 
 struct RightClickOverlay: NSViewRepresentable {
     let onRightClick: (NSView, NSPoint) -> Void
@@ -50,7 +50,6 @@ final class RightClickCatcherView: NSView {
 
 struct ClipboardEdgeContentView: View {
     @ObservedObject var viewModel: ClipboardPanelViewModel
-    @ObservedObject private var store = ClipboardStore.shared
     @ObservedObject private var configStore = ConfigStore.shared
     @Environment(\.colorScheme) private var colorScheme
 
@@ -95,8 +94,8 @@ struct ClipboardEdgeContentView: View {
                 .transition(.opacity)
             }
         }
-        .animation(.easeInOut(duration: 0.16), value: viewModel.previewItem?.id)
-        .animation(.easeInOut(duration: 0.18), value: viewModel.toastMessage)
+        .animation(.easeOut(duration: 0.14), value: viewModel.previewItem?.id)
+        .animation(.easeOut(duration: 0.16), value: viewModel.toastMessage)
     }
 
     private var topBar: some View {
@@ -133,7 +132,9 @@ struct ClipboardEdgeContentView: View {
                 )
             } else {
                 Button {
-                    viewModel.isSearchActive = true
+                    withAnimation(.easeOut(duration: 0.14)) {
+                        viewModel.isSearchActive = true
+                    }
                 } label: {
                     Image(systemName: "magnifyingglass")
                         .font(.system(size: 13, weight: .semibold))
@@ -164,7 +165,7 @@ struct ClipboardEdgeContentView: View {
                         tabPill(
                             title: board.name,
                             icon: nil,
-                            dotColor: Color(nsColor: NSColor(clipboardHex: board.colorHex) ?? .systemOrange),
+                            dotColor: ClipboardStore.shared.color(forHex: board.colorHex, fallback: .systemOrange),
                             isSelected: viewModel.selectedTab == .pinboard(board.id)
                         ) {
                             viewModel.selectedTab = .pinboard(board.id)
@@ -234,7 +235,7 @@ struct ClipboardEdgeContentView: View {
                     Divider()
 
                     Button("清空未收藏历史") {
-                        store.clearHistory(keepPinned: true)
+                        ClipboardStore.shared.clearHistory(keepPinned: true)
                     }
 
                     Button("打开剪贴板设置...") {
@@ -291,6 +292,10 @@ struct ClipboardEdgeContentView: View {
     @ViewBuilder
     private var cardsArea: some View {
         let items = viewModel.filteredItems
+        let magEnabled = configStore.config.clipboard.enableMagnificationEffect
+        let linkPreview = configStore.config.clipboard.enableLinkPreview
+        let isHistoryUnfiltered = viewModel.selectedTab == .history && viewModel.searchQuery.isEmpty
+
         if items.isEmpty {
             VStack(spacing: 8) {
                 Image(systemName: "doc.on.clipboard")
@@ -304,28 +309,34 @@ struct ClipboardEdgeContentView: View {
         } else if isHorizontal {
             ScrollViewReader { proxy in
                 ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(alignment: edge == .top ? .top : .bottom, spacing: 12) {
+                    LazyHStack(alignment: .center, spacing: 10) {
                         ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
-                            let scale = cardScale(for: index)
-                            let isSelected = index == viewModel.selectedIndex
+                            let distance = abs(index - viewModel.selectedIndex)
+                            let isSelected = distance == 0
+                            let scale = horizontalCardScale(distance: distance, enabled: magEnabled)
+                            let liftY: CGFloat = (isSelected && magEnabled) ? (edge == .top ? 5 : -6) : 0
+
                             ClipboardCardView(
                                 item: item,
                                 index: index,
-                                isLatestCurrent: index == 0 && viewModel.selectedTab == .history && viewModel.searchQuery.isEmpty,
+                                isLatestCurrent: index == 0 && isHistoryUnfiltered,
                                 isSelected: isSelected,
+                                isNeighbor: distance == 1,
                                 scale: scale,
-                                baseWidth: 244,
-                                baseHeight: 242,
-                                enableLinkPreview: configStore.config.clipboard.enableLinkPreview,
+                                liftOffset: CGSize(width: 0, height: liftY),
+                                baseWidth: 228,
+                                baseHeight: 228,
+                                enableLinkPreview: linkPreview,
                                 colorScheme: colorScheme,
                                 onHoverChanged: { hovering in
-                                    if hovering && configStore.config.clipboard.enableHoverSelection {
-                                        viewModel.selectIndex(index)
+                                    if hovering && ConfigStore.shared.config.clipboard.enableHoverSelection {
+                                        viewModel.handleHoverSelection(index: index)
                                     }
                                 },
                                 onClick: {
-                                    let plainOnly = configStore.config.clipboard.plainTextByDefault || NSEvent.modifierFlags.contains(.shift)
-                                    if configStore.config.clipboard.enableHoverSelection || isSelected {
+                                    let cfg = ConfigStore.shared.config.clipboard
+                                    let plainOnly = cfg.plainTextByDefault || NSEvent.modifierFlags.contains(.shift)
+                                    if cfg.enableHoverSelection || isSelected {
                                         viewModel.onPaste?(item, plainOnly)
                                     } else {
                                         viewModel.selectIndex(index)
@@ -336,19 +347,24 @@ struct ClipboardEdgeContentView: View {
                                     viewModel.onContextMenu?(item, view, point)
                                 }
                             )
+                            .equatable()
                             .id(item.id)
                         }
                     }
-                    .padding(.horizontal, 20)
-                    .padding(.top, edge == .top ? 10 : 8)
-                    .padding(.bottom, edge == .top ? 8 : 14)
-                    .frame(minHeight: 266, alignment: edge == .top ? .top : .bottom)
+                    .padding(.horizontal, 22)
+                    .padding(.top, edge == .top ? 10 : 14)
+                    .padding(.bottom, edge == .top ? 14 : 12)
+                    .frame(minHeight: 266)
                 }
-                .animation(.spring(response: 0.25, dampingFraction: 0.82), value: viewModel.selectedIndex)
-                .onChange(of: viewModel.selectedIndex) { newIndex in
-                    guard newIndex >= 0, newIndex < items.count else { return }
-                    withAnimation(.spring(response: 0.25, dampingFraction: 0.86)) {
-                        proxy.scrollTo(items[newIndex].id, anchor: .center)
+                .onChange(of: viewModel.scrollRequest) { req in
+                    guard let req else { return }
+                    if req.animated {
+                        let duration = req.isRapidRepeat ? 0.09 : 0.16
+                        withAnimation(.easeOut(duration: duration)) {
+                            proxy.scrollTo(req.itemID, anchor: .center)
+                        }
+                    } else {
+                        proxy.scrollTo(req.itemID, anchor: .leading)
                     }
                 }
             }
@@ -356,28 +372,34 @@ struct ClipboardEdgeContentView: View {
             // Vertical edge dock (left / right)
             ScrollViewReader { proxy in
                 ScrollView(.vertical, showsIndicators: false) {
-                    VStack(alignment: edge == .left ? .leading : .trailing, spacing: 10) {
+                    LazyVStack(alignment: .center, spacing: 10) {
                         ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
-                            let scale = verticalCardScale(for: index)
-                            let isSelected = index == viewModel.selectedIndex
+                            let distance = abs(index - viewModel.selectedIndex)
+                            let isSelected = distance == 0
+                            let scale = verticalCardScale(distance: distance, enabled: magEnabled)
+                            let liftX: CGFloat = (isSelected && magEnabled) ? (edge == .left ? 4 : -4) : 0
+
                             ClipboardCardView(
                                 item: item,
                                 index: index,
-                                isLatestCurrent: index == 0 && viewModel.selectedTab == .history && viewModel.searchQuery.isEmpty,
+                                isLatestCurrent: index == 0 && isHistoryUnfiltered,
                                 isSelected: isSelected,
+                                isNeighbor: distance == 1,
                                 scale: scale,
-                                baseWidth: 274,
-                                baseHeight: 168,
-                                enableLinkPreview: configStore.config.clipboard.enableLinkPreview,
+                                liftOffset: CGSize(width: liftX, height: 0),
+                                baseWidth: 270,
+                                baseHeight: 164,
+                                enableLinkPreview: linkPreview,
                                 colorScheme: colorScheme,
                                 onHoverChanged: { hovering in
-                                    if hovering && configStore.config.clipboard.enableHoverSelection {
-                                        viewModel.selectIndex(index)
+                                    if hovering && ConfigStore.shared.config.clipboard.enableHoverSelection {
+                                        viewModel.handleHoverSelection(index: index)
                                     }
                                 },
                                 onClick: {
-                                    let plainOnly = configStore.config.clipboard.plainTextByDefault || NSEvent.modifierFlags.contains(.shift)
-                                    if configStore.config.clipboard.enableHoverSelection || isSelected {
+                                    let cfg = ConfigStore.shared.config.clipboard
+                                    let plainOnly = cfg.plainTextByDefault || NSEvent.modifierFlags.contains(.shift)
+                                    if cfg.enableHoverSelection || isSelected {
                                         viewModel.onPaste?(item, plainOnly)
                                     } else {
                                         viewModel.selectIndex(index)
@@ -388,58 +410,58 @@ struct ClipboardEdgeContentView: View {
                                     viewModel.onContextMenu?(item, view, point)
                                 }
                             )
+                            .equatable()
                             .id(item.id)
                         }
                     }
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 10)
-                    .frame(maxWidth: .infinity, alignment: edge == .left ? .leading : .trailing)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 12)
+                    .frame(maxWidth: .infinity)
                 }
-                .animation(.spring(response: 0.25, dampingFraction: 0.82), value: viewModel.selectedIndex)
-                .onChange(of: viewModel.selectedIndex) { newIndex in
-                    guard newIndex >= 0, newIndex < items.count else { return }
-                    withAnimation(.spring(response: 0.25, dampingFraction: 0.86)) {
-                        proxy.scrollTo(items[newIndex].id, anchor: .center)
+                .onChange(of: viewModel.scrollRequest) { req in
+                    guard let req else { return }
+                    if req.animated {
+                        let duration = req.isRapidRepeat ? 0.09 : 0.16
+                        withAnimation(.easeOut(duration: duration)) {
+                            proxy.scrollTo(req.itemID, anchor: nil)
+                        }
+                    } else {
+                        proxy.scrollTo(req.itemID, anchor: .top)
                     }
                 }
             }
         }
     }
 
-    private func cardScale(for index: Int) -> CGFloat {
-        guard configStore.config.clipboard.enableMagnificationEffect else {
-            return 0.94
-        }
-        let distance = abs(index - viewModel.selectedIndex)
+    private func horizontalCardScale(distance: Int, enabled: Bool) -> CGFloat {
+        guard enabled else { return 0.985 }
         switch distance {
-        case 0: return 1.00
-        case 1: return 0.88
-        case 2: return 0.78
-        default: return 0.72
+        case 0: return 1.045
+        case 1: return 0.995
+        default: return 0.968
         }
     }
 
-    private func verticalCardScale(for index: Int) -> CGFloat {
-        guard configStore.config.clipboard.enableMagnificationEffect else {
-            return 0.96
-        }
-        let distance = abs(index - viewModel.selectedIndex)
+    private func verticalCardScale(distance: Int, enabled: Bool) -> CGFloat {
+        guard enabled else { return 0.985 }
         switch distance {
-        case 0: return 1.00
-        case 1: return 0.93
-        default: return 0.88
+        case 0: return 1.03
+        case 1: return 0.995
+        default: return 0.975
         }
     }
 }
 
-// MARK: - Paste-Style Card View
+// MARK: - Paste-Style Card View (GPU-Accelerated Transform & Equatable Short-Circuiting)
 
-struct ClipboardCardView: View {
+struct ClipboardCardView: View, Equatable {
     let item: ClipboardItem
     let index: Int
     let isLatestCurrent: Bool
     let isSelected: Bool
+    let isNeighbor: Bool
     let scale: CGFloat
+    let liftOffset: CGSize
     let baseWidth: CGFloat
     let baseHeight: CGFloat
     let enableLinkPreview: Bool
@@ -448,73 +470,105 @@ struct ClipboardCardView: View {
     let onClick: () -> Void
     let onRightClick: (NSView, NSPoint) -> Void
 
-    private var cardWidth: CGFloat { baseWidth * scale }
-    private var cardHeight: CGFloat { baseHeight * scale }
-    private var headerHeight: CGFloat { max(42, 54 * scale) }
+    static func == (lhs: ClipboardCardView, rhs: ClipboardCardView) -> Bool {
+        lhs.item == rhs.item
+            && lhs.index == rhs.index
+            && lhs.isLatestCurrent == rhs.isLatestCurrent
+            && lhs.isSelected == rhs.isSelected
+            && lhs.isNeighbor == rhs.isNeighbor
+            && lhs.scale == rhs.scale
+            && lhs.liftOffset == rhs.liftOffset
+            && lhs.baseWidth == rhs.baseWidth
+            && lhs.baseHeight == rhs.baseHeight
+            && lhs.enableLinkPreview == rhs.enableLinkPreview
+            && lhs.colorScheme == rhs.colorScheme
+    }
+
     private var headerColor: Color {
-        Color(nsColor: NSColor(clipboardHex: item.headerColorHex) ?? .systemBlue)
+        ClipboardStore.shared.color(forHex: item.headerColorHex, fallback: .systemBlue)
+    }
+
+    private var cardBackgroundColor: Color {
+        colorScheme == .dark ? Color(nsColor: .windowBackgroundColor) : Color.white
     }
 
     var body: some View {
+        // Stationary slot container keeps hit-testing & hover tracking areas 100% stable (zero hover oscillation),
+        // while the visual card inside scales & lifts purely on the GPU via CoreAnimation layer transforms.
+        ZStack {
+            visualCard
+                .frame(width: baseWidth, height: baseHeight)
+                .scaleEffect(scale)
+                .offset(liftOffset)
+                .animation(.interactiveSpring(response: 0.20, dampingFraction: 0.84), value: scale)
+                .animation(.interactiveSpring(response: 0.20, dampingFraction: 0.84), value: isSelected)
+        }
+        .frame(width: baseWidth, height: baseHeight)
+        .zIndex(isSelected ? 2 : (isNeighbor ? 1 : 0))
+        .contentShape(Rectangle())
+        .onHover(perform: onHoverChanged)
+        .onTapGesture(perform: onClick)
+        .overlay(RightClickOverlay(onRightClick: onRightClick))
+    }
+
+    private var visualCard: some View {
         VStack(spacing: 0) {
-            // Colored Header
+            // Colored Header (constant geometry & font sizes -> zero CoreText re-typesetting during magnification)
             HStack(spacing: 8) {
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(spacing: 5) {
                         Text(item.displayTitle)
-                            .font(.system(size: max(12, 15 * scale), weight: .bold))
+                            .font(.system(size: 14.5, weight: .bold))
                             .foregroundStyle(.white)
                             .lineLimit(1)
 
                         if isLatestCurrent {
                             Text("当前")
-                                .font(.system(size: max(9, 10.5 * scale), weight: .medium))
-                                .foregroundStyle(.white.opacity(0.9))
-                                .padding(.horizontal, 4)
+                                .font(.system(size: 10, weight: .medium))
+                                .foregroundStyle(.white.opacity(0.92))
+                                .padding(.horizontal, 4.5)
                                 .padding(.vertical, 1)
                                 .background(Capsule().fill(.white.opacity(0.22)))
                         }
                     }
 
                     Text(item.relativeTimeString())
-                        .font(.system(size: max(10, 11.5 * scale), weight: .regular))
+                        .font(.system(size: 11, weight: .regular))
                         .foregroundStyle(.white.opacity(0.88))
                         .lineLimit(1)
                 }
 
                 Spacer(minLength: 4)
 
-                // Source app icon
                 if let icon = ClipboardStore.shared.appIcon(for: item.sourceAppBundleID) {
                     Image(nsImage: icon)
                         .resizable()
                         .interpolation(.high)
-                        .frame(width: max(26, 36 * scale), height: max(26, 36 * scale))
-                        .clipShape(RoundedRectangle(cornerRadius: max(6, 8 * scale)))
-                        .shadow(color: .black.opacity(0.18), radius: 2, y: 1)
+                        .frame(width: 34, height: 34)
+                        .clipShape(RoundedRectangle(cornerRadius: 8))
                 } else {
                     Image(systemName: item.kind.symbolName)
-                        .font(.system(size: max(14, 18 * scale), weight: .semibold))
+                        .font(.system(size: 17, weight: .semibold))
                         .foregroundStyle(.white.opacity(0.9))
-                        .frame(width: max(26, 34 * scale), height: max(26, 34 * scale))
+                        .frame(width: 34, height: 34)
                         .background(RoundedRectangle(cornerRadius: 8).fill(.white.opacity(0.18)))
                 }
             }
-            .padding(.horizontal, max(10, 12 * scale))
-            .frame(height: headerHeight)
+            .padding(.horizontal, 12)
+            .frame(height: 52)
             .background(headerColor)
 
             // Body Content
             cardBody
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                .padding(.horizontal, max(10, 12 * scale))
-                .padding(.top, max(8, 10 * scale))
+                .padding(.horizontal, 12)
+                .padding(.top, 9)
                 .padding(.bottom, 4)
 
             // Footer
             HStack {
                 Text(item.footerMetadata)
-                    .font(.system(size: max(9.5, 11 * scale)))
+                    .font(.system(size: 10.5))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
 
@@ -522,41 +576,34 @@ struct ClipboardCardView: View {
 
                 if !item.pinboardIDs.isEmpty {
                     Image(systemName: "pin.fill")
-                        .font(.system(size: max(8.5, 10 * scale)))
+                        .font(.system(size: 9.5))
                         .foregroundStyle(.orange)
                 }
 
                 Text("\(index + 1)")
-                    .font(.system(size: max(9.5, 11 * scale), weight: .medium, design: .rounded))
+                    .font(.system(size: 10.5, weight: .medium, design: .rounded))
                     .foregroundStyle(.secondary.opacity(0.85))
             }
-            .padding(.horizontal, max(10, 12 * scale))
-            .padding(.bottom, max(7, 9 * scale))
+            .padding(.horizontal, 12)
+            .padding(.bottom, 8)
         }
-        .frame(width: cardWidth, height: cardHeight)
-        .background(colorScheme == .dark ? Color(nsColor: .windowBackgroundColor) : Color.white)
         .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .background(
+            // Shadow on vector Shape path allows Metal/CoreAnimation analytical rounded-rect shadow rendering
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(cardBackgroundColor)
+                .shadow(
+                    color: Color.black.opacity(isSelected ? 0.22 : 0.09),
+                    radius: isSelected ? 9 : 3.5,
+                    y: isSelected ? 5 : 2
+                )
+        )
         .overlay(
             RoundedRectangle(cornerRadius: 12, style: .continuous)
                 .stroke(
                     isSelected ? Color.accentColor : Color.primary.opacity(colorScheme == .dark ? 0.14 : 0.08),
-                    lineWidth: isSelected ? 2.8 : 0.8
+                    lineWidth: isSelected ? 2.5 : 0.8
                 )
-        )
-        .shadow(
-            color: Color.black.opacity(isSelected ? 0.22 : 0.10),
-            radius: isSelected ? 10 : 4,
-            y: isSelected ? 5 : 2
-        )
-        .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .onHover { hovering in
-            onHoverChanged(hovering)
-        }
-        .onTapGesture {
-            onClick()
-        }
-        .overlay(
-            RightClickOverlay(onRightClick: onRightClick)
         )
     }
 
@@ -564,10 +611,11 @@ struct ClipboardCardView: View {
     private var cardBody: some View {
         switch item.kind {
         case .text:
-            Text(item.text ?? "")
-                .font(.system(size: max(10.5, 12.5 * scale)))
+            Text(item.cardPreviewText)
+                .font(.system(size: 12))
                 .foregroundStyle(.primary)
                 .lineSpacing(2)
+                .lineLimit(8)
                 .multilineTextAlignment(.leading)
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
 
@@ -575,28 +623,31 @@ struct ClipboardCardView: View {
             if enableLinkPreview {
                 VStack(alignment: .leading, spacing: 6) {
                     Label("网页链接", systemImage: "safari")
-                        .font(.system(size: max(10, 11 * scale), weight: .medium))
+                        .font(.system(size: 11, weight: .medium))
                         .foregroundStyle(Color.accentColor)
-                    Text(item.text ?? "")
-                        .font(.system(size: max(10.5, 12 * scale)))
+                    Text(item.cardPreviewText)
+                        .font(.system(size: 11.5))
                         .foregroundStyle(Color.accentColor)
                         .underline()
+                        .lineLimit(6)
                         .multilineTextAlignment(.leading)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             } else {
-                Text(item.text ?? "")
-                    .font(.system(size: max(10.5, 12.5 * scale)))
+                Text(item.cardPreviewText)
+                    .font(.system(size: 12))
                     .foregroundStyle(.primary)
                     .lineSpacing(2)
+                    .lineLimit(8)
                     .multilineTextAlignment(.leading)
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             }
 
         case .image:
-            if let img = ClipboardStore.shared.loadImage(for: item) {
+            if let img = ClipboardStore.shared.thumbnailImage(for: item, maxPixelSize: 360) {
                 Image(nsImage: img)
                     .resizable()
+                    .interpolation(.medium)
                     .aspectRatio(contentMode: .fit)
                     .clipShape(RoundedRectangle(cornerRadius: 6))
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
@@ -611,24 +662,24 @@ struct ClipboardCardView: View {
             VStack(alignment: .leading, spacing: 6) {
                 let paths = item.filePaths ?? []
                 if let first = paths.first {
-                    let fileIcon = NSWorkspace.shared.icon(forFile: first)
+                    let fileIcon = ClipboardStore.shared.fileIcon(forPath: first)
                     HStack(spacing: 8) {
                         Image(nsImage: fileIcon)
                             .resizable()
-                            .frame(width: max(28, 36 * scale), height: max(28, 36 * scale))
+                            .frame(width: 34, height: 34)
                         VStack(alignment: .leading, spacing: 2) {
                             Text(URL(fileURLWithPath: first).lastPathComponent)
-                                .font(.system(size: max(11, 13 * scale), weight: .medium))
+                                .font(.system(size: 12.5, weight: .medium))
                                 .lineLimit(2)
                             if paths.count > 1 {
                                 Text("另有 \(paths.count - 1) 个项目")
-                                    .font(.system(size: max(9.5, 11 * scale)))
+                                    .font(.system(size: 10.5))
                                     .foregroundStyle(.secondary)
                             }
                         }
                     }
                     Text(first)
-                        .font(.system(size: max(9.5, 10.5 * scale)))
+                        .font(.system(size: 10.5))
                         .foregroundStyle(.secondary)
                         .lineLimit(2)
                         .truncationMode(.middle)
@@ -637,7 +688,7 @@ struct ClipboardCardView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
 
         case .color:
-            let swatchColor = Color(nsColor: NSColor(clipboardHex: item.text ?? "") ?? .systemBlue)
+            let swatchColor = ClipboardStore.shared.color(forHex: item.text ?? "", fallback: .systemBlue)
             VStack(spacing: 8) {
                 RoundedRectangle(cornerRadius: 8)
                     .fill(swatchColor)
@@ -646,8 +697,9 @@ struct ClipboardCardView: View {
                             .stroke(Color.primary.opacity(0.15), lineWidth: 0.8)
                     )
                 Text((item.text ?? "").uppercased())
-                    .font(.system(size: max(11, 13 * scale), weight: .semibold, design: .monospaced))
+                    .font(.system(size: 12.5, weight: .semibold, design: .monospaced))
                     .foregroundStyle(.primary)
+                    .lineLimit(1)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
@@ -658,7 +710,6 @@ struct ClipboardCardView: View {
 
 struct ClipboardFloatingStripView: View {
     @ObservedObject var viewModel: ClipboardPanelViewModel
-    @ObservedObject private var store = ClipboardStore.shared
     @ObservedObject private var configStore = ConfigStore.shared
 
     var body: some View {
@@ -715,7 +766,7 @@ struct ClipboardFloatingStripView: View {
                         }
                         Divider()
                         Button("清空未收藏历史") {
-                            store.clearHistory(keepPinned: true)
+                            ClipboardStore.shared.clearHistory(keepPinned: true)
                         }
                         Button("打开剪贴板设置...") {
                             viewModel.onOpenSettings?()
@@ -744,7 +795,7 @@ struct ClipboardFloatingStripView: View {
                         ForEach(configStore.config.clipboard.pinboards) { board in
                             stripTab(
                                 title: board.name,
-                                dotColor: Color(nsColor: NSColor(clipboardHex: board.colorHex) ?? .systemOrange),
+                                dotColor: ClipboardStore.shared.color(forHex: board.colorHex, fallback: .systemOrange),
                                 isSelected: viewModel.selectedTab == .pinboard(board.id)
                             ) {
                                 viewModel.selectedTab = .pinboard(board.id)
@@ -772,21 +823,48 @@ struct ClipboardFloatingStripView: View {
                 } else {
                     ScrollViewReader { proxy in
                         ScrollView(.vertical, showsIndicators: true) {
-                            LazyVStack(spacing: 4) {
+                            LazyVStack(spacing: 3) {
                                 ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
                                     let isSelected = index == viewModel.selectedIndex
-                                    floatingStripRow(item: item, index: index, isSelected: isSelected)
-                                        .id(item.id)
+                                    ClipboardStripRowView(
+                                        item: item,
+                                        index: index,
+                                        isSelected: isSelected,
+                                        onHoverChanged: { hovering in
+                                            if hovering && ConfigStore.shared.config.clipboard.enableHoverSelection {
+                                                viewModel.handleHoverSelection(index: index)
+                                            }
+                                        },
+                                        onClick: {
+                                            let cfg = ConfigStore.shared.config.clipboard
+                                            let plainOnly = cfg.plainTextByDefault || NSEvent.modifierFlags.contains(.shift)
+                                            if cfg.enableHoverSelection || isSelected {
+                                                viewModel.onPaste?(item, plainOnly)
+                                            } else {
+                                                viewModel.selectIndex(index)
+                                            }
+                                        },
+                                        onRightClick: { view, point in
+                                            viewModel.selectIndex(index)
+                                            viewModel.onContextMenu?(item, view, point)
+                                        }
+                                    )
+                                    .equatable()
+                                    .id(item.id)
                                 }
                             }
                             .padding(.horizontal, 8)
                             .padding(.vertical, 6)
                         }
-                        .animation(.spring(response: 0.22, dampingFraction: 0.85), value: viewModel.selectedIndex)
-                        .onChange(of: viewModel.selectedIndex) { newIndex in
-                            guard newIndex >= 0, newIndex < items.count else { return }
-                            withAnimation(.easeOut(duration: 0.16)) {
-                                proxy.scrollTo(items[newIndex].id, anchor: .center)
+                        .onChange(of: viewModel.scrollRequest) { req in
+                            guard let req else { return }
+                            if req.animated {
+                                let duration = req.isRapidRepeat ? 0.08 : 0.14
+                                withAnimation(.easeOut(duration: duration)) {
+                                    proxy.scrollTo(req.itemID, anchor: nil)
+                                }
+                            } else {
+                                proxy.scrollTo(req.itemID, anchor: .top)
                             }
                         }
                     }
@@ -828,8 +906,8 @@ struct ClipboardFloatingStripView: View {
                 .transition(.opacity)
             }
         }
-        .animation(.easeInOut(duration: 0.16), value: viewModel.previewItem?.id)
-        .animation(.easeInOut(duration: 0.18), value: viewModel.toastMessage)
+        .animation(.easeOut(duration: 0.14), value: viewModel.previewItem?.id)
+        .animation(.easeOut(duration: 0.16), value: viewModel.toastMessage)
     }
 
     private func stripTab(title: String, dotColor: Color?, isSelected: Bool, action: @escaping () -> Void) -> some View {
@@ -850,26 +928,42 @@ struct ClipboardFloatingStripView: View {
         }
         .buttonStyle(.plain)
     }
+}
 
-    private func floatingStripRow(item: ClipboardItem, index: Int, isSelected: Bool) -> some View {
-        let accentColor = Color(nsColor: NSColor(clipboardHex: item.headerColorHex) ?? .systemBlue)
+private struct ClipboardStripRowView: View, Equatable {
+    let item: ClipboardItem
+    let index: Int
+    let isSelected: Bool
+    let onHoverChanged: (Bool) -> Void
+    let onClick: () -> Void
+    let onRightClick: (NSView, NSPoint) -> Void
 
-        return HStack(spacing: 9) {
-            // Color bar
+    static func == (lhs: ClipboardStripRowView, rhs: ClipboardStripRowView) -> Bool {
+        lhs.item == rhs.item
+            && lhs.index == rhs.index
+            && lhs.isSelected == rhs.isSelected
+    }
+
+    var body: some View {
+        let accentColor = ClipboardStore.shared.color(forHex: item.headerColorHex, fallback: .systemBlue)
+
+        HStack(spacing: 9) {
+            // Color bar inside fixed-height slot so row height never jumps during hover/selection
             RoundedRectangle(cornerRadius: 2)
                 .fill(accentColor)
-                .frame(width: 3.5, height: isSelected ? 36 : 28)
+                .frame(width: 3.5, height: isSelected ? 32 : 22)
+                .frame(height: 32)
 
             // Thumbnail or App icon
-            if item.kind == .image, let img = ClipboardStore.shared.loadImage(for: item) {
+            if item.kind == .image, let img = ClipboardStore.shared.thumbnailImage(for: item, maxPixelSize: 80) {
                 Image(nsImage: img)
                     .resizable()
                     .aspectRatio(contentMode: .fill)
-                    .frame(width: 34, height: 34)
+                    .frame(width: 32, height: 32)
                     .clipShape(RoundedRectangle(cornerRadius: 6))
             } else if item.kind == .color {
                 RoundedRectangle(cornerRadius: 6)
-                    .fill(Color(nsColor: NSColor(clipboardHex: item.text ?? "") ?? .systemBlue))
+                    .fill(ClipboardStore.shared.color(forHex: item.text ?? "", fallback: .systemBlue))
                     .frame(width: 28, height: 28)
                     .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.primary.opacity(0.15), lineWidth: 0.5))
             } else if let icon = ClipboardStore.shared.appIcon(for: item.sourceAppBundleID) {
@@ -885,12 +979,12 @@ struct ClipboardFloatingStripView: View {
                     .background(RoundedRectangle(cornerRadius: 6).fill(accentColor.opacity(0.14)))
             }
 
-            // Text snippet & meta
+            // Text snippet & meta (fixed 1-line height eliminates vertical layout reflow across list)
             VStack(alignment: .leading, spacing: 2) {
                 Text(item.customTitle?.isEmpty == false ? "\(item.customTitle!) — \(item.compactPreviewText)" : item.compactPreviewText)
-                    .font(.system(size: isSelected ? 13 : 12.5, weight: isSelected ? .medium : .regular))
+                    .font(.system(size: 12.5, weight: isSelected ? .medium : .regular))
                     .foregroundStyle(.primary)
-                    .lineLimit(isSelected ? 2 : 1)
+                    .lineLimit(1)
 
                 HStack(spacing: 5) {
                     Text(item.kind.displayName)
@@ -922,36 +1016,20 @@ struct ClipboardFloatingStripView: View {
             }
         }
         .padding(.horizontal, 8)
-        .padding(.vertical, isSelected ? 8 : 6)
+        .padding(.vertical, 6)
         .background(
             RoundedRectangle(cornerRadius: 9, style: .continuous)
                 .fill(isSelected ? Color.accentColor.opacity(0.16) : Color.clear)
         )
         .overlay(
             RoundedRectangle(cornerRadius: 9, style: .continuous)
-                .stroke(isSelected ? Color.accentColor.opacity(0.7) : Color.clear, lineWidth: 1.2)
+                .stroke(isSelected ? Color.accentColor.opacity(0.68) : Color.clear, lineWidth: 1.1)
         )
-        .scaleEffect(isSelected ? 1.01 : 1.0)
+        .animation(.easeOut(duration: 0.11), value: isSelected)
         .contentShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
-        .onHover { hovering in
-            if hovering && configStore.config.clipboard.enableHoverSelection {
-                viewModel.selectIndex(index)
-            }
-        }
-        .onTapGesture {
-            let plainOnly = configStore.config.clipboard.plainTextByDefault || NSEvent.modifierFlags.contains(.shift)
-            if configStore.config.clipboard.enableHoverSelection || isSelected {
-                viewModel.onPaste?(item, plainOnly)
-            } else {
-                viewModel.selectIndex(index)
-            }
-        }
-        .overlay(
-            RightClickOverlay { view, point in
-                viewModel.selectIndex(index)
-                viewModel.onContextMenu?(item, view, point)
-            }
-        )
+        .onHover(perform: onHoverChanged)
+        .onTapGesture(perform: onClick)
+        .overlay(RightClickOverlay(onRightClick: onRightClick))
     }
 }
 
@@ -1018,7 +1096,7 @@ struct ClipboardQuickPreviewOverlay: View {
                             VStack(alignment: .leading, spacing: 6) {
                                 ForEach(item.filePaths ?? [], id: \.self) { path in
                                     HStack(spacing: 8) {
-                                        Image(nsImage: NSWorkspace.shared.icon(forFile: path))
+                                        Image(nsImage: ClipboardStore.shared.fileIcon(forPath: path))
                                             .resizable()
                                             .frame(width: 22, height: 22)
                                         Text(path)

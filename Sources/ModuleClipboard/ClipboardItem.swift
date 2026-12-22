@@ -42,21 +42,61 @@ public enum ClipboardItemKind: String, Codable, Equatable, Hashable {
 
 public struct ClipboardItem: Codable, Identifiable, Equatable, Hashable {
     public var id: UUID
-    public var kind: ClipboardItemKind
+    public var kind: ClipboardItemKind {
+        didSet { refreshDerivedDisplayCache() }
+    }
     public var customTitle: String?
-    public var text: String?
+    public var text: String? {
+        didSet { refreshDerivedDisplayCache() }
+    }
     public var rtfDataBase64: String?
     public var htmlString: String?
     public var imageFileName: String?
-    public var imageWidth: Int?
-    public var imageHeight: Int?
-    public var filePaths: [String]?
+    public var imageWidth: Int? {
+        didSet { refreshDerivedDisplayCache() }
+    }
+    public var imageHeight: Int? {
+        didSet { refreshDerivedDisplayCache() }
+    }
+    public var filePaths: [String]? {
+        didSet { refreshDerivedDisplayCache() }
+    }
     public var sourceAppBundleID: String?
     public var sourceAppName: String?
     public var headerColorHex: String
     public var createdAt: Date
     public var pinboardIDs: [UUID]
     public var contentHash: String
+
+    // Precomputed display strings so SwiftUI rendering & animations perform zero O(N) text scans
+    public private(set) var cardPreviewText: String = ""
+    public private(set) var compactPreviewText: String = ""
+    public private(set) var footerMetadata: String = ""
+
+    private static let fallbackDateFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "MM-dd HH:mm"
+        return formatter
+    }()
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case kind
+        case customTitle
+        case text
+        case rtfDataBase64
+        case htmlString
+        case imageFileName
+        case imageWidth
+        case imageHeight
+        case filePaths
+        case sourceAppBundleID
+        case sourceAppName
+        case headerColorHex
+        case createdAt
+        case pinboardIDs
+        case contentHash
+    }
 
     public init(
         id: UUID = UUID(),
@@ -92,6 +132,46 @@ public struct ClipboardItem: Codable, Identifiable, Equatable, Hashable {
         self.createdAt = createdAt
         self.pinboardIDs = pinboardIDs
         self.contentHash = contentHash
+        refreshDerivedDisplayCache()
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try c.decode(UUID.self, forKey: .id)
+        self.kind = try c.decode(ClipboardItemKind.self, forKey: .kind)
+        self.customTitle = try c.decodeIfPresent(String.self, forKey: .customTitle)
+        self.text = try c.decodeIfPresent(String.self, forKey: .text)
+        self.rtfDataBase64 = try c.decodeIfPresent(String.self, forKey: .rtfDataBase64)
+        self.htmlString = try c.decodeIfPresent(String.self, forKey: .htmlString)
+        self.imageFileName = try c.decodeIfPresent(String.self, forKey: .imageFileName)
+        self.imageWidth = try c.decodeIfPresent(Int.self, forKey: .imageWidth)
+        self.imageHeight = try c.decodeIfPresent(Int.self, forKey: .imageHeight)
+        self.filePaths = try c.decodeIfPresent([String].self, forKey: .filePaths)
+        self.sourceAppBundleID = try c.decodeIfPresent(String.self, forKey: .sourceAppBundleID)
+        self.sourceAppName = try c.decodeIfPresent(String.self, forKey: .sourceAppName)
+        self.headerColorHex = try c.decode(String.self, forKey: .headerColorHex)
+        self.createdAt = try c.decode(Date.self, forKey: .createdAt)
+        self.pinboardIDs = try c.decodeIfPresent([UUID].self, forKey: .pinboardIDs) ?? []
+        self.contentHash = try c.decode(String.self, forKey: .contentHash)
+        refreshDerivedDisplayCache()
+    }
+
+    public static func == (lhs: ClipboardItem, rhs: ClipboardItem) -> Bool {
+        lhs.id == rhs.id
+            && lhs.contentHash == rhs.contentHash
+            && lhs.kind == rhs.kind
+            && lhs.customTitle == rhs.customTitle
+            && lhs.headerColorHex == rhs.headerColorHex
+            && lhs.createdAt == rhs.createdAt
+            && lhs.pinboardIDs == rhs.pinboardIDs
+            && lhs.imageWidth == rhs.imageWidth
+            && lhs.imageHeight == rhs.imageHeight
+            && lhs.sourceAppBundleID == rhs.sourceAppBundleID
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(id)
+        hasher.combine(contentHash)
     }
 
     public var displayTitle: String {
@@ -121,51 +201,82 @@ public struct ClipboardItem: Codable, Identifiable, Equatable, Hashable {
         rtfDataBase64 != nil || htmlString != nil
     }
 
-    public var footerMetadata: String {
-        switch kind {
-        case .text, .link:
-            let count = text?.count ?? 0
-            return "\(count) 个字符"
-        case .image:
-            if let w = imageWidth, let h = imageHeight, w > 0, h > 0 {
-                return "\(w) × \(h)"
-            }
-            return "图片"
-        case .file:
-            let count = filePaths?.count ?? 0
-            if count == 1, let first = filePaths?.first {
-                return URL(fileURLWithPath: first).pathExtension.isEmpty
-                    ? "1 个项目"
-                    : ".\(URL(fileURLWithPath: first).pathExtension.lowercased())"
-            }
-            return "\(count) 个文件"
-        case .color:
-            return text?.uppercased() ?? "颜色"
+    private mutating func refreshDerivedDisplayCache() {
+        // 1. Card preview text (capped so CoreText never lays out thousands of offscreen lines in a small card)
+        if let raw = text, !raw.isEmpty {
+            let trimmedLeading = raw.drop(while: { $0 == "\n" || $0 == "\r" })
+            cardPreviewText = String(trimmedLeading.prefix(360))
+        } else {
+            cardPreviewText = ""
         }
-    }
 
-    public var compactPreviewText: String {
+        // 2. Single-line compact preview text (only scans first ~200 non-whitespace chars)
         switch kind {
         case .text, .link, .color:
             let raw = text ?? ""
-            let collapsed = raw
-                .replacingOccurrences(of: "\r\n", with: " ")
-                .replacingOccurrences(of: "\n", with: " ")
-                .replacingOccurrences(of: "\t", with: " ")
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            return collapsed.isEmpty ? "(空白文本)" : collapsed
+            let sample = raw.drop(while: { $0.isWhitespace || $0.isNewline }).prefix(200)
+            if sample.isEmpty {
+                compactPreviewText = "(空白文本)"
+            } else {
+                var collapsed = String()
+                collapsed.reserveCapacity(sample.count)
+                var lastWasSpace = false
+                for ch in sample {
+                    if ch.isWhitespace || ch.isNewline {
+                        if !lastWasSpace {
+                            collapsed.append(" ")
+                            lastWasSpace = true
+                        }
+                    } else {
+                        collapsed.append(ch)
+                        lastWasSpace = false
+                    }
+                }
+                compactPreviewText = collapsed
+            }
         case .image:
             if let w = imageWidth, let h = imageHeight, w > 0, h > 0 {
-                return "图片 (\(w) × \(h))"
+                compactPreviewText = "图片 (\(w) × \(h))"
+            } else {
+                compactPreviewText = "图片"
             }
-            return "图片"
         case .file:
-            guard let paths = filePaths, !paths.isEmpty else { return "文件" }
-            let firstName = URL(fileURLWithPath: paths[0]).lastPathComponent
-            if paths.count == 1 {
-                return firstName
+            if let paths = filePaths, !paths.isEmpty {
+                let firstName = URL(fileURLWithPath: paths[0]).lastPathComponent
+                compactPreviewText = paths.count == 1 ? firstName : "\(firstName) 等 \(paths.count) 项"
+            } else {
+                compactPreviewText = "文件"
             }
-            return "\(firstName) 等 \(paths.count) 项"
+        }
+
+        // 3. Footer metadata
+        switch kind {
+        case .text, .link:
+            if let text {
+                if text.utf8.count <= 65_536 {
+                    footerMetadata = "\(text.count) 个字符"
+                } else {
+                    footerMetadata = "约 \(max(1, text.utf8.count / 1024)) KB 文本"
+                }
+            } else {
+                footerMetadata = "0 个字符"
+            }
+        case .image:
+            if let w = imageWidth, let h = imageHeight, w > 0, h > 0 {
+                footerMetadata = "\(w) × \(h)"
+            } else {
+                footerMetadata = "图片"
+            }
+        case .file:
+            let count = filePaths?.count ?? 0
+            if count == 1, let first = filePaths?.first {
+                let ext = URL(fileURLWithPath: first).pathExtension
+                footerMetadata = ext.isEmpty ? "1 个项目" : ".\(ext.lowercased())"
+            } else {
+                footerMetadata = "\(count) 个文件"
+            }
+        case .color:
+            footerMetadata = text?.uppercased() ?? "颜色"
         }
     }
 
@@ -183,9 +294,7 @@ public struct ClipboardItem: Codable, Identifiable, Equatable, Hashable {
             let days = interval / 86400
             return "\(days) 天前"
         } else {
-            let formatter = DateFormatter()
-            formatter.dateFormat = "MM-dd HH:mm"
-            return formatter.string(from: createdAt)
+            return Self.fallbackDateFormatter.string(from: createdAt)
         }
     }
 
@@ -194,9 +303,9 @@ public struct ClipboardItem: Codable, Identifiable, Equatable, Hashable {
         if q.isEmpty { return true }
         if displayTitle.lowercased().contains(q) { return true }
         if kind.displayName.lowercased().contains(q) { return true }
-        if let text, text.lowercased().contains(q) { return true }
-        if let sourceAppName, sourceAppName.lowercased().contains(q) { return true }
-        if let filePaths, filePaths.contains(where: { $0.lowercased().contains(q) }) { return true }
+        if let text, text.range(of: q, options: [.caseInsensitive, .diacriticInsensitive]) != nil { return true }
+        if let sourceAppName, sourceAppName.range(of: q, options: .caseInsensitive) != nil { return true }
+        if let filePaths, filePaths.contains(where: { $0.range(of: q, options: .caseInsensitive) != nil }) { return true }
         return false
     }
 }

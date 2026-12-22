@@ -9,18 +9,36 @@ public enum ClipboardTab: Equatable, Hashable {
     case pinboard(UUID)
 }
 
+public struct ClipboardScrollRequest: Equatable {
+    public let itemID: UUID
+    public let animated: Bool
+    public let isRapidRepeat: Bool
+    public let token: UInt64
+}
+
 @MainActor
 public final class ClipboardPanelViewModel: ObservableObject {
     @Published public var selectedTab: ClipboardTab = .history {
-        didSet { clampSelection() }
+        didSet {
+            if oldValue != selectedTab {
+                rebuildFilteredItems(resetSelectionToTop: true)
+            }
+        }
     }
     @Published public var searchQuery: String = "" {
-        didSet { clampSelection() }
+        didSet {
+            if oldValue != searchQuery {
+                rebuildFilteredItems(resetSelectionToTop: true)
+            }
+        }
     }
     @Published public var isSearchActive: Bool = false
     @Published public var selectedIndex: Int = 0
     @Published public var previewItem: ClipboardItem? = nil
     @Published public var toastMessage: String? = nil
+
+    @Published public private(set) var filteredItems: [ClipboardItem] = []
+    @Published public private(set) var scrollRequest: ClipboardScrollRequest? = nil
 
     public var onPaste: ((ClipboardItem, Bool) -> Void)?
     public var onCopyOnly: ((ClipboardItem, Bool) -> Void)?
@@ -33,24 +51,51 @@ public final class ClipboardPanelViewModel: ObservableObject {
     public var onOpenSettings: (() -> Void)?
     public var onClose: (() -> Void)?
 
-    private var storeCancellable: AnyCancellable?
-    private var configCancellable: AnyCancellable?
+    private var itemsCancellable: AnyCancellable?
     private var toastTask: Task<Void, Never>?
+    private var isResettingForShow = false
+    private var scrollToken: UInt64 = 0
+    private var lastKeyboardMoveUptime: TimeInterval = 0
+    private var initialShowMouseLocation: NSPoint = .zero
+    private var hasMouseMovedSinceShow = false
 
     public init() {
-        storeCancellable = ClipboardStore.shared.objectWillChange.sink { [weak self] _ in
-            self?.objectWillChange.send()
-            DispatchQueue.main.async {
-                self?.clampSelection()
+        itemsCancellable = ClipboardStore.shared.$items
+            .sink { [weak self] newItems in
+                self?.rebuildFilteredItems(sourceItems: newItems, resetSelectionToTop: false)
             }
+    }
+
+    public var selectedItem: ClipboardItem? {
+        guard selectedIndex >= 0, selectedIndex < filteredItems.count else { return nil }
+        return filteredItems[selectedIndex]
+    }
+
+    public func resetForShow(initialMouseLocation: NSPoint = NSEvent.mouseLocation) {
+        isResettingForShow = true
+        initialShowMouseLocation = initialMouseLocation
+        hasMouseMovedSinceShow = false
+
+        if isSearchActive { isSearchActive = false }
+        if previewItem != nil { previewItem = nil }
+        if !searchQuery.isEmpty {
+            searchQuery = ""
         }
-        configCancellable = ConfigStore.shared.objectWillChange.sink { [weak self] _ in
-            self?.objectWillChange.send()
+        isResettingForShow = false
+
+        rebuildFilteredItems(resetSelectionToTop: true)
+        if let first = filteredItems.first {
+            emitScrollRequest(to: first.id, animated: false, isRapidRepeat: false)
         }
     }
 
-    public var filteredItems: [ClipboardItem] {
-        let all = ClipboardStore.shared.items
+    private func rebuildFilteredItems(
+        sourceItems: [ClipboardItem]? = nil,
+        resetSelectionToTop: Bool
+    ) {
+        guard !isResettingForShow else { return }
+
+        let all = sourceItems ?? ClipboardStore.shared.items
         let tabFiltered: [ClipboardItem]
         switch selectedTab {
         case .history:
@@ -58,30 +103,33 @@ public final class ClipboardPanelViewModel: ObservableObject {
         case .pinboard(let id):
             tabFiltered = all.filter { $0.pinboardIDs.contains(id) }
         }
-        if searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            return tabFiltered
+
+        let trimmedQuery = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        let result: [ClipboardItem]
+        if trimmedQuery.isEmpty {
+            result = tabFiltered
+        } else {
+            result = tabFiltered.filter { $0.matchesSearch(trimmedQuery) }
         }
-        return tabFiltered.filter { $0.matchesSearch(searchQuery) }
-    }
 
-    public var selectedItem: ClipboardItem? {
-        let list = filteredItems
-        guard selectedIndex >= 0, selectedIndex < list.count else { return nil }
-        return list[selectedIndex]
-    }
+        filteredItems = result
 
-    public func resetForShow() {
-        searchQuery = ""
-        isSearchActive = false
-        previewItem = nil
-        selectedIndex = 0
-        clampSelection()
+        if resetSelectionToTop {
+            if selectedIndex != 0 {
+                selectedIndex = 0
+            }
+            if let first = result.first {
+                emitScrollRequest(to: first.id, animated: false, isRapidRepeat: false)
+            }
+        } else {
+            clampSelection()
+        }
     }
 
     public func clampSelection() {
         let count = filteredItems.count
         if count == 0 {
-            selectedIndex = 0
+            if selectedIndex != 0 { selectedIndex = 0 }
         } else if selectedIndex >= count {
             selectedIndex = count - 1
         } else if selectedIndex < 0 {
@@ -89,21 +137,49 @@ public final class ClipboardPanelViewModel: ObservableObject {
         }
     }
 
+    /// Keyboard arrow navigation: updates selection and scrolls viewport smoothly (adapting to rapid key-repeat).
     public func moveSelection(by delta: Int) {
         let count = filteredItems.count
         guard count > 0 else { return }
         let next = min(max(0, selectedIndex + delta), count - 1)
-        if next != selectedIndex {
-            selectedIndex = next
-        }
+        guard next != selectedIndex else { return }
+
+        let now = ProcessInfo.processInfo.systemUptime
+        let isRapid = (now - lastKeyboardMoveUptime) < 0.085
+        lastKeyboardMoveUptime = now
+
+        selectedIndex = next
+        emitScrollRequest(to: filteredItems[next].id, animated: true, isRapidRepeat: isRapid)
     }
 
+    /// Direct selection (click / right-click): updates selection without forcing scroll centering.
     public func selectIndex(_ index: Int) {
-        let count = filteredItems.count
-        guard index >= 0, index < count else { return }
+        guard index >= 0, index < filteredItems.count else { return }
         if selectedIndex != index {
             selectedIndex = index
         }
+    }
+
+    /// Mouse hover selection: ignores accidental hover fires while panel slides in under a stationary cursor,
+    /// and never scrolls the track under the cursor (preventing hover-scroll oscillation).
+    public func handleHoverSelection(index: Int) {
+        if !hasMouseMovedSinceShow {
+            let current = NSEvent.mouseLocation
+            let dist = hypot(current.x - initialShowMouseLocation.x, current.y - initialShowMouseLocation.y)
+            guard dist > 3.0 else { return }
+            hasMouseMovedSinceShow = true
+        }
+        selectIndex(index)
+    }
+
+    private func emitScrollRequest(to id: UUID, animated: Bool, isRapidRepeat: Bool) {
+        scrollToken &+= 1
+        scrollRequest = ClipboardScrollRequest(
+            itemID: id,
+            animated: animated,
+            isRapidRepeat: isRapidRepeat,
+            token: scrollToken
+        )
     }
 
     public func togglePreviewForSelected() {

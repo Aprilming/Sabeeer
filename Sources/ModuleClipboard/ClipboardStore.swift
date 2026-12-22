@@ -1,8 +1,10 @@
 import AppKit
 import CryptoKit
 import Foundation
+import ImageIO
 import MacSaberCore
 import MacSaberShared
+import SwiftUI
 import Vision
 
 @MainActor
@@ -14,8 +16,17 @@ public final class ClipboardStore: ObservableObject {
     private var timer: Timer?
     private var lastChangeCount: Int = NSPasteboard.general.changeCount
     private let imageCache = NSCache<NSString, NSImage>()
+    private let thumbnailCache = NSCache<NSString, NSImage>()
     private let appIconCache = NSCache<NSString, NSImage>()
+    private let fileIconCache = NSCache<NSString, NSImage>()
     private var appColorCache: [String: String] = [:]
+    private var swiftUIColorCache: [String: Color] = [:]
+
+    private nonisolated static let persistenceQueue = DispatchQueue(
+        label: "com.ming.sabeeer.clipboard.persistence",
+        qos: .utility
+    )
+    private var pendingSaveWorkItem: DispatchWorkItem?
 
     private let ignoredPasteboardTypes: Set<String> = [
         "org.nspasteboard.ConcealedType",
@@ -26,8 +37,10 @@ public final class ClipboardStore: ObservableObject {
     ]
 
     private init() {
-        imageCache.countLimit = 80
-        appIconCache.countLimit = 60
+        imageCache.countLimit = 48
+        thumbnailCache.countLimit = 240
+        appIconCache.countLimit = 80
+        fileIconCache.countLimit = 120
         ensureDirectories()
         loadHistory()
     }
@@ -119,6 +132,7 @@ public final class ClipboardStore: ObservableObject {
                 if let img = NSImage(data: imageData) {
                     imageCache.setObject(img, forKey: fileName as NSString)
                 }
+                _ = thumbnailImage(for: item, maxPixelSize: 360)
                 insertOrPromote(item)
             } catch {
                 // Ignore write failure
@@ -352,6 +366,7 @@ public final class ClipboardStore: ObservableObject {
             items[idx].imageHeight = rep?.pixelsHigh ?? Int(rotated.size.height)
             if let fileName = items[idx].imageFileName {
                 imageCache.setObject(rotated, forKey: fileName as NSString)
+                invalidateThumbnails(for: fileName)
             }
             saveHistory()
             objectWillChange.send()
@@ -448,7 +463,7 @@ public final class ClipboardStore: ObservableObject {
         }
     }
 
-    // MARK: - Images & App Icons
+    // MARK: - Images, Thumbnails & Cached Icons/Colors
 
     public func loadImage(for item: ClipboardItem) -> NSImage? {
         guard let fileName = item.imageFileName else { return nil }
@@ -458,6 +473,44 @@ public final class ClipboardStore: ObservableObject {
         guard let url = item.imageURL, let img = NSImage(contentsOf: url) else { return nil }
         imageCache.setObject(img, forKey: fileName as NSString)
         return img
+    }
+
+    /// Downsampled pre-decoded thumbnail so card & list views never decode or scale 4K/5K full bitmaps during animation.
+    public func thumbnailImage(for item: ClipboardItem, maxPixelSize: Int = 360) -> NSImage? {
+        guard let fileName = item.imageFileName else { return nil }
+        let cacheKey = "\(fileName)#\(maxPixelSize)" as NSString
+        if let cached = thumbnailCache.object(forKey: cacheKey) {
+            return cached
+        }
+        guard let url = item.imageURL else { return nil }
+
+        let sourceOptions: [CFString: Any] = [kCGImageSourceShouldCache: false]
+        if let source = CGImageSourceCreateWithURL(url as CFURL, sourceOptions as CFDictionary) {
+            let thumbOptions: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceShouldCacheImmediately: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
+            ]
+            if let cgThumb = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbOptions as CFDictionary) {
+                let img = NSImage(cgImage: cgThumb, size: NSSize(width: cgThumb.width, height: cgThumb.height))
+                thumbnailCache.setObject(img, forKey: cacheKey)
+                return img
+            }
+        }
+
+        // Fallback if ImageIO thumbnail creation fails
+        if let full = loadImage(for: item) {
+            thumbnailCache.setObject(full, forKey: cacheKey)
+            return full
+        }
+        return nil
+    }
+
+    private func invalidateThumbnails(for fileName: String) {
+        for px in [80, 120, 360, 480] {
+            thumbnailCache.removeObject(forKey: "\(fileName)#\(px)" as NSString)
+        }
     }
 
     public func appIcon(for bundleID: String?) -> NSImage? {
@@ -472,6 +525,28 @@ public final class ClipboardStore: ObservableObject {
         icon.size = NSSize(width: 64, height: 64)
         appIconCache.setObject(icon, forKey: bundleID as NSString)
         return icon
+    }
+
+    public func fileIcon(forPath path: String) -> NSImage {
+        if let cached = fileIconCache.object(forKey: path as NSString) {
+            return cached
+        }
+        let icon = NSWorkspace.shared.icon(forFile: path)
+        icon.size = NSSize(width: 64, height: 64)
+        fileIconCache.setObject(icon, forKey: path as NSString)
+        return icon
+    }
+
+    public func color(forHex hex: String, fallback: NSColor = .systemBlue) -> Color {
+        if let cached = swiftUIColorCache[hex] {
+            return cached
+        }
+        let resolved = Color(nsColor: NSColor(clipboardHex: hex) ?? fallback)
+        if swiftUIColorCache.count > 256 {
+            swiftUIColorCache.removeAll(keepingCapacity: true)
+        }
+        swiftUIColorCache[hex] = resolved
+        return resolved
     }
 
     private func resolveHeaderColorHex(bundleID: String?, fallback: String) -> String {
@@ -513,16 +588,26 @@ public final class ClipboardStore: ObservableObject {
     }
 
     private func saveHistory() {
-        ensureDirectories()
-        let encoder = JSONEncoder()
-        if let data = try? encoder.encode(items) {
-            try? data.write(to: MacSaberConstants.clipboardHistoryFileURL, options: .atomic)
+        let snapshot = items
+        let targetURL = MacSaberConstants.clipboardHistoryFileURL
+        let clipDir = MacSaberConstants.clipboardDirectory
+
+        pendingSaveWorkItem?.cancel()
+        let work = DispatchWorkItem {
+            try? FileManager.default.createDirectory(at: clipDir, withIntermediateDirectories: true)
+            let encoder = JSONEncoder()
+            if let data = try? encoder.encode(snapshot) {
+                try? data.write(to: targetURL, options: .atomic)
+            }
         }
+        pendingSaveWorkItem = work
+        Self.persistenceQueue.asyncAfter(deadline: .now() + 0.05, execute: work)
     }
 
     private func deleteImageFileIfNeeded(for item: ClipboardItem) {
         guard let fileName = item.imageFileName, let url = item.imageURL else { return }
         imageCache.removeObject(forKey: fileName as NSString)
+        invalidateThumbnails(for: fileName)
         try? FileManager.default.removeItem(at: url)
     }
 

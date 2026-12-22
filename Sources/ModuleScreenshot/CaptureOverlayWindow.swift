@@ -33,9 +33,9 @@ public final class CaptureSessionController {
         Task { @MainActor [weak self] in
             guard let self else { return }
             do {
-                let displays = try await ScreenCaptureEngine.captureAllDisplays(
-                    excludingPID: ProcessInfo.processInfo.processIdentifier
-                )
+                // Capture overlays are not on screen yet, so our own windows
+                // (Launchpad, battery, shelf…) are intentionally included.
+                let displays = try await ScreenCaptureEngine.captureAllDisplays()
                 self.presentOverlays(for: displays)
             } catch {
                 self.isActive = false

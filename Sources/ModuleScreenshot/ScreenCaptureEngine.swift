@@ -190,15 +190,30 @@ public enum ScreenCaptureEngine {
         return cropped
     }
 
+    @MainActor
     private static func extractWindowRects(
         from windows: [SCWindow],
         displayQuartzFrame: CGRect,
         excludingPID: pid_t?
     ) -> [CGRect] {
-        var rects: [CGRect] = []
+        var candidates: [(layer: Int, rect: CGRect)] = []
         let skipOwners: Set<String> = ["Window Server", "WindowServer", "Dock", "Control Center", "Notification Center"]
+        let ownPID = ProcessInfo.processInfo.processIdentifier
+        // Own-app panels (Launchpad, battery, shelf, clipboard…) often live above layer 0;
+        // only snap to those that are actually visible.
+        let ownVisibleWindowNumbers: Set<Int> = Set(
+            NSApp.windows
+                .filter { $0.isVisible && $0.alphaValue > 0.01 }
+                .map(\.windowNumber)
+        )
         for win in windows {
-            guard win.isOnScreen, win.windowLayer == 0 else { continue }
+            guard win.isOnScreen else { continue }
+            let isOwn = win.owningApplication?.processID == ownPID
+            if isOwn {
+                guard ownVisibleWindowNumbers.contains(Int(win.windowID)) else { continue }
+            } else {
+                guard win.windowLayer == 0 else { continue }
+            }
             if let pid = excludingPID, win.owningApplication?.processID == pid { continue }
             if let appName = win.owningApplication?.applicationName, skipOwners.contains(appName) { continue }
             let f = win.frame
@@ -211,9 +226,16 @@ public enum ScreenCaptureEngine {
                 width: clipped.width,
                 height: clipped.height
             )
-            rects.append(local)
+            candidates.append((win.windowLayer, local))
         }
-        return rects
+        // Higher layers sit in front; keep original order within the same layer.
+        return candidates.enumerated()
+            .sorted { lhs, rhs in
+                lhs.element.layer != rhs.element.layer
+                    ? lhs.element.layer > rhs.element.layer
+                    : lhs.offset < rhs.offset
+            }
+            .map(\.element.rect)
     }
 
     // MARK: - OCR (Vision)

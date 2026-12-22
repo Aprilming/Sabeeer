@@ -6,12 +6,16 @@ import SwiftUI
 
 private final class ClipboardFloatingPanel: NSPanel {
     var onKeyDown: ((NSEvent) -> Bool)?
+    var onScrollWheel: ((NSEvent) -> Bool)?
 
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
 
     override func sendEvent(_ event: NSEvent) {
         if event.type == .keyDown, onKeyDown?(event) == true {
+            return
+        }
+        if event.type == .scrollWheel, onScrollWheel?(event) == true {
             return
         }
         super.sendEvent(event)
@@ -33,11 +37,16 @@ public final class ClipboardPanelController: NSObject, NSMenuDelegate {
     private var isContextMenuOpen = false
     private var isModalOpen = false
     private var currentRenderedStyle: ClipboardDisplayStyle?
+    private var visibilityAnimationID: UInt64 = 0
+    private var isHidingPanel = false
+
+    private static let floatingRoundedMaskImage = makeRoundedMaskImage(cornerRadius: 14)
 
     public var onOpenSettings: (() -> Void)?
 
     public var isVisible: Bool {
-        panel?.isVisible ?? false
+        guard let panel else { return false }
+        return panel.isVisible && !isHidingPanel
     }
 
     public override init() {
@@ -101,6 +110,9 @@ public final class ClipboardPanelController: NSObject, NSMenuDelegate {
         p.onKeyDown = { [weak self] event in
             self?.handleKeyDown(event) ?? false
         }
+        p.onScrollWheel = { [weak self] event in
+            self?.handleScrollWheel(event) ?? false
+        }
 
         visualEffectView.material = .hudWindow
         visualEffectView.blendingMode = .behindWindow
@@ -112,6 +124,7 @@ public final class ClipboardPanelController: NSObject, NSMenuDelegate {
 
         p.contentView = visualEffectView
         panel = p
+        rebuildHostingViewIfNeeded()
     }
 
     // MARK: - Show / Hide / Toggle
@@ -127,7 +140,10 @@ public final class ClipboardPanelController: NSObject, NSMenuDelegate {
     public func show() {
         guard let panel else { return }
 
-        if !isVisible {
+        visibilityAnimationID &+= 1
+        isHidingPanel = false
+
+        if !panel.isVisible || panel.alphaValue < 0.99 {
             let front = NSWorkspace.shared.frontmostApplication
             if front?.processIdentifier != ProcessInfo.processInfo.processIdentifier {
                 previousApp = front
@@ -135,40 +151,42 @@ public final class ClipboardPanelController: NSObject, NSMenuDelegate {
             lastMouseLocation = NSEvent.mouseLocation
         }
 
-        viewModel.resetForShow()
+        viewModel.resetForShow(initialMouseLocation: lastMouseLocation)
         rebuildHostingViewIfNeeded()
 
         let cfg = ConfigStore.shared.config.clipboard
         let targetFrame = computeTargetFrame(style: cfg.displayStyle, edge: cfg.edgePosition)
+        let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
 
         applyPanelChrome(style: cfg.displayStyle, edge: cfg.edgePosition)
 
-        // Start off-screen for slide-in (edgeDock) or slightly scaled/transparent (floatingStrip)
-        if cfg.displayStyle == .edgeDock {
-            let startFrame = offscreenFrame(for: targetFrame, edge: cfg.edgePosition)
-            panel.setFrame(startFrame, display: true)
-            panel.alphaValue = 0.0
-            panel.makeKeyAndOrderFront(nil)
+        // Pre-size & flush SwiftUI layout once at exact target dimensions so the slide animation is pure WindowServer translation
+        if panel.frame.size != targetFrame.size {
+            panel.setFrame(targetFrame, display: false)
+        }
+        visualEffectView.layoutSubtreeIfNeeded()
 
-            NSAnimationContext.runAnimationGroup { ctx in
-                ctx.duration = 0.22
-                ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
-                panel.animator().setFrame(targetFrame, display: true)
-                panel.animator().alphaValue = 1.0
-            }
+        let startOrigin: NSPoint
+        if reduceMotion {
+            startOrigin = targetFrame.origin
+        } else if cfg.displayStyle == .edgeDock {
+            startOrigin = offscreenOrigin(for: targetFrame, edge: cfg.edgePosition, distance: 36)
         } else {
-            var startFrame = targetFrame
-            startFrame.origin.y += 8
-            panel.setFrame(startFrame, display: true)
-            panel.alphaValue = 0.0
-            panel.makeKeyAndOrderFront(nil)
+            startOrigin = NSPoint(x: targetFrame.origin.x, y: targetFrame.origin.y + 8)
+        }
 
-            NSAnimationContext.runAnimationGroup { ctx in
-                ctx.duration = 0.16
-                ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
-                panel.animator().setFrame(targetFrame, display: true)
-                panel.animator().alphaValue = 1.0
+        panel.setFrameOrigin(startOrigin)
+        panel.alphaValue = 0.0
+        panel.makeKeyAndOrderFront(nil)
+
+        let duration: TimeInterval = (cfg.displayStyle == .edgeDock) ? 0.18 : 0.14
+        NSAnimationContext.runAnimationGroup { ctx in
+            ctx.duration = reduceMotion ? 0.11 : duration
+            ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.2, 0.9, 0.25, 1.0)
+            if startOrigin != targetFrame.origin {
+                panel.animator().setFrameOrigin(targetFrame.origin)
             }
+            panel.animator().alphaValue = 1.0
         }
 
         installDismissMonitors()
@@ -178,33 +196,44 @@ public final class ClipboardPanelController: NSObject, NSMenuDelegate {
         guard let panel, panel.isVisible else { return }
         removeDismissMonitors()
 
+        visibilityAnimationID &+= 1
+        let animID = visibilityAnimationID
+
         if !animated {
+            isHidingPanel = false
             panel.orderOut(nil)
             panel.alphaValue = 1.0
             return
         }
 
+        isHidingPanel = true
         let cfg = ConfigStore.shared.config.clipboard
-        if cfg.displayStyle == .edgeDock {
-            let endFrame = offscreenFrame(for: panel.frame, edge: cfg.edgePosition)
+        let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+
+        if cfg.displayStyle == .edgeDock && !reduceMotion {
+            let endOrigin = offscreenOrigin(for: panel.frame, edge: cfg.edgePosition, distance: 28)
             NSAnimationContext.runAnimationGroup({ ctx in
-                ctx.duration = 0.16
-                ctx.timingFunction = CAMediaTimingFunction(name: .easeIn)
-                panel.animator().setFrame(endFrame, display: true)
+                ctx.duration = 0.13
+                ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.4, 0.0, 1.0, 1.0)
+                panel.animator().setFrameOrigin(endOrigin)
                 panel.animator().alphaValue = 0.0
-            }, completionHandler: {
-                Task { @MainActor in
+            }, completionHandler: { [weak self] in
+                Task { @MainActor [weak self] in
+                    guard let self, self.visibilityAnimationID == animID else { return }
+                    self.isHidingPanel = false
                     panel.orderOut(nil)
                     panel.alphaValue = 1.0
                 }
             })
         } else {
             NSAnimationContext.runAnimationGroup({ ctx in
-                ctx.duration = 0.12
+                ctx.duration = 0.11
                 ctx.timingFunction = CAMediaTimingFunction(name: .easeIn)
                 panel.animator().alphaValue = 0.0
-            }, completionHandler: {
-                Task { @MainActor in
+            }, completionHandler: { [weak self] in
+                Task { @MainActor [weak self] in
+                    guard let self, self.visibilityAnimationID == animID else { return }
+                    self.isHidingPanel = false
                     panel.orderOut(nil)
                     panel.alphaValue = 1.0
                 }
@@ -213,15 +242,16 @@ public final class ClipboardPanelController: NSObject, NSMenuDelegate {
     }
 
     private func relayoutForCurrentConfig(animated: Bool) {
-        guard let panel, panel.isVisible else { return }
+        guard let panel, panel.isVisible, !isHidingPanel else { return }
+        visibilityAnimationID &+= 1
         rebuildHostingViewIfNeeded()
         let cfg = ConfigStore.shared.config.clipboard
         applyPanelChrome(style: cfg.displayStyle, edge: cfg.edgePosition)
         let targetFrame = computeTargetFrame(style: cfg.displayStyle, edge: cfg.edgePosition)
-        if animated {
+        if animated && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
             NSAnimationContext.runAnimationGroup { ctx in
-                ctx.duration = 0.22
-                ctx.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+                ctx.duration = 0.20
+                ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.2, 0.9, 0.25, 1.0)
                 panel.animator().setFrame(targetFrame, display: true)
             }
         } else {
@@ -267,7 +297,7 @@ public final class ClipboardPanelController: NSObject, NSMenuDelegate {
         case .floatingStrip:
             panel.isMovableByWindowBackground = true
             visualEffectView.layer?.cornerRadius = 14
-            visualEffectView.maskImage = Self.makeRoundedMaskImage(cornerRadius: 14)
+            visualEffectView.maskImage = Self.floatingRoundedMaskImage
         }
     }
 
@@ -319,15 +349,90 @@ public final class ClipboardPanelController: NSObject, NSMenuDelegate {
         }
     }
 
-    private func offscreenFrame(for target: NSRect, edge: ClipboardEdgePosition) -> NSRect {
-        var f = target
+    private func offscreenOrigin(for target: NSRect, edge: ClipboardEdgePosition, distance: CGFloat) -> NSPoint {
+        var origin = target.origin
         switch edge {
-        case .bottom: f.origin.y -= target.height * 0.45
-        case .top: f.origin.y += target.height * 0.45
-        case .left: f.origin.x -= target.width * 0.45
-        case .right: f.origin.x += target.width * 0.45
+        case .bottom: origin.y -= distance
+        case .top: origin.y += distance
+        case .left: origin.x -= distance
+        case .right: origin.x += distance
         }
-        return f
+        return origin
+    }
+
+    // MARK: - Mouse Wheel (vertical wheel -> horizontal card track)
+
+    private var wheelAccumulator: CGFloat = 0
+
+    private func handleScrollWheel(_ event: NSEvent) -> Bool {
+        let cfg = ConfigStore.shared.config.clipboard
+        guard cfg.displayStyle == .edgeDock, cfg.edgePosition.isHorizontal else { return false }
+        guard viewModel.previewItem == nil else { return false }
+        // Native horizontal gestures (trackpad swipe / Shift+wheel / tilt wheel) already work
+        guard abs(event.scrollingDeltaY) > abs(event.scrollingDeltaX) else { return false }
+        guard let contentView = panel?.contentView else { return false }
+
+        let pointInContent = contentView.convert(event.locationInWindow, from: nil)
+        if let scrollView = horizontalScrollView(at: pointInContent, in: contentView),
+           let converted = Self.verticalToHorizontalScrollEvent(event) {
+            scrollView.scrollWheel(with: converted)
+            return true
+        }
+
+        // Fallback: step selection per wheel notch if no backing NSScrollView is found
+        let delta = event.hasPreciseScrollingDeltas ? event.scrollingDeltaY / 40 : event.scrollingDeltaY
+        wheelAccumulator += delta
+        while abs(wheelAccumulator) >= 1 {
+            let step = wheelAccumulator > 0 ? -1 : 1
+            viewModel.moveSelection(by: step)
+            wheelAccumulator += wheelAccumulator > 0 ? -1 : 1
+        }
+        return true
+    }
+
+    private func horizontalScrollView(at point: NSPoint, in root: NSView) -> NSScrollView? {
+        func isHorizontallyScrollable(_ sv: NSScrollView) -> Bool {
+            guard let doc = sv.documentView else { return false }
+            return doc.frame.width > sv.contentView.bounds.width + 1
+        }
+
+        // 1. Walk up from the hit-tested view
+        var view = root.hitTest(point)
+        while let v = view {
+            if let sv = v as? NSScrollView, isHorizontallyScrollable(sv) { return sv }
+            view = v.superview
+        }
+
+        // 2. Deepest scroll view whose frame contains the point
+        var best: NSScrollView?
+        func search(_ v: NSView) {
+            for sub in v.subviews where !sub.isHidden {
+                let local = sub.convert(point, from: root)
+                guard sub.bounds.contains(local) else { continue }
+                if let sv = sub as? NSScrollView, isHorizontallyScrollable(sv) { best = sv }
+                search(sub)
+            }
+        }
+        search(root)
+        return best
+    }
+
+    private static func verticalToHorizontalScrollEvent(_ event: NSEvent) -> NSEvent? {
+        guard let cg = event.cgEvent?.copy() else { return nil }
+        let intPairs: [(CGEventField, CGEventField)] = [
+            (.scrollWheelEventDeltaAxis1, .scrollWheelEventDeltaAxis2),
+            (.scrollWheelEventPointDeltaAxis1, .scrollWheelEventPointDeltaAxis2),
+        ]
+        for (vertical, horizontal) in intPairs {
+            cg.setIntegerValueField(horizontal, value: cg.getIntegerValueField(vertical))
+            cg.setIntegerValueField(vertical, value: 0)
+        }
+        cg.setDoubleValueField(
+            .scrollWheelEventFixedPtDeltaAxis2,
+            value: cg.getDoubleValueField(.scrollWheelEventFixedPtDeltaAxis1)
+        )
+        cg.setDoubleValueField(.scrollWheelEventFixedPtDeltaAxis1, value: 0)
+        return NSEvent(cgEvent: cg)
     }
 
     // MARK: - Keyboard Navigation
