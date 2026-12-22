@@ -85,6 +85,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         false
     }
 
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        openSettingsWindow()
+        return false
+    }
+
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         // 自动更新安装完成后由 UpdateService 主动重启，无需二次确认
         if UpdateService.shared.phase == .installing {
@@ -268,8 +273,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         }
 
         if let win = settingsWindow {
-            NSApp.activate(ignoringOtherApps: true)
-            win.makeKeyAndOrderFront(nil)
+            presentSettingsWindow(win)
             return
         }
 
@@ -285,8 +289,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         window.center()
         window.isReleasedWhenClosed = false
         window.delegate = self
+        window.collectionBehavior.insert(.moveToActiveSpace)
 
         settingsWindow = window
+        presentSettingsWindow(window)
+    }
+
+    private func presentSettingsWindow(_ window: NSWindow) {
+        window.collectionBehavior.insert(.moveToActiveSpace)
+        if !window.isOnActiveSpace {
+            window.orderOut(nil)
+        }
+        if window.isMiniaturized {
+            window.deminiaturize(nil)
+        }
         NSApp.activate(ignoringOtherApps: true)
         window.makeKeyAndOrderFront(nil)
     }
