@@ -216,20 +216,25 @@ public final class LaunchpadWindowController: NSObject, NSMenuDelegate {
 
         if animated {
             isAnimatingVisibility = true
-            panel.alphaValue = 0.0
+            viewModel.presentationProgress = 0
+            panel.alphaValue = 1.0
             NSApp.activate(ignoringOtherApps: true)
             panel.makeKeyAndOrderFront(nil)
+            panel.displayIfNeeded()
 
-            NSAnimationContext.runAnimationGroup({ ctx in
-                ctx.duration = 0.18
-                ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
-                panel.animator().alphaValue = 1.0
-            }, completionHandler: { [weak self] in
-                Task { @MainActor [weak self] in
-                    self?.isAnimatingVisibility = false
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                withAnimation(.spring(response: 0.30, dampingFraction: 0.86)) {
+                    self.viewModel.presentationProgress = 1
                 }
-            })
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.36) { [weak self] in
+                    Task { @MainActor [weak self] in
+                        self?.isAnimatingVisibility = false
+                    }
+                }
+            }
         } else {
+            viewModel.presentationProgress = 1
             panel.alphaValue = 1.0
             NSApp.activate(ignoringOtherApps: true)
             panel.makeKeyAndOrderFront(nil)
@@ -245,21 +250,19 @@ public final class LaunchpadWindowController: NSObject, NSMenuDelegate {
 
         if animated {
             isAnimatingVisibility = true
-            NSAnimationContext.runAnimationGroup({ ctx in
-                ctx.duration = 0.15
-                ctx.timingFunction = CAMediaTimingFunction(name: .easeIn)
-                panel.animator().alphaValue = 0.0
-            }, completionHandler: { [weak self] in
+            withAnimation(.easeIn(duration: 0.16)) {
+                viewModel.presentationProgress = 0
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) { [weak self] in
                 Task { @MainActor [weak self] in
-                    guard let self else { return }
+                    guard let self, let panel = self.panel else { return }
                     panel.orderOut(nil)
-                    panel.alphaValue = 1.0
                     self.isAnimatingVisibility = false
                 }
-            })
+            }
         } else {
             panel.orderOut(nil)
-            panel.alphaValue = 1.0
+            viewModel.presentationProgress = 1
         }
     }
 

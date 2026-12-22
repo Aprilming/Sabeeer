@@ -257,6 +257,7 @@ public final class LaunchpadViewModel: ObservableObject {
     @Published public var isEditingFolderName: Bool = false
     @Published public var editingFolderNameText: String = ""
     @Published public var searchFocusToken: Int = 0
+    @Published public var presentationProgress: CGFloat = 1
 
     public let swipeState = LaunchpadSwipeState()
     public let dragState = LaunchpadDragState()
@@ -533,74 +534,81 @@ public struct LaunchpadOverlayView: View {
                     .onTapGesture {
                         handleBackgroundTap()
                     }
+                    .opacity(viewModel.presentationProgress)
 
-                // 2. Main Launchpad Chrome (Search Bar + Pages/Search Results + Dots)
-                mainChromeLayer(geo: geo, metrics: metrics)
+                // 2-5. Foreground content (fades and scales in/out as one unit)
+                ZStack {
+                    // 2. Main Launchpad Chrome (Search Bar + Pages/Search Results + Dots)
+                    mainChromeLayer(geo: geo, metrics: metrics)
 
-                // 2.5 Full-Canvas Free-Draggable Widgets Layer
-                if showWidgets {
-                    LaunchpadWidgetLayerView(
-                        dragState: viewModel.widgetDragState,
-                        usesDarkText: usesDarkText,
-                        canvasSize: geo.size,
-                        safeInsets: viewModel.safeInsets,
-                        metrics: metrics,
-                        onLaunchSystemTarget: { action in
-                            viewModel.onWidgetAction?(action)
-                        },
-                        onFramesUpdated: { frames, order in
-                            viewModel.widgetFramesInCanvas = frames
-                            viewModel.widgetRenderOrder = order
-                        }
-                    )
-                    .allowsHitTesting(!dragState.isDragging && !viewModel.isOverlaySettingsPresented)
-                    .transition(.opacity)
-                    .zIndex(12)
-                }
-
-                // 3. Expanded Folder Overlay
-                if let folder = store.openFolder {
-                    expandedFolderOverlay(folder: folder, canvasSize: geo.size, metrics: metrics)
-                        .transition(.asymmetric(
-                            insertion: .opacity.combined(with: .scale(scale: 0.92)),
-                            removal: .opacity.combined(with: .scale(scale: 0.96))
-                        ))
-                        .zIndex(20)
-                }
-
-                // 4. Isolated 120Hz Floating Drag Preview & Hints
-                LaunchpadFloatingDragOverlay(
-                    pointerState: viewModel.dragPointer,
-                    dragState: dragState,
-                    installedApps: store.installedApps,
-                    textColor: primaryTextColor,
-                    shadowColor: textShadowColor,
-                    topBannerY: metrics.topBarTop + metrics.searchBarHeight + 10,
-                    optionKeyGrouping: cfg.optionKeyGrouping,
-                    showItemNames: cfg.showItemNames
-                )
-                .zIndex(40)
-
-                // 5. In-Overlay Settings Sheet (BuhoLaunchpad-style live preview modal)
-                if viewModel.isOverlaySettingsPresented, let makeSettings = viewModel.makeInlineSettingsView {
-                    ZStack {
-                        Color.black.opacity(0.28)
-                            .ignoresSafeArea()
-                            .onTapGesture {
-                                viewModel.isOverlaySettingsPresented = false
+                    // 2.5 Full-Canvas Free-Draggable Widgets Layer
+                    if showWidgets {
+                        LaunchpadWidgetLayerView(
+                            dragState: viewModel.widgetDragState,
+                            usesDarkText: usesDarkText,
+                            canvasSize: geo.size,
+                            safeInsets: viewModel.safeInsets,
+                            metrics: metrics,
+                            onLaunchSystemTarget: { action in
+                                viewModel.onWidgetAction?(action)
+                            },
+                            onFramesUpdated: { frames, order in
+                                viewModel.widgetFramesInCanvas = frames
+                                viewModel.widgetRenderOrder = order
                             }
-
-                        makeSettings(viewModel.inlineSettingsInitialTab)
-                            .frame(
-                                width: min(760, max(620, geo.size.width * 0.56)),
-                                height: min(560, max(460, geo.size.height * 0.62))
-                            )
-                            .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-                            .shadow(color: .black.opacity(0.36), radius: 24, y: 10)
+                        )
+                        .allowsHitTesting(!dragState.isDragging && !viewModel.isOverlaySettingsPresented)
+                        .transition(.opacity)
+                        .zIndex(12)
                     }
-                    .transition(.opacity.combined(with: .scale(scale: 0.97)))
-                    .zIndex(60)
+
+                    // 3. Expanded Folder Overlay
+                    if let folder = store.openFolder {
+                        expandedFolderOverlay(folder: folder, canvasSize: geo.size, metrics: metrics)
+                            .transition(.asymmetric(
+                                insertion: .opacity.combined(with: .scale(scale: 0.92)),
+                                removal: .opacity.combined(with: .scale(scale: 0.96))
+                            ))
+                            .zIndex(20)
+                    }
+
+                    // 4. Isolated 120Hz Floating Drag Preview & Hints
+                    LaunchpadFloatingDragOverlay(
+                        pointerState: viewModel.dragPointer,
+                        dragState: dragState,
+                        installedApps: store.installedApps,
+                        textColor: primaryTextColor,
+                        shadowColor: textShadowColor,
+                        topBannerY: metrics.topBarTop + metrics.searchBarHeight + 10,
+                        optionKeyGrouping: cfg.optionKeyGrouping,
+                        showItemNames: cfg.showItemNames
+                    )
+                    .zIndex(40)
+
+                    // 5. In-Overlay Settings Sheet (BuhoLaunchpad-style live preview modal)
+                    if viewModel.isOverlaySettingsPresented, let makeSettings = viewModel.makeInlineSettingsView {
+                        ZStack {
+                            Color.black.opacity(0.28)
+                                .ignoresSafeArea()
+                                .onTapGesture {
+                                    viewModel.isOverlaySettingsPresented = false
+                                }
+
+                            makeSettings(viewModel.inlineSettingsInitialTab)
+                                .frame(
+                                    width: min(760, max(620, geo.size.width * 0.56)),
+                                    height: min(560, max(460, geo.size.height * 0.62))
+                                )
+                                .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                                .shadow(color: .black.opacity(0.36), radius: 24, y: 10)
+                        }
+                        .transition(.opacity.combined(with: .scale(scale: 0.97)))
+                        .zIndex(60)
+                    }
                 }
+                .frame(width: geo.size.width, height: geo.size.height)
+                .scaleEffect(0.92 + 0.08 * viewModel.presentationProgress)
+                .opacity(viewModel.presentationProgress)
             }
             .coordinateSpace(name: "launchpadCanvas")
             .onAppear {
@@ -1465,6 +1473,7 @@ private struct LaunchpadAppTileView: View {
                                 .stroke(Color.white.opacity(0.92), lineWidth: 2.2)
                         )
                         .frame(width: iconSize + 14, height: iconSize + 14)
+                        .allowsHitTesting(false)
                 } else if isSlotHighlighted {
                     RoundedRectangle(cornerRadius: iconSize * 0.24, style: .continuous)
                         .fill(Color.accentColor.opacity(0.22))
@@ -1473,6 +1482,7 @@ private struct LaunchpadAppTileView: View {
                                 .stroke(Color.accentColor.opacity(0.92), lineWidth: 2)
                         )
                         .frame(width: iconSize + 10, height: iconSize + 10)
+                        .allowsHitTesting(false)
                 }
 
                 Image(nsImage: LaunchpadIconCache.shared.icon(forPath: app.bundlePath))
@@ -1480,7 +1490,14 @@ private struct LaunchpadAppTileView: View {
                     .interpolation(.high)
                     .aspectRatio(contentMode: .fit)
                     .frame(width: iconSize, height: iconSize)
+                    .contentShape(RoundedRectangle(cornerRadius: iconSize * 0.22, style: .continuous))
                     .scaleEffect(isHovering ? 1.04 : 1.0)
+                    .onHover { hovering in
+                        isHovering = hovering
+                    }
+                    .onTapGesture {
+                        onTap()
+                    }
             }
             .frame(width: iconSize + 14, height: iconSize + 14)
 
@@ -1491,17 +1508,13 @@ private struct LaunchpadAppTileView: View {
                     .shadow(color: shadowColor, radius: 1.5, y: 1)
                     .lineLimit(1)
                     .truncationMode(.tail)
+                    .onTapGesture {
+                        onTap()
+                    }
                     .frame(maxWidth: max(cellWidth - 14, iconSize + 24))
             }
         }
         .frame(width: cellWidth)
-        .contentShape(Rectangle())
-        .onHover { hovering in
-            isHovering = hovering
-        }
-        .onTapGesture {
-            onTap()
-        }
     }
 }
 
@@ -1593,6 +1606,7 @@ private struct LaunchpadFolderTileView: View {
                     RoundedRectangle(cornerRadius: cornerRadius + 4, style: .continuous)
                         .stroke(Color.accentColor.opacity(0.9), lineWidth: 2)
                         .frame(width: containerSize + 10, height: containerSize + 10)
+                        .allowsHitTesting(false)
                 }
 
                 LaunchpadFolderIconArtwork(
@@ -1601,7 +1615,14 @@ private struct LaunchpadFolderTileView: View {
                     isMergeHighlighted: isMergeHighlighted
                 )
                 .equatable()
+                .contentShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
                 .scaleEffect(isHovering ? 1.04 : 1.0)
+                .onHover { hovering in
+                    isHovering = hovering
+                }
+                .onTapGesture {
+                    onTap()
+                }
             }
             .frame(width: iconSize + 14, height: iconSize + 14)
 
@@ -1612,17 +1633,13 @@ private struct LaunchpadFolderTileView: View {
                     .shadow(color: shadowColor, radius: 1.5, y: 1)
                     .lineLimit(1)
                     .truncationMode(.tail)
+                    .onTapGesture {
+                        onTap()
+                    }
                     .frame(maxWidth: max(cellWidth - 14, iconSize + 24))
             }
         }
         .frame(width: cellWidth)
-        .contentShape(Rectangle())
-        .onHover { hovering in
-            isHovering = hovering
-        }
-        .onTapGesture {
-            onTap()
-        }
     }
 }
 
