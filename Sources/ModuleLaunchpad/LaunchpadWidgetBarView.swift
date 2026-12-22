@@ -50,6 +50,20 @@ public enum LaunchpadWidgetHelpers {
                 "/System/Applications/Reminders.app",
                 "/System/Applications/Notes.app",
             ]
+        case .analogClock:
+            candidates = [
+                "/System/Applications/Clock.app",
+                "/System/Applications/Calendar.app",
+                "/System/Applications/Reminders.app",
+                "/System/Applications/Notes.app",
+            ]
+        case .digitalClock:
+            candidates = [
+                "/System/Applications/Clock.app",
+                "/System/Applications/Calendar.app",
+                "/System/Applications/Reminders.app",
+                "/System/Applications/Notes.app",
+            ]
         case .weather:
             candidates = [
                 "/System/Applications/Weather.app",
@@ -140,7 +154,7 @@ public final class LaunchpadWidgetDragState: ObservableObject {
 // MARK: - Deterministic Widget Layout & Magnetic Snap Engine
 
 public enum LaunchpadWidgetLayoutEngine {
-    public static let cardHeight: CGFloat = 58
+    public static let cardHeight: CGFloat = 68
     public static let edgePadding: CGFloat = 14
     public static let rowSpacing: CGFloat = 12
     public static let snapThreshold: CGFloat = 7
@@ -149,6 +163,8 @@ public enum LaunchpadWidgetLayoutEngine {
         let width: CGFloat
         switch kind {
         case .clock: width = 178
+        case .analogClock: width = 86
+        case .digitalClock: width = 128
         case .weather: width = 198
         case .disk: width = 180
         case .battery: width = 168
@@ -795,6 +811,10 @@ public struct LaunchpadWidgetLayerView: View {
         switch kind {
         case .clock:
             onLaunchSystemTarget(.openApp("/System/Applications/Calendar.app"))
+        case .analogClock:
+            onLaunchSystemTarget(.openApp("/System/Applications/Clock.app"))
+        case .digitalClock:
+            onLaunchSystemTarget(.openApp("/System/Applications/Clock.app"))
         case .weather:
             widgetStore.refreshWeather(force: true)
         case .disk:
@@ -891,6 +911,10 @@ public struct LaunchpadWidgetLayerView: View {
         switch kind {
         case .clock:
             clockCard(isDragging: isDragging, isPressed: isPressed)
+        case .analogClock:
+            analogClockCard(isDragging: isDragging, isPressed: isPressed)
+        case .digitalClock:
+            digitalClockCard(isDragging: isDragging, isPressed: isPressed)
         case .weather:
             weatherCard(isDragging: isDragging, isPressed: isPressed)
         case .disk:
@@ -936,6 +960,49 @@ public struct LaunchpadWidgetLayerView: View {
             .padding(.horizontal, 14)
         }
         .help(clickHintSuffix(for: .clock))
+    }
+
+    // MARK: - 1b. Analog Clock Widget
+
+    private func analogClockCard(isDragging: Bool, isPressed: Bool) -> some View {
+        WidgetPillContainer(
+            baseFill: cardBaseFill,
+            tintFill: cardTintFill,
+            usesDarkText: usesDarkText,
+            isDragging: isDragging,
+            isPressed: isPressed
+        ) {
+            TimelineView(.periodic(from: Date(), by: 1.0)) { context in
+                LaunchpadAnalogClockDial(
+                    date: context.date,
+                    primaryColor: primaryText,
+                    secondaryColor: secondaryText
+                )
+            }
+            .padding(.horizontal, 16)
+        }
+        .help(clickHintSuffix(for: .analogClock))
+    }
+
+    // MARK: - 1c. Digital Clock Widget
+
+    private func digitalClockCard(isDragging: Bool, isPressed: Bool) -> some View {
+        WidgetPillContainer(
+            baseFill: cardBaseFill,
+            tintFill: cardTintFill,
+            usesDarkText: usesDarkText,
+            isDragging: isDragging,
+            isPressed: isPressed
+        ) {
+            TimelineView(.periodic(from: Date(), by: 1.0)) { context in
+                Text(LaunchpadDigitalClockText.string(from: context.date))
+                    .font(.system(size: 24, weight: .semibold, design: .rounded))
+                    .monospacedDigit()
+                    .foregroundStyle(primaryText)
+            }
+            .padding(.horizontal, 14)
+        }
+        .help(clickHintSuffix(for: .digitalClock))
     }
 
     // MARK: - 2. Weather Widget
@@ -1276,6 +1343,63 @@ private struct WidgetPillContainer<Content: View>: View {
             .onHover { hovering in
                 isHovering = hovering
             }
+    }
+}
+
+// MARK: - Analog Clock Dial
+
+private struct LaunchpadAnalogClockDial: View {
+    let date: Date
+    let primaryColor: Color
+    let secondaryColor: Color
+
+    var body: some View {
+        let comps = Calendar.current.dateComponents([.hour, .minute, .second], from: date)
+        let second = Double(comps.second ?? 0)
+        let minute = Double(comps.minute ?? 0) + second / 60.0
+        let hour = Double((comps.hour ?? 0) % 12) + minute / 60.0
+
+        ZStack {
+            Circle()
+                .fill(primaryColor.opacity(0.06))
+            Circle()
+                .strokeBorder(primaryColor.opacity(0.28), lineWidth: 1)
+            ForEach(0..<12, id: \.self) { tick in
+                Capsule()
+                    .fill(secondaryColor.opacity(tick % 3 == 0 ? 0.85 : 0.4))
+                    .frame(width: tick % 3 == 0 ? 1.6 : 1.0, height: tick % 3 == 0 ? 4.0 : 2.5)
+                    .offset(y: -24)
+                    .rotationEffect(.degrees(Double(tick) * 30))
+            }
+            Capsule()
+                .fill(primaryColor)
+                .frame(width: 3.2, height: 14)
+                .offset(y: -7)
+                .rotationEffect(.degrees(hour * 30))
+            Capsule()
+                .fill(primaryColor)
+                .frame(width: 2.2, height: 19)
+                .offset(y: -9.5)
+                .rotationEffect(.degrees(minute * 6))
+            Capsule()
+                .fill(Color.accentColor)
+                .frame(width: 1.3, height: 23)
+                .offset(y: -11.5)
+                .rotationEffect(.degrees(second * 6))
+            Circle()
+                .fill(Color.accentColor)
+                .frame(width: 4.5, height: 4.5)
+        }
+        .frame(width: 54, height: 54)
+    }
+}
+
+// MARK: - Digital Clock Text
+
+private enum LaunchpadDigitalClockText {
+    static func string(from date: Date) -> String {
+        let comps = Calendar.current.dateComponents([.hour, .minute, .second], from: date)
+        return String(format: "%02d:%02d:%02d", comps.hour ?? 0, comps.minute ?? 0, comps.second ?? 0)
     }
 }
 

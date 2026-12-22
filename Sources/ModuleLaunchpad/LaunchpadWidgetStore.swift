@@ -257,7 +257,7 @@ public final class LaunchpadWidgetStore: ObservableObject {
         let cfg = ConfigStore.shared.config.launchpad
         let active = Set(cfg.enabledWidgets)
 
-        if active.contains(.clock) {
+        if active.contains(.clock) || active.contains(.analogClock) || active.contains(.digitalClock) {
             let newClock = Self.sampleClock()
             if clock != newClock { clock = newClock }
         }

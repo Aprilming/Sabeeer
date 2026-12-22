@@ -1138,6 +1138,8 @@ public enum LaunchpadTextColorMode: String, Codable, Equatable, Hashable, CaseIt
 
 public enum LaunchpadWidgetKind: String, Codable, Identifiable, Equatable, Hashable, CaseIterable {
     case clock
+    case analogClock
+    case digitalClock
     case weather
     case disk
     case battery
@@ -1149,6 +1151,8 @@ public enum LaunchpadWidgetKind: String, Codable, Identifiable, Equatable, Hasha
     public var displayName: String {
         switch self {
         case .clock: return "时钟与日期"
+        case .analogClock: return "指针时钟"
+        case .digitalClock: return "数字时钟"
         case .weather: return "实时天气"
         case .disk: return "磁盘使用量"
         case .battery: return "电池信息"
@@ -1160,6 +1164,8 @@ public enum LaunchpadWidgetKind: String, Codable, Identifiable, Equatable, Hasha
     public var subtitle: String {
         switch self {
         case .clock: return "显示当前时间、星期与农历日期"
+        case .analogClock: return "圆形表盘显示时、分、秒针，每秒走动"
+        case .digitalClock: return "大号数字显示当前时、分、秒，每秒刷新"
         case .weather: return "显示当前城市温度、天气状况与高低温"
         case .disk: return "显示系统磁盘已用/可用容量与占比"
         case .battery: return "显示电量百分比、充电功率与温度"
@@ -1171,6 +1177,8 @@ public enum LaunchpadWidgetKind: String, Codable, Identifiable, Equatable, Hasha
     public var symbolName: String {
         switch self {
         case .clock: return "clock.fill"
+        case .analogClock: return "clock"
+        case .digitalClock: return "timer"
         case .weather: return "cloud.sun.fill"
         case .disk: return "internaldrive.fill"
         case .battery: return "battery.75"
@@ -1182,6 +1190,8 @@ public enum LaunchpadWidgetKind: String, Codable, Identifiable, Equatable, Hasha
     public var defaultClickDescription: String {
         switch self {
         case .clock: return "打开日历"
+        case .analogClock: return "打开时钟"
+        case .digitalClock: return "打开时钟"
         case .weather: return "刷新天气"
         case .disk: return "打开存储空间设置"
         case .battery: return "打开电池设置"
@@ -1191,7 +1201,7 @@ public enum LaunchpadWidgetKind: String, Codable, Identifiable, Equatable, Hasha
     }
 
     public static let defaultEnabled: [LaunchpadWidgetKind] = [
-        .clock, .weather, .disk, .battery, .system,
+        .clock, .analogClock, .digitalClock, .weather, .disk, .battery, .system,
     ]
 }
 
@@ -1278,6 +1288,8 @@ public struct LaunchpadConfig: Codable, Equatable {
     public var blurLevel: Double
     public var textColorMode: LaunchpadTextColorMode
     public var hideSearchMenuButton: Bool
+    /// Whether to show App and folder names below icons in Launchpad.
+    public var showItemNames: Bool
     public var rows: Int
     public var columns: Int
     public var iconSizeScale: Double
@@ -1295,6 +1307,10 @@ public struct LaunchpadConfig: Codable, Equatable {
     public var widgetPositions: [String: LaunchpadWidgetPoint]
     /// Custom widget click actions keyed by `LaunchpadWidgetKind.rawValue`.
     public var widgetClickConfigs: [String: LaunchpadWidgetClickConfig]
+    /// Catalog version used to enable newly introduced widgets once.
+    private var widgetCatalogVersion: Int = LaunchpadConfig.currentWidgetCatalogVersion
+
+    private static let currentWidgetCatalogVersion = 3
 
     public init(
         enabled: Bool = true,
@@ -1315,6 +1331,7 @@ public struct LaunchpadConfig: Codable, Equatable {
         blurLevel: Double = 0.85,
         textColorMode: LaunchpadTextColorMode = .auto,
         hideSearchMenuButton: Bool = false,
+        showItemNames: Bool = true,
         rows: Int = 5,
         columns: Int = 7,
         iconSizeScale: Double = 1.0,
@@ -1349,6 +1366,7 @@ public struct LaunchpadConfig: Codable, Equatable {
         self.blurLevel = min(max(blurLevel, 0.0), 1.0)
         self.textColorMode = textColorMode
         self.hideSearchMenuButton = hideSearchMenuButton
+        self.showItemNames = showItemNames
         self.rows = min(max(rows, 3), 8)
         self.columns = min(max(columns, 4), 10)
         self.iconSizeScale = min(max(iconSizeScale, 0.7), 1.3)
@@ -1373,10 +1391,11 @@ public struct LaunchpadConfig: Codable, Equatable {
         case autoDisableSystemPinch
         case hideDock, backgroundStyle, solidBackgroundHex, customBackgroundImagePath
         case blurLevel, textColorMode, hideSearchMenuButton
+        case showItemNames
         case rows, columns, iconSizeScale, gridMarginScale, folderWidthRatio, freeLayout
         case customAppLocations, hiddenApps
         case widgetsEnabled, widgetPosition, enabledWidgets, weatherCity, showLunarDate
-        case widgetPositions, widgetClickConfigs
+        case widgetPositions, widgetClickConfigs, widgetCatalogVersion
     }
 
     public init(from decoder: Decoder) throws {
@@ -1412,6 +1431,7 @@ public struct LaunchpadConfig: Codable, Equatable {
         self.blurLevel = min(max(rawBlur, 0.0), 1.0)
         self.textColorMode = try c.decodeIfPresent(LaunchpadTextColorMode.self, forKey: .textColorMode) ?? .auto
         self.hideSearchMenuButton = try c.decodeIfPresent(Bool.self, forKey: .hideSearchMenuButton) ?? false
+        self.showItemNames = try c.decodeIfPresent(Bool.self, forKey: .showItemNames) ?? true
         let rawRows = try c.decodeIfPresent(Int.self, forKey: .rows) ?? 5
         self.rows = min(max(rawRows, 3), 8)
         let rawCols = try c.decodeIfPresent(Int.self, forKey: .columns) ?? 7
@@ -1427,7 +1447,18 @@ public struct LaunchpadConfig: Codable, Equatable {
         self.hiddenApps = try c.decodeIfPresent([LaunchpadHiddenApp].self, forKey: .hiddenApps) ?? []
         self.widgetsEnabled = try c.decodeIfPresent(Bool.self, forKey: .widgetsEnabled) ?? true
         self.widgetPosition = try c.decodeIfPresent(LaunchpadWidgetPosition.self, forKey: .widgetPosition) ?? .top
-        self.enabledWidgets = try c.decodeIfPresent([LaunchpadWidgetKind].self, forKey: .enabledWidgets) ?? LaunchpadWidgetKind.defaultEnabled
+        var decodedWidgets = try c.decodeIfPresent([LaunchpadWidgetKind].self, forKey: .enabledWidgets) ?? LaunchpadWidgetKind.defaultEnabled
+        let rawWidgetVersion = try c.decodeIfPresent(Int.self, forKey: .widgetCatalogVersion) ?? 1
+        if rawWidgetVersion < 2 && !decodedWidgets.contains(.analogClock) {
+            let insertIndex = decodedWidgets.firstIndex(of: .clock).map { $0 + 1 } ?? decodedWidgets.count
+            decodedWidgets.insert(.analogClock, at: insertIndex)
+        }
+        if rawWidgetVersion < 3 && !decodedWidgets.contains(.digitalClock) {
+            let insertIndex = decodedWidgets.firstIndex(of: .clock).map { $0 + 1 } ?? decodedWidgets.count
+            decodedWidgets.insert(.digitalClock, at: insertIndex)
+        }
+        self.widgetCatalogVersion = Self.currentWidgetCatalogVersion
+        self.enabledWidgets = decodedWidgets
         self.weatherCity = try c.decodeIfPresent(String.self, forKey: .weatherCity) ?? ""
         self.showLunarDate = try c.decodeIfPresent(Bool.self, forKey: .showLunarDate) ?? true
         self.widgetPositions = try c.decodeIfPresent([String: LaunchpadWidgetPoint].self, forKey: .widgetPositions) ?? [:]

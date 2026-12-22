@@ -1156,6 +1156,10 @@ public final class LaunchpadWindowController: NSObject, NSMenuDelegate {
         switch kind {
         case .clock:
             viewModel.onWidgetAction?(.openApp("/System/Applications/Calendar.app"))
+        case .analogClock:
+            viewModel.onWidgetAction?(.openApp("/System/Applications/Clock.app"))
+        case .digitalClock:
+            viewModel.onWidgetAction?(.openApp("/System/Applications/Clock.app"))
         case .weather:
             LaunchpadWidgetStore.shared.refreshWeather(force: true)
         case .disk:

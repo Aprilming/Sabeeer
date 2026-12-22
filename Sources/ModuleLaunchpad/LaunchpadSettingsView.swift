@@ -679,6 +679,17 @@ private struct LaunchpadSettingsTabContent: View {
 
             settingsCard {
                 settingsRow(
+                    title: "显示图标名称",
+                    subtitle: "关闭后启动台内的 App 与文件夹图标下方不再显示名称"
+                ) {
+                    Toggle("", isOn: $configStore.config.launchpad.showItemNames)
+                        .labelsHidden()
+                        .toggleStyle(.switch)
+                }
+            }
+
+            settingsCard {
+                settingsRow(
                     title: "隐藏搜索栏中的菜单按钮",
                     subtitle: "可随时通过右键访问菜单"
                 ) {

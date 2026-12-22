@@ -39,7 +39,7 @@ public struct LaunchpadGridMetrics: Equatable {
         let searchToGridSpacing: CGFloat = 14
         let hasWidgets = cfg.widgetsEnabled && !cfg.enabledWidgets.isEmpty
         let reservesBarSpace = hasWidgets && cfg.widgetPosition != .floating
-        let widgetBarHeight: CGFloat = reservesBarSpace ? 64 : 0
+        let widgetBarHeight: CGFloat = reservesBarSpace ? LaunchpadWidgetLayoutEngine.cardHeight + 6 : 0
         let widgetBarSpacing: CGFloat = reservesBarSpace ? 12 : 0
         let gridToDotsSpacing: CGFloat = 8
         let dotsHeight: CGFloat = 24
@@ -366,6 +366,7 @@ private struct LaunchpadFloatingDragOverlay: View {
     let shadowColor: Color
     let topBannerY: CGFloat
     let optionKeyGrouping: Bool
+    let showItemNames: Bool
 
     var body: some View {
         ZStack {
@@ -380,11 +381,13 @@ private struct LaunchpadFloatingDragOverlay: View {
                                     .interpolation(.high)
                                     .aspectRatio(contentMode: .fit)
                                     .frame(width: pointerState.iconSize * 1.08, height: pointerState.iconSize * 1.08)
-                                Text(app.displayName)
-                                    .font(.system(size: min(max(pointerState.iconSize * 0.165, 11.5), 14)))
-                                    .foregroundStyle(textColor)
-                                    .lineLimit(1)
-                                    .frame(maxWidth: max(pointerState.cellWidth - 14, pointerState.iconSize + 24))
+                                if showItemNames {
+                                    Text(app.displayName)
+                                        .font(.system(size: min(max(pointerState.iconSize * 0.165, 11.5), 14)))
+                                        .foregroundStyle(textColor)
+                                        .lineLimit(1)
+                                        .frame(maxWidth: max(pointerState.cellWidth - 14, pointerState.iconSize + 24))
+                                }
                             }
                         }
                     case .folder(let folder):
@@ -551,13 +554,17 @@ public struct LaunchpadOverlayView: View {
                         }
                     )
                     .allowsHitTesting(!dragState.isDragging && !viewModel.isOverlaySettingsPresented)
+                    .transition(.opacity)
                     .zIndex(12)
                 }
 
                 // 3. Expanded Folder Overlay
                 if let folder = store.openFolder {
                     expandedFolderOverlay(folder: folder, canvasSize: geo.size, metrics: metrics)
-                        .transition(.opacity.combined(with: .scale(scale: 0.94)))
+                        .transition(.asymmetric(
+                            insertion: .opacity.combined(with: .scale(scale: 0.92)),
+                            removal: .opacity.combined(with: .scale(scale: 0.96))
+                        ))
                         .zIndex(20)
                 }
 
@@ -569,7 +576,8 @@ public struct LaunchpadOverlayView: View {
                     textColor: primaryTextColor,
                     shadowColor: textShadowColor,
                     topBannerY: metrics.topBarTop + metrics.searchBarHeight + 10,
-                    optionKeyGrouping: cfg.optionKeyGrouping
+                    optionKeyGrouping: cfg.optionKeyGrouping,
+                    showItemNames: cfg.showItemNames
                 )
                 .zIndex(40)
 
@@ -602,6 +610,7 @@ public struct LaunchpadOverlayView: View {
                 viewModel.canvasSize = newSize
             }
             .animation(.easeOut(duration: 0.16), value: viewModel.isOverlaySettingsPresented)
+            .animation(.spring(response: 0.32, dampingFraction: 0.86), value: store.openFolderID)
         }
         .ignoresSafeArea()
     }
@@ -663,24 +672,18 @@ public struct LaunchpadOverlayView: View {
 
             Spacer().frame(height: metrics.gridToDotsSpacing)
 
-            if !isSearching && !isFolderOpen {
-                pageIndicatorDots
-                    .frame(height: metrics.dotsHeight)
-            } else {
-                Spacer().frame(height: metrics.dotsHeight)
-            }
+            pageIndicatorDots
+                .frame(height: metrics.dotsHeight)
+                .opacity(!isSearching && !isFolderOpen ? 1 : 0)
 
             Spacer().frame(height: metrics.bottomPadding)
         }
 
-        if isFolderOpen {
-            content
-                .scaleEffect(0.94)
-                .opacity(0.32)
-                .allowsHitTesting(false)
-        } else {
-            content
-        }
+        content
+            .scaleEffect(isFolderOpen ? 0.94 : 1.0)
+            .opacity(isFolderOpen ? 0.32 : 1.0)
+            .allowsHitTesting(!isFolderOpen)
+            .animation(.easeOut(duration: 0.20), value: isFolderOpen)
     }
 
     // MARK: - Top Search Bar
@@ -838,6 +841,7 @@ public struct LaunchpadOverlayView: View {
                         app: app,
                         iconSize: metrics.iconSize,
                         cellWidth: metrics.cellWidth,
+                        showNames: cfg.showItemNames,
                         textColor: primaryTextColor,
                         shadowColor: textShadowColor,
                         isMergeHighlighted: isMergeTarget,
@@ -853,6 +857,7 @@ public struct LaunchpadOverlayView: View {
                     folder: folder,
                     iconSize: metrics.iconSize,
                     cellWidth: metrics.cellWidth,
+                    showNames: cfg.showItemNames,
                     textColor: primaryTextColor,
                     shadowColor: textShadowColor,
                     isMergeHighlighted: isMergeTarget,
@@ -898,6 +903,7 @@ public struct LaunchpadOverlayView: View {
                                 app: app,
                                 iconSize: metrics.iconSize,
                                 cellWidth: metrics.cellWidth,
+                                showNames: cfg.showItemNames,
                                 textColor: primaryTextColor,
                                 shadowColor: textShadowColor,
                                 isMergeHighlighted: false,
@@ -977,6 +983,8 @@ public struct LaunchpadOverlayView: View {
                             viewModel.beginFolderRename(folder)
                         }
                         .help("点击重命名文件夹")
+                        .opacity(cfg.showItemNames ? 1 : 0)
+                        .allowsHitTesting(cfg.showItemNames)
                 }
 
                 // Frosted Glass Folder Card
@@ -1008,6 +1016,7 @@ public struct LaunchpadOverlayView: View {
                                         app: app,
                                         iconSize: fIconSize,
                                         cellWidth: cellW,
+                                        showNames: cfg.showItemNames,
                                         textColor: .white,
                                         shadowColor: Color.black.opacity(0.5),
                                         isMergeHighlighted: false,
@@ -1436,6 +1445,7 @@ private struct LaunchpadAppTileView: View {
     let app: LaunchpadAppInfo
     let iconSize: CGFloat
     let cellWidth: CGFloat
+    let showNames: Bool
     let textColor: Color
     let shadowColor: Color
     let isMergeHighlighted: Bool
@@ -1474,13 +1484,15 @@ private struct LaunchpadAppTileView: View {
             }
             .frame(width: iconSize + 14, height: iconSize + 14)
 
-            Text(app.displayName)
-                .font(.system(size: min(max(iconSize * 0.165, 11.5), 14), weight: .regular))
-                .foregroundStyle(textColor)
-                .shadow(color: shadowColor, radius: 1.5, y: 1)
-                .lineLimit(1)
-                .truncationMode(.tail)
-                .frame(maxWidth: max(cellWidth - 14, iconSize + 24))
+            if showNames {
+                Text(app.displayName)
+                    .font(.system(size: min(max(iconSize * 0.165, 11.5), 14), weight: .regular))
+                    .foregroundStyle(textColor)
+                    .shadow(color: shadowColor, radius: 1.5, y: 1)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .frame(maxWidth: max(cellWidth - 14, iconSize + 24))
+            }
         }
         .frame(width: cellWidth)
         .contentShape(Rectangle())
@@ -1561,6 +1573,7 @@ private struct LaunchpadFolderTileView: View {
     let folder: LaunchpadFolder
     let iconSize: CGFloat
     let cellWidth: CGFloat
+    let showNames: Bool
     let textColor: Color
     let shadowColor: Color
     let isMergeHighlighted: Bool
@@ -1592,13 +1605,15 @@ private struct LaunchpadFolderTileView: View {
             }
             .frame(width: iconSize + 14, height: iconSize + 14)
 
-            Text(folder.name)
-                .font(.system(size: min(max(iconSize * 0.165, 11.5), 14), weight: .regular))
-                .foregroundStyle(textColor)
-                .shadow(color: shadowColor, radius: 1.5, y: 1)
-                .lineLimit(1)
-                .truncationMode(.tail)
-                .frame(maxWidth: max(cellWidth - 14, iconSize + 24))
+            if showNames {
+                Text(folder.name)
+                    .font(.system(size: min(max(iconSize * 0.165, 11.5), 14), weight: .regular))
+                    .foregroundStyle(textColor)
+                    .shadow(color: shadowColor, radius: 1.5, y: 1)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .frame(maxWidth: max(cellWidth - 14, iconSize + 24))
+            }
         }
         .frame(width: cellWidth)
         .contentShape(Rectangle())
