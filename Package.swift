@@ -1,0 +1,89 @@
+// swift-tools-version: 5.10
+import PackageDescription
+
+let package = Package(
+    name: "Sabeeer",
+    platforms: [
+        .macOS(.v13)
+    ],
+    products: [
+        .executable(name: "Sabeeer", targets: ["MacSaberApp"]),
+        .executable(name: "SabeeerBatteryHelper", targets: ["SabeeerBatteryHelper"]),
+        .library(name: "MacSaberShared", targets: ["MacSaberShared"]),
+        .library(name: "MacSaberCore", targets: ["MacSaberCore"]),
+        .library(name: "ModuleQuickShelf", targets: ["ModuleQuickShelf"]),
+        .library(name: "ModuleSuperRightClick", targets: ["ModuleSuperRightClick"]),
+        .library(name: "ModuleClipboard", targets: ["ModuleClipboard"]),
+        .library(name: "ModuleMenuBar", targets: ["ModuleMenuBar"]),
+        .library(name: "ModuleScreenshot", targets: ["ModuleScreenshot"]),
+        .library(name: "ModuleBattery", targets: ["ModuleBattery"]),
+        .library(name: "ModuleLaunchpad", targets: ["ModuleLaunchpad"]),
+    ],
+    targets: [
+        .target(
+            name: "MacSaberShared",
+            dependencies: [],
+            path: "Sources/MacSaberShared"
+        ),
+        .target(
+            name: "MacSaberCore",
+            dependencies: ["MacSaberShared"],
+            path: "Sources/MacSaberCore"
+        ),
+        .target(
+            name: "ModuleQuickShelf",
+            dependencies: ["MacSaberShared", "MacSaberCore"],
+            path: "Sources/ModuleQuickShelf"
+        ),
+        .target(
+            name: "ModuleSuperRightClick",
+            dependencies: ["MacSaberShared", "MacSaberCore"],
+            path: "Sources/ModuleSuperRightClick"
+        ),
+        .target(
+            name: "ModuleClipboard",
+            dependencies: ["MacSaberShared", "MacSaberCore"],
+            path: "Sources/ModuleClipboard"
+        ),
+        .target(
+            name: "ModuleMenuBar",
+            dependencies: ["MacSaberShared", "MacSaberCore"],
+            path: "Sources/ModuleMenuBar"
+        ),
+        .target(
+            name: "ModuleScreenshot",
+            dependencies: ["MacSaberShared", "MacSaberCore"],
+            path: "Sources/ModuleScreenshot"
+        ),
+        .target(
+            name: "ModuleBattery",
+            dependencies: ["MacSaberShared", "MacSaberCore"],
+            path: "Sources/ModuleBattery"
+        ),
+        .target(
+            name: "ModuleLaunchpad",
+            dependencies: ["MacSaberShared", "MacSaberCore"],
+            path: "Sources/ModuleLaunchpad"
+        ),
+        .executableTarget(
+            name: "SabeeerBatteryHelper",
+            dependencies: [],
+            path: "Sources/SabeeerBatteryHelper"
+        ),
+        .executableTarget(
+            name: "MacSaberApp",
+            dependencies: [
+                "MacSaberShared",
+                "MacSaberCore",
+                "ModuleQuickShelf",
+                "ModuleSuperRightClick",
+                "ModuleClipboard",
+                "ModuleMenuBar",
+                "ModuleScreenshot",
+                "ModuleBattery",
+                "ModuleLaunchpad",
+            ],
+            path: "Sources/MacSaberApp"
+        ),
+    ]
+)

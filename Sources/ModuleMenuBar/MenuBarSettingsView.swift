@@ -1,0 +1,752 @@
+import AppKit
+import Carbon
+import MacSaberCore
+import MacSaberShared
+import SwiftUI
+import UniformTypeIdentifiers
+
+private enum MenuBarSettingsTab: String, CaseIterable {
+    case icons = "图标"
+    case general = "通用设置"
+}
+
+private struct SectionFramePreferenceKey: PreferenceKey {
+    static var defaultValue: [MenuBarItemSection: CGRect] = [:]
+    static func reduce(value: inout [MenuBarItemSection: CGRect], nextValue: () -> [MenuBarItemSection: CGRect]) {
+        value.merge(nextValue(), uniquingKeysWith: { _, new in new })
+    }
+}
+
+private struct TileFramePreferenceKey: PreferenceKey {
+    static var defaultValue: [String: CGRect] = [:]
+    static func reduce(value: inout [String: CGRect], nextValue: () -> [String: CGRect]) {
+        value.merge(nextValue(), uniquingKeysWith: { _, new in new })
+    }
+}
+
+private struct MenuBarDropTarget: Equatable {
+    let section: MenuBarItemSection
+    let insertionIndex: Int
+    let indicatorRect: CGRect?
+}
+
+public struct MenuBarSettingsView: View {
+    @ObservedObject private var configStore = ConfigStore.shared
+    @ObservedObject private var controller: MenuBarOrganizerController
+    private let module: MenuBarModule
+
+    @State private var selectedTab: MenuBarSettingsTab = .icons
+    @State private var isAccessibilityTrusted = MenuBarWindowService.isAccessibilityTrusted
+    @State private var targetedSection: MenuBarItemSection?
+    @State private var sectionFrames: [MenuBarItemSection: CGRect] = [:]
+    @State private var tileFrames: [String: CGRect] = [:]
+    @State private var draggingItem: MenuBarStatusItemInfo?
+    @State private var dragLocation: CGPoint = .zero
+    @State private var currentDropTarget: MenuBarDropTarget?
+
+    public init(module: MenuBarModule, controller: MenuBarOrganizerController) {
+        self.module = module
+        self.controller = controller
+    }
+
+    public var body: some View {
+        VStack(spacing: 0) {
+            // Top bar with title and segmented tab switcher
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("菜单栏收纳")
+                        .font(.title2.bold())
+                    Text("按分组管理菜单栏图标，支持本行展开或下方面板收纳。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                Spacer()
+
+                Picker("", selection: $selectedTab) {
+                    ForEach(MenuBarSettingsTab.allCases, id: \.self) { tab in
+                        Text(tab.rawValue).tag(tab)
+                    }
+                }
+                .labelsHidden()
+                .pickerStyle(.segmented)
+                .frame(width: 180)
+
+                Button(controller.isExpanded ? "收起图标" : "展开预览") {
+                    controller.toggleExpand()
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(!configStore.config.menuBar.enabled)
+            }
+            .padding(.horizontal, 20)
+            .padding(.vertical, 14)
+
+            Divider()
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 18) {
+                    if !isAccessibilityTrusted {
+                        accessibilityBanner
+                    }
+
+                    if let msg = controller.lastStatusMessage {
+                        HStack(spacing: 8) {
+                            Image(systemName: "info.circle.fill")
+                                .foregroundStyle(.blue)
+                            Text(msg)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                        }
+                        .padding(10)
+                        .background(
+                            RoundedRectangle(cornerRadius: 8)
+                                .fill(Color.blue.opacity(0.08))
+                        )
+                    }
+
+                    if selectedTab == .icons {
+                        iconsTabContent
+                    } else {
+                        generalTabContent
+                    }
+                }
+                .padding(20)
+            }
+        }
+        .onAppear {
+            isAccessibilityTrusted = MenuBarWindowService.isAccessibilityTrusted
+            controller.refreshItems()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            isAccessibilityTrusted = MenuBarWindowService.isAccessibilityTrusted
+            controller.refreshItems()
+        }
+    }
+
+    // MARK: - Accessibility Banner
+
+    private var accessibilityBanner: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .foregroundStyle(.orange)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("需要「辅助功能」权限以自动拖动和点击隐藏图标")
+                    .font(.subheadline.weight(.medium))
+                Text("未授权时仍可手动按住 ⌘ 拖动菜单栏图标到收纳图标左侧。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            Spacer()
+            Button("授权权限") {
+                MenuBarWindowService.requestAccessibilityPermission(openSystemSettings: true)
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+
+            Button("刷新状态") {
+                isAccessibilityTrusted = MenuBarWindowService.isAccessibilityTrusted
+                controller.refreshItems()
+            }
+            .buttonStyle(.link)
+            .controlSize(.small)
+        }
+        .padding(12)
+        .background(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(Color.orange.opacity(0.1))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .stroke(Color.orange.opacity(0.3), lineWidth: 1)
+        )
+    }
+
+    // MARK: - Tab 1: Icons (Matching Image 1)
+
+    private var iconsTabContent: some View {
+        VStack(alignment: .leading, spacing: 20) {
+            // Preview Strip
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text("预览")
+                        .font(.headline)
+                    Spacer()
+                    Button {
+                        controller.refreshItems()
+                    } label: {
+                        Label("刷新", systemImage: "arrow.clockwise")
+                            .font(.caption)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+
+                previewBar
+
+                Text("菜单栏当前的排列。顺序由系统决定，按住 ⌘ 拖动可自行调整。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            // Three Section Buckets: 常显 / 隐藏 / 永久隐藏
+            ZStack(alignment: .topLeading) {
+                VStack(alignment: .leading, spacing: 20) {
+                    ForEach(MenuBarItemSection.allCases, id: \.self) { section in
+                        sectionCard(for: section)
+                    }
+                }
+
+                if let barRect = currentDropTarget?.indicatorRect {
+                    Capsule()
+                        .fill(Color.accentColor)
+                        .frame(width: barRect.width, height: barRect.height)
+                        .position(x: barRect.midX, y: barRect.midY)
+                        .shadow(color: Color.accentColor.opacity(0.45), radius: 3)
+                        .allowsHitTesting(false)
+                        .zIndex(90)
+                }
+
+                if let draggingItem {
+                    VStack(spacing: 4) {
+                        Image(nsImage: draggingItem.appIcon)
+                            .resizable()
+                            .interpolation(.high)
+                            .aspectRatio(contentMode: .fit)
+                            .frame(width: 40, height: 40)
+                            .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+                            .shadow(color: .black.opacity(0.28), radius: 8, y: 4)
+
+                        Text(draggingItem.displayName)
+                            .font(.caption.weight(.medium))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(.ultraThinMaterial, in: Capsule())
+                    }
+                    .position(dragLocation)
+                    .allowsHitTesting(false)
+                    .zIndex(100)
+                }
+            }
+            .coordinateSpace(name: "menuBarBuckets")
+            .onPreferenceChange(SectionFramePreferenceKey.self) { frames in
+                sectionFrames = frames
+            }
+            .onPreferenceChange(TileFramePreferenceKey.self) { frames in
+                tileFrames = frames
+            }
+
+            // System Icons Footer Note
+            HStack(spacing: 4) {
+                Text("时钟、控制中心、时间机器等未列出的系统图标，请在系统设置里开关。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Button("打开「菜单栏」设置") {
+                    MenuBarWindowService.openMenuBarSystemSettings()
+                }
+                .buttonStyle(.link)
+                .font(.caption)
+            }
+            .padding(.top, 2)
+        }
+    }
+
+    private var previewBar: some View {
+        HStack(spacing: 0) {
+            Spacer(minLength: 16)
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 10) {
+                    // Show our own organizer control icon in the preview
+                    Image(nsImage: MenuBarOrganizerController.makeControlIcon(
+                        style: configStore.config.menuBar.iconStyle,
+                        isExpanded: false
+                    ))
+                    .renderingMode(.template)
+                    .foregroundStyle(.white.opacity(0.92))
+                    .frame(width: 18, height: 18)
+                    .help("Sabeeer 菜单栏收纳图标")
+
+                    ForEach(controller.previewItems) { item in
+                        if let snapshot = item.menuBarSnapshot {
+                            Image(nsImage: snapshot)
+                                .resizable()
+                                .interpolation(.high)
+                                .aspectRatio(contentMode: .fit)
+                                .frame(height: 18)
+                                .help(item.displayName)
+                        } else {
+                            Image(nsImage: item.appIcon)
+                                .resizable()
+                                .interpolation(.high)
+                                .aspectRatio(contentMode: .fit)
+                                .frame(width: 16, height: 16)
+                                .help(item.displayName)
+                        }
+                    }
+                }
+                .padding(.horizontal, 12)
+            }
+        }
+        .frame(height: 34)
+        .background(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(Color(nsColor: NSColor(calibratedWhite: 0.24, alpha: 1.0)))
+        )
+    }
+
+    private func sectionCard(for section: MenuBarItemSection) -> some View {
+        let items = controller.managedItems.filter { $0.section == section }
+        let isTargeted = targetedSection == section
+
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .firstTextBaseline) {
+                Text(section.displayName)
+                    .font(.headline)
+                Text("\(items.count)")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Text(section.subtitle)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            ZStack {
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .fill(Color(nsColor: .controlBackgroundColor).opacity(0.75))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .stroke(
+                                isTargeted ? Color.accentColor : Color.secondary.opacity(0.22),
+                                lineWidth: isTargeted ? 2 : 1
+                            )
+                    )
+
+                if items.isEmpty {
+                    Text("将图标拖到此处，或右键图标移入「\(section.displayName)」")
+                        .font(.caption)
+                        .foregroundStyle(.tertiary)
+                        .frame(maxWidth: .infinity, minHeight: 74)
+                } else {
+                    let columns = [GridItem(.adaptive(minimum: 74, maximum: 92), spacing: 10)]
+                    LazyVGrid(columns: columns, alignment: .leading, spacing: 14) {
+                        ForEach(items) { item in
+                            iconTile(item: item)
+                        }
+                    }
+                    .padding(14)
+                }
+            }
+            .background(
+                GeometryReader { geo in
+                    Color.clear.preference(
+                        key: SectionFramePreferenceKey.self,
+                        value: [section: geo.frame(in: .named("menuBarBuckets"))]
+                    )
+                }
+            )
+        }
+    }
+
+    private func section(at point: CGPoint) -> MenuBarItemSection? {
+        for (sec, rect) in sectionFrames {
+            if rect.contains(point) {
+                return sec
+            }
+        }
+        return nil
+    }
+
+    private func computeDropTarget(at point: CGPoint, dragging dragged: MenuBarStatusItemInfo) -> MenuBarDropTarget? {
+        guard let targetSection = section(at: point) else { return nil }
+
+        let siblings = controller.managedItems.filter { $0.section == targetSection && $0.id != dragged.id }
+        guard !siblings.isEmpty else {
+            return MenuBarDropTarget(section: targetSection, insertionIndex: 0, indicatorRect: nil)
+        }
+
+        let siblingRects: [(index: Int, rect: CGRect)] = siblings.enumerated().compactMap { idx, sibling in
+            guard let rect = tileFrames[sibling.id] else { return nil }
+            return (idx, rect)
+        }
+        guard !siblingRects.isEmpty else {
+            return MenuBarDropTarget(section: targetSection, insertionIndex: siblings.count, indicatorRect: nil)
+        }
+
+        // Find the visual row closest vertically to the cursor
+        let minRowDist = siblingRects.map { abs($0.rect.midY - point.y) }.min() ?? 0
+        let rowItems = siblingRects
+            .filter { abs($0.rect.midY - point.y) <= minRowDist + 24 }
+            .sorted { $0.rect.minX < $1.rect.minX }
+
+        guard let lastOnRow = rowItems.last else {
+            return MenuBarDropTarget(section: targetSection, insertionIndex: siblings.count, indicatorRect: nil)
+        }
+
+        for entry in rowItems {
+            if point.x < entry.rect.midX {
+                let bar = CGRect(
+                    x: entry.rect.minX - 6,
+                    y: entry.rect.minY + 6,
+                    width: 3,
+                    height: max(28, entry.rect.height - 12)
+                )
+                return MenuBarDropTarget(section: targetSection, insertionIndex: entry.index, indicatorRect: bar)
+            }
+        }
+
+        let bar = CGRect(
+            x: lastOnRow.rect.maxX + 3,
+            y: lastOnRow.rect.minY + 6,
+            width: 3,
+            height: max(28, lastOnRow.rect.height - 12)
+        )
+        return MenuBarDropTarget(section: targetSection, insertionIndex: lastOnRow.index + 1, indicatorRect: bar)
+    }
+
+    private func iconTile(item: MenuBarStatusItemInfo) -> some View {
+        let isDraggingThis = draggingItem?.id == item.id
+
+        return VStack(spacing: 6) {
+            Image(nsImage: item.appIcon)
+                .resizable()
+                .interpolation(.high)
+                .aspectRatio(contentMode: .fit)
+                .frame(width: 38, height: 38)
+                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+
+            Text(item.displayName)
+                .font(.caption)
+                .foregroundStyle(.primary)
+                .lineLimit(1)
+                .truncationMode(.tail)
+        }
+        .frame(width: 74)
+        .padding(.vertical, 6)
+        .padding(.horizontal, 4)
+        .opacity(isDraggingThis ? 0.3 : 1.0)
+        .background(
+            GeometryReader { geo in
+                Color.clear.preference(
+                    key: TileFramePreferenceKey.self,
+                    value: [item.id: geo.frame(in: .named("menuBarBuckets"))]
+                )
+            }
+        )
+        .contentShape(Rectangle())
+        .gesture(
+            DragGesture(minimumDistance: 4, coordinateSpace: .named("menuBarBuckets"))
+                .onChanged { value in
+                    if draggingItem == nil {
+                        draggingItem = item
+                    }
+                    let dragged = draggingItem ?? item
+                    dragLocation = value.location
+                    let target = computeDropTarget(at: value.location, dragging: dragged)
+                    currentDropTarget = target
+                    targetedSection = target?.section
+                }
+                .onEnded { value in
+                    let dragged = draggingItem ?? item
+                    let target = computeDropTarget(at: value.location, dragging: dragged)
+                    draggingItem = nil
+                    targetedSection = nil
+                    currentDropTarget = nil
+                    if let target {
+                        withAnimation(.easeInOut(duration: 0.18)) {
+                            controller.moveItem(dragged, to: target.section, at: target.insertionIndex)
+                        }
+                    }
+                }
+        )
+        .contextMenu {
+            ForEach(MenuBarItemSection.allCases, id: \.self) { target in
+                Button {
+                    controller.moveItem(item, to: target)
+                } label: {
+                    if item.section == target {
+                        Label("移至「\(target.displayName)」", systemImage: "checkmark")
+                    } else {
+                        Text("移至「\(target.displayName)」")
+                    }
+                }
+                .disabled(item.section == target)
+            }
+        }
+        .help("\(item.displayName) — 拖动或右键切换分组")
+    }
+
+    // MARK: - Tab 2: General Settings (Matching Image 2)
+
+    private var generalTabContent: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            GroupBox("启动与呼出") {
+                VStack(alignment: .leading, spacing: 14) {
+                    Toggle("启用菜单栏收纳", isOn: $configStore.config.menuBar.enabled)
+                        .onChange(of: configStore.config.menuBar.enabled) { enabled in
+                            if enabled { module.start() } else { module.stop() }
+                        }
+
+                    Divider()
+
+                    HStack(alignment: .center) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("全局快捷键")
+                                .font(.body)
+                            Text("等同于点击收纳图标。点击录制，Esc 取消，Delete 清空。")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        OptionalHotkeyRecorderView(hotkey: $configStore.config.menuBar.hotkey)
+                    }
+
+                    Divider()
+
+                    HStack(alignment: .center) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("鼠标悬停展开")
+                                .font(.body)
+                            Text("光标停在收纳图标上片刻即自动展开。")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Toggle("", isOn: $configStore.config.menuBar.expandOnHover)
+                            .labelsHidden()
+                    }
+                }
+                .padding(8)
+            }
+
+            GroupBox("图标与展开形态") {
+                VStack(alignment: .leading, spacing: 14) {
+                    // Icon Style Selector (4 icons matching Image 2)
+                    HStack(alignment: .center) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("收纳图标样式")
+                                .font(.body)
+                            Text("只换样子，用法不变。")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        iconStyleSelector
+                    }
+
+                    Divider()
+
+                    // Default Section for New Icons
+                    HStack(alignment: .center) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("新出现的图标归入")
+                                .font(.body)
+                            Text("以后新出现的图标默认进这一组。")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Picker("", selection: $configStore.config.menuBar.defaultSectionForNewIcons) {
+                            ForEach(MenuBarItemSection.allCases, id: \.self) { sec in
+                                Text(sec.displayName).tag(sec)
+                            }
+                        }
+                        .labelsHidden()
+                        .pickerStyle(.segmented)
+                        .frame(width: 230)
+                    }
+
+                    Divider()
+
+                    // Expand Mode: Inline vs Below Panel
+                    HStack(alignment: .center) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("展开形态")
+                                .font(.body)
+                            Text(
+                                configStore.config.menuBar.expandMode == .belowPanel
+                                    ? "图标落在菜单栏下方的面板里。"
+                                    : "图标直接在菜单栏本行展开显示。"
+                            )
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Picker("", selection: $configStore.config.menuBar.expandMode) {
+                            ForEach(MenuBarExpandMode.allCases, id: \.self) { mode in
+                                Text(mode.displayName).tag(mode)
+                            }
+                        }
+                        .labelsHidden()
+                        .pickerStyle(.segmented)
+                        .frame(width: 190)
+                    }
+
+                    Divider()
+
+                    // Panel Icon Size
+                    HStack(alignment: .center) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("面板图标大小")
+                                .font(.body)
+                            Text("标准和菜单栏上一样大。")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Picker("", selection: $configStore.config.menuBar.panelIconSize) {
+                            ForEach(MenuBarPanelIconSize.allCases, id: \.self) { size in
+                                Text(size.displayName).tag(size)
+                            }
+                        }
+                        .labelsHidden()
+                        .pickerStyle(.segmented)
+                        .frame(width: 280)
+                    }
+
+                    Divider()
+
+                    // Wait Click Seconds
+                    HStack(alignment: .center) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("等你点击的时间")
+                                .font(.body)
+                            Text("有的图标要回到菜单栏上由你亲手点开，到时间没点就收起。点开后会留到菜单关闭。")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        HStack(spacing: 6) {
+                            Text("\(configStore.config.menuBar.waitClickSeconds) 秒")
+                                .monospacedDigit()
+                                .frame(minWidth: 36, alignment: .trailing)
+                            Stepper(
+                                "",
+                                value: $configStore.config.menuBar.waitClickSeconds,
+                                in: 1...15
+                            )
+                            .labelsHidden()
+                        }
+                    }
+                }
+                .padding(8)
+            }
+        }
+    }
+
+    private var iconStyleSelector: some View {
+        HStack(spacing: 2) {
+            ForEach(MenuBarIconStyle.allCases, id: \.self) { style in
+                let isSelected = configStore.config.menuBar.iconStyle == style
+                Button {
+                    configStore.config.menuBar.iconStyle = style
+                } label: {
+                    Image(nsImage: MenuBarOrganizerController.makeControlIcon(style: style, isExpanded: false))
+                        .renderingMode(.template)
+                        .foregroundStyle(isSelected ? Color.white : Color.primary)
+                        .frame(width: 38, height: 24)
+                        .background(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .fill(isSelected ? Color.accentColor : Color.clear)
+                        )
+                }
+                .buttonStyle(.plain)
+                .help(style.displayName)
+            }
+        }
+        .padding(2)
+        .background(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(Color.secondary.opacity(0.14))
+        )
+    }
+}
+
+private struct OptionalHotkeyRecorderView: View {
+    @Binding var hotkey: HotkeyConfig?
+    @State private var isRecording = false
+    @State private var monitor: Any?
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Button {
+                if isRecording { stopRecording() } else { startRecording() }
+            } label: {
+                Text(labelText)
+                    .font(.system(.body, design: .monospaced))
+                    .foregroundStyle(hotkey == nil && !isRecording ? .secondary : .primary)
+                    .frame(minWidth: 118)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(
+                        RoundedRectangle(cornerRadius: 6)
+                            .fill(isRecording ? Color.accentColor.opacity(0.2) : Color(nsColor: .controlBackgroundColor))
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 6)
+                            .stroke(isRecording ? Color.accentColor : Color.secondary.opacity(0.35), lineWidth: 1)
+                    )
+            }
+            .buttonStyle(.plain)
+
+            if isRecording {
+                Button("取消") {
+                    stopRecording()
+                }
+                .buttonStyle(.borderless)
+                .foregroundStyle(.secondary)
+            } else if hotkey != nil {
+                Button {
+                    hotkey = nil
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .help("清空快捷键")
+            }
+        }
+        .onDisappear {
+            stopRecording()
+        }
+    }
+
+    private var labelText: String {
+        if isRecording { return "请按下快捷键..." }
+        return hotkey?.displayString ?? "未设置"
+    }
+
+    private func startRecording() {
+        isRecording = true
+        monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+            if event.keyCode == 53 { // Esc cancels
+                stopRecording()
+                return nil
+            }
+            if event.keyCode == 51 || event.keyCode == 117 { // Delete / Forward Delete clears
+                hotkey = nil
+                stopRecording()
+                return nil
+            }
+            let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+            var carbonMods: UInt32 = 0
+            if flags.contains(.command) { carbonMods |= UInt32(cmdKey) }
+            if flags.contains(.option) { carbonMods |= UInt32(optionKey) }
+            if flags.contains(.shift) { carbonMods |= UInt32(shiftKey) }
+            if flags.contains(.control) { carbonMods |= UInt32(controlKey) }
+
+            guard carbonMods != 0 else { return nil }
+            hotkey = HotkeyConfig(keyCode: UInt32(event.keyCode), modifiers: carbonMods)
+            stopRecording()
+            return nil
+        }
+    }
+
+    private func stopRecording() {
+        isRecording = false
+        if let monitor {
+            NSEvent.removeMonitor(monitor)
+            self.monitor = nil
+        }
+    }
+}

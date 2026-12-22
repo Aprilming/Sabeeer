@@ -1,0 +1,62 @@
+import Foundation
+
+public enum MacSaberConstants {
+    public static let appName = "Sabeeer"
+    public static let appBundleID = "com.ming.sabeeer"
+    public static let finderSyncBundleID = "com.ming.sabeeer.findersync"
+    public static let batteryHelperLabel = "com.ming.sabeeer.batteryhelper"
+    public static let batteryHelperSocketPath = "/var/run/com.ming.sabeeer.batteryhelper.sock"
+    public static let batteryHelperInstallPath = "/Library/PrivilegedHelperTools/com.ming.sabeeer.batteryhelper"
+    public static let batteryHelperPlistPath = "/Library/LaunchDaemons/com.ming.sabeeer.batteryhelper.plist"
+    public static let urlScheme = "sabeeer"
+
+    public static let executeActionNotification = Notification.Name("com.ming.sabeeer.executeAction")
+    public static let configDidChangeNotification = Notification.Name("com.ming.sabeeer.configDidChange")
+    public static let requestConfigNotification = Notification.Name("com.ming.sabeeer.requestConfig")
+    public static let clipboardStateDidChangeNotification = Notification.Name("com.ming.sabeeer.clipboardStateDidChange")
+
+    public static var appSupportDirectory: URL {
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
+        return base.appendingPathComponent(appName, isDirectory: true)
+    }
+
+    public static var configFileURL: URL {
+        appSupportDirectory.appendingPathComponent("config.json")
+    }
+
+    public static var templatesDirectory: URL {
+        appSupportDirectory.appendingPathComponent("Templates", isDirectory: true)
+    }
+
+    public static var clipboardDirectory: URL {
+        appSupportDirectory.appendingPathComponent("Clipboard", isDirectory: true)
+    }
+
+    public static var clipboardImagesDirectory: URL {
+        clipboardDirectory.appendingPathComponent("Images", isDirectory: true)
+    }
+
+    public static var clipboardHistoryFileURL: URL {
+        clipboardDirectory.appendingPathComponent("history.json")
+    }
+
+    public static var screenshotsDirectory: URL {
+        appSupportDirectory.appendingPathComponent("Screenshots", isDirectory: true)
+    }
+
+    public static var screenshotsHistoryFileURL: URL {
+        screenshotsDirectory.appendingPathComponent("history.json")
+    }
+
+    public static var launchpadDirectory: URL {
+        appSupportDirectory.appendingPathComponent("Launchpad", isDirectory: true)
+    }
+
+    public static var launchpadLayoutsFileURL: URL {
+        launchpadDirectory.appendingPathComponent("layouts.json")
+    }
+
+    public static var launchpadWeatherCacheFileURL: URL {
+        launchpadDirectory.appendingPathComponent("weather_cache.json")
+    }
+}
