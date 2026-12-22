@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import MacSaberCore
 import MacSaberShared
 import ModuleBattery
@@ -26,6 +27,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     private let settingsNavigation = SettingsNavigationState()
     private var statusItem: NSStatusItem?
     private var settingsWindow: NSWindow?
+    private var cancellables = Set<AnyCancellable>()
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
@@ -61,6 +63,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         ))
 
         setupMenuBar()
+
+        ConfigStore.shared.$config
+            .map(\.showMenuBarIcon)
+            .removeDuplicates()
+            .sink { [weak self] visible in
+                self?.statusItem?.isVisible = visible
+            }
+            .store(in: &cancellables)
 
         // Open Settings window on launch so user can configure folders & verify Finder extension
         openSettingsWindow()
@@ -108,6 +118,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         }
         statusItem = item
         rebuildMenu()
+        item.isVisible = ConfigStore.shared.config.showMenuBarIcon
     }
 
     private func rebuildMenu() {
@@ -160,6 +171,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         settingsItem.target = self
         menu.addItem(settingsItem)
 
+        let updateItem = NSMenuItem(title: "检查更新...", action: #selector(handleCheckForUpdates), keyEquivalent: "")
+        updateItem.target = self
+        menu.addItem(updateItem)
+
         let quitItem = NSMenuItem(title: "退出 Sabeeer", action: #selector(quitApp), keyEquivalent: "q")
         quitItem.target = self
         menu.addItem(quitItem)
@@ -175,6 +190,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
     @objc private func handleOpenSettingsMenuItem() {
         openSettingsWindow()
+    }
+
+    @objc private func handleCheckForUpdates() {
+        settingsNavigation.selection = .general
+        openSettingsWindow()
+        Task { await UpdateService.shared.checkForUpdates() }
     }
 
     func openSettingsWindow(selectingModuleID moduleID: String? = nil) {

@@ -106,6 +106,14 @@ struct GeneralSettingsView: View {
                             }
                         ))
 
+                        Toggle("在菜单栏显示 Sabeeer 图标", isOn: $store.config.showMenuBarIcon)
+
+                        if !store.config.showMenuBarIcon {
+                            Text("图标已隐藏。之后重新启动 Sabeeer 会打开本窗口，可在此重新开启。")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+
                         if let loginError {
                             Text(loginError)
                                 .font(.caption)
@@ -126,6 +134,12 @@ struct GeneralSettingsView: View {
                         }
                     }
                     .padding(6)
+                }
+
+                // Software Update
+                GroupBox("软件更新") {
+                    UpdateSettingsSection()
+                        .padding(6)
                 }
 
                 // Module Dashboard
@@ -174,6 +188,115 @@ struct GeneralSettingsView: View {
                 }
             }
             .padding(20)
+        }
+    }
+}
+
+struct UpdateSettingsSection: View {
+    @ObservedObject private var updater = UpdateService.shared
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("当前版本 \(updater.currentVersion)（\(updater.currentArch)）")
+                        .font(.system(size: 13, weight: .medium))
+                    Text(statusText)
+                        .font(.caption)
+                        .foregroundStyle(statusColor)
+                }
+                Spacer()
+                Button("检查更新") {
+                    Task { await updater.checkForUpdates() }
+                }
+                .disabled(updater.isBusy)
+            }
+
+            switch updater.phase {
+            case .available(let release):
+                Divider()
+                Text("发现新版本 \(release.version)")
+                    .font(.system(size: 13, weight: .semibold))
+                if !release.notes.isEmpty {
+                    ScrollView {
+                        Text(release.notes)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .textSelection(.enabled)
+                    }
+                    .frame(maxHeight: 90)
+                }
+                HStack(spacing: 12) {
+                    Button("下载并更新") {
+                        Task { await updater.downloadAndInstall() }
+                    }
+                    .buttonStyle(.borderedProminent)
+
+                    Button("查看发布页") {
+                        NSWorkspace.shared.open(release.pageURL)
+                    }
+                    .buttonStyle(.link)
+                }
+
+            case .downloading(let progress):
+                ProgressView(value: progress)
+                    .progressViewStyle(.linear)
+                Text("正在下载更新… \(Int((progress * 100).rounded()))%")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+
+            case .installing:
+                HStack(spacing: 8) {
+                    ProgressView()
+                        .controlSize(.small)
+                    Text("正在安装更新，完成后会自动重启 Sabeeer…")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+            case .failed(let message):
+                Text(message)
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+                    .textSelection(.enabled)
+
+            case .idle, .checking, .upToDate:
+                EmptyView()
+            }
+        }
+        .onAppear {
+            Task { await updater.checkIfNeeded() }
+        }
+    }
+
+    private var statusText: String {
+        switch updater.phase {
+        case .idle:
+            return "从 GitHub Releases 检查并安装新版本"
+        case .checking:
+            return "正在检查更新…"
+        case .upToDate(let latest):
+            return "已是最新版本（最新：v\(latest)）"
+        case .available(let release):
+            return "有可用更新：v\(release.version)"
+        case .downloading:
+            return "正在下载更新…"
+        case .installing:
+            return "正在安装…"
+        case .failed:
+            return "更新未完成"
+        }
+    }
+
+    private var statusColor: Color {
+        switch updater.phase {
+        case .available:
+            return Color.accentColor
+        case .failed:
+            return .orange
+        default:
+            return .secondary
         }
     }
 }

@@ -36,6 +36,17 @@ public enum LaunchpadSettingsTab: String, CaseIterable, Identifiable {
         case .hiddenApps: return "eye.slash"
         }
     }
+
+    public var subtitle: String {
+        switch self {
+        case .general: return "启动方式、快捷键与触发方式"
+        case .appearance: return "背景、文字与显示效果"
+        case .layout: return "场景、网格布局与备份恢复"
+        case .widgets: return "在启动台中显示的小组件"
+        case .locations: return "扫描应用的文件夹位置"
+        case .hiddenApps: return "恢复已隐藏的应用"
+        }
+    }
 }
 
 // MARK: - Main Settings View (Inside Sabeeer Settings Window)
@@ -116,64 +127,119 @@ public struct LaunchpadSettingsModalView: View {
 
     public var body: some View {
         HStack(spacing: 0) {
-            // Left Sidebar
-            VStack(alignment: .leading, spacing: 4) {
-                ForEach(LaunchpadSettingsTab.allCases) { tab in
-                    let isSelected = selectedTab == tab
-                    Button {
-                        selectedTab = tab
-                    } label: {
-                        HStack(spacing: 8) {
-                            Image(systemName: tab.symbolName)
-                                .font(.system(size: 13, weight: .medium))
-                                .frame(width: 18)
-                            Text(tab.title)
-                                .font(.system(size: 13.5, weight: isSelected ? .semibold : .regular))
-                            Spacer()
-                        }
-                        .foregroundStyle(isSelected ? .white : .primary)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 8)
-                        .background(
-                            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                .fill(isSelected ? Color.accentColor : Color.clear)
-                        )
-                    }
-                    .buttonStyle(.plain)
+            sidebar
+
+            Rectangle()
+                .fill(Color.primary.opacity(0.08))
+                .frame(width: 1)
+
+            detailPane
+        }
+        .background(Color(nsColor: .windowBackgroundColor))
+    }
+
+    // Native-looking sidebar: full-row hit targets via List(.sidebar)
+    private var sidebar: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 8) {
+                Image(systemName: "square.grid.3x3.fill")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .frame(width: 24, height: 24)
+                    .background(
+                        RoundedRectangle(cornerRadius: 6.5, style: .continuous)
+                            .fill(LinearGradient(
+                                colors: [Color.accentColor, Color.accentColor.opacity(0.78)],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            ))
+                    )
+                VStack(alignment: .leading, spacing: 0) {
+                    Text("经典启动台")
+                        .font(.system(size: 13, weight: .semibold))
+                    Text("设置")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.secondary)
                 }
-                Spacer()
+                Spacer(minLength: 0)
             }
-            .padding(12)
-            .frame(width: 156)
-            .background(Color(nsColor: .windowBackgroundColor))
+            .padding(.horizontal, 14)
+            .padding(.top, 16)
+            .padding(.bottom, 10)
 
-            Divider()
+            List(selection: Binding<LaunchpadSettingsTab?>(
+                get: { selectedTab },
+                set: { if let tab = $0 { selectedTab = tab } }
+            )) {
+                ForEach(LaunchpadSettingsTab.allCases) { tab in
+                    Label(tab.title, systemImage: tab.symbolName)
+                        .font(.system(size: 13))
+                        .tag(tab)
+                }
+            }
+            .listStyle(.sidebar)
+            .scrollContentBackground(.hidden)
+            .environment(\.defaultMinListRowHeight, 28)
+        }
+        .frame(width: 172)
+        .background(
+            LaunchpadSettingsSidebarMaterial()
+                .ignoresSafeArea()
+        )
+    }
 
-            // Right Detail + Footer
+    private var detailPane: some View {
+        VStack(spacing: 0) {
+            HStack(alignment: .center, spacing: 12) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(selectedTab.title)
+                        .font(.system(size: 17, weight: .bold))
+                    Text(selectedTab.subtitle)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 12)
+                Button("完成") {
+                    onDone()
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.regular)
+                .keyboardShortcut(.defaultAction)
+            }
+            .padding(.horizontal, 20)
+            .padding(.top, 14)
+            .padding(.bottom, 12)
+
+            Rectangle()
+                .fill(Color.primary.opacity(0.08))
+                .frame(height: 1)
+
             VStack(spacing: 0) {
                 LaunchpadSettingsTabContent(
                     selectedTab: selectedTab,
                     module: module,
                     isInOverlayModal: true
                 )
-
-                Divider()
-
-                HStack {
-                    Spacer()
-                    Button("完成") {
-                        onDone()
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.regular)
-                    .keyboardShortcut(.defaultAction)
-                }
-                .padding(.horizontal, 18)
-                .padding(.vertical, 12)
-                .background(Color(nsColor: .windowBackgroundColor))
             }
-            .background(Color(nsColor: .windowBackgroundColor))
         }
+        .background(Color(nsColor: .windowBackgroundColor))
+    }
+}
+
+private struct LaunchpadSettingsSidebarMaterial: NSViewRepresentable {
+    func makeNSView(context: Context) -> NSVisualEffectView {
+        let view = NSVisualEffectView()
+        view.material = .sidebar
+        view.blendingMode = .withinWindow
+        view.state = .active
+        return view
+    }
+
+    func updateNSView(_ nsView: NSVisualEffectView, context: Context) {
+        nsView.material = .sidebar
+        nsView.blendingMode = .withinWindow
+        nsView.state = .active
     }
 }
 
@@ -203,7 +269,7 @@ private struct LaunchpadSettingsTabContent: View {
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 14) {
+            VStack(alignment: .leading, spacing: 12) {
                 if let msg = feedbackMessage {
                     statusBanner(text: msg, icon: "checkmark.circle.fill", color: .green) {
                         feedbackMessage = nil
@@ -230,7 +296,8 @@ private struct LaunchpadSettingsTabContent: View {
                     hiddenAppsTab
                 }
             }
-            .padding(18)
+            .padding(.horizontal, 20)
+            .padding(.vertical, 16)
         }
         .alert("确认重置当前场景布局？", isPresented: $showResetConfirm) {
             Button("取消", role: .cancel) {}
@@ -259,7 +326,7 @@ private struct LaunchpadSettingsTabContent: View {
             }
         }
         .sheet(isPresented: $showNewSceneSheet) {
-            VStack(alignment: .leading, spacing: 14) {
+            VStack(alignment: .leading, spacing: 12) {
                 Text("新建场景")
                     .font(.headline)
                 Text("每个场景保存一套独立的页面与分组布局，可随时通过右键菜单快速切换。")
@@ -285,7 +352,7 @@ private struct LaunchpadSettingsTabContent: View {
             get: { renamingSceneID != nil },
             set: { if !$0 { renamingSceneID = nil } }
         )) {
-            VStack(alignment: .leading, spacing: 14) {
+            VStack(alignment: .leading, spacing: 12) {
                 Text("重命名场景")
                     .font(.headline)
                 TextField("输入新名称", text: $renameSceneText)
@@ -310,7 +377,7 @@ private struct LaunchpadSettingsTabContent: View {
     // MARK: - 1. General Tab (通用)
 
     private var generalTab: some View {
-        VStack(alignment: .leading, spacing: 14) {
+        VStack(alignment: .leading, spacing: 12) {
             settingsCard {
                 if !isInOverlayModal {
                     settingsRow(title: "启用经典启动台") {
@@ -421,7 +488,7 @@ private struct LaunchpadSettingsTabContent: View {
                 VStack(alignment: .leading, spacing: 6) {
                     HStack {
                         Text("触控板手势")
-                            .font(.system(size: 13.5))
+                            .font(.system(size: 13))
                         Spacer()
                         Picker("", selection: $configStore.config.launchpad.trackpadGesture) {
                             ForEach(LaunchpadTrackpadGesture.allCases, id: \.self) { gesture in
@@ -471,7 +538,7 @@ private struct LaunchpadSettingsTabContent: View {
     // MARK: - 2. Appearance Tab (外观)
 
     private var appearanceTab: some View {
-        VStack(alignment: .leading, spacing: 14) {
+        VStack(alignment: .leading, spacing: 12) {
             settingsCard {
                 settingsRow(title: "隐藏程序坞") {
                     Toggle("", isOn: $configStore.config.launchpad.hideDock)
@@ -539,7 +606,7 @@ private struct LaunchpadSettingsTabContent: View {
                     Divider()
                     HStack(alignment: .center, spacing: 16) {
                         Text("模糊")
-                            .font(.system(size: 13.5))
+                            .font(.system(size: 13))
                             .frame(width: 80, alignment: .leading)
                         Spacer()
                         VStack(spacing: 3) {
@@ -589,11 +656,12 @@ private struct LaunchpadSettingsTabContent: View {
     // MARK: - 3. Layout Tab (布局)
 
     private var layoutTab: some View {
-        VStack(alignment: .leading, spacing: 14) {
+        VStack(alignment: .leading, spacing: 12) {
             // Scenes card
             VStack(alignment: .leading, spacing: 6) {
                 Text("场景")
-                    .font(.system(size: 13.5, weight: .semibold))
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(.secondary)
                 Text("场景用于管理不同的布局方案。你可以创建多个场景，并通过右键菜单快速切换。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -684,7 +752,8 @@ private struct LaunchpadSettingsTabContent: View {
             // Rows & Columns
             VStack(alignment: .leading, spacing: 6) {
                 Text("布局")
-                    .font(.system(size: 13.5, weight: .semibold))
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(.secondary)
                 Text("默认行列布局为 5×7")
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -732,7 +801,7 @@ private struct LaunchpadSettingsTabContent: View {
             settingsCard {
                 HStack(alignment: .center, spacing: 16) {
                     Text("图标大小")
-                        .font(.system(size: 13.5))
+                        .font(.system(size: 13))
                     Spacer()
                     VStack(spacing: 3) {
                         Slider(value: $configStore.config.launchpad.iconSizeScale, in: 0.7...1.3, step: 0.05)
@@ -755,7 +824,7 @@ private struct LaunchpadSettingsTabContent: View {
                 HStack(alignment: .center, spacing: 16) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("App 区域边距")
-                            .font(.system(size: 13.5))
+                            .font(.system(size: 13))
                         Text("调整 App 区域与屏幕边缘之间的距离，并自动优化整体布局。")
                             .font(.caption)
                             .foregroundStyle(.secondary)
@@ -782,7 +851,7 @@ private struct LaunchpadSettingsTabContent: View {
                 HStack(alignment: .center, spacing: 16) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("文件夹宽度")
-                            .font(.system(size: 13.5))
+                            .font(.system(size: 13))
                         Text("调整展开后文件夹弹窗占屏幕的宽度比例（\(Int((cfg.folderWidthRatio * 100).rounded()))%），越宽每行显示越多应用。")
                             .font(.caption)
                             .foregroundStyle(.secondary)
@@ -871,7 +940,7 @@ private struct LaunchpadSettingsTabContent: View {
                 HStack {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("导入旧版启动台布局")
-                            .font(.system(size: 13.5))
+                            .font(.system(size: 13))
                         Text("自动读取 macOS 旧版启动台数据库，还原原有分页与应用分组。")
                             .font(.caption)
                             .foregroundStyle(.secondary)
@@ -930,7 +999,7 @@ private struct LaunchpadSettingsTabContent: View {
         }
         let customPosCount = cfg.widgetPositions.count
 
-        return VStack(alignment: .leading, spacing: 14) {
+        return VStack(alignment: .leading, spacing: 12) {
             settingsCard {
                 settingsRow(
                     title: "在启动台中显示小组件",
@@ -998,7 +1067,7 @@ private struct LaunchpadSettingsTabContent: View {
                     HStack(spacing: 10) {
                         VStack(alignment: .leading, spacing: 2) {
                             Text("天气城市")
-                                .font(.system(size: 13.5))
+                                .font(.system(size: 13))
                             Text("留空将自动按网络位置识别，也可直接输入中文或英文城市名（如 上海、北京、深圳、Tokyo）。")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
@@ -1042,7 +1111,7 @@ private struct LaunchpadSettingsTabContent: View {
             settingsCard {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("已启用小组件、顺序与点击动作")
-                        .font(.system(size: 13.5, weight: .semibold))
+                        .font(.system(size: 13, weight: .semibold))
                     Text("勾选需要展示的小组件，使用上下箭头调整默认顺序，并可为每个小组件单独设置点击后打开的 App（也可在启动台中右键小组件快捷设置）。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
@@ -1067,7 +1136,7 @@ private struct LaunchpadSettingsTabContent: View {
                                 VStack(alignment: .leading, spacing: 2) {
                                     HStack(spacing: 6) {
                                         Text(kind.displayName)
-                                            .font(.system(size: 13.5, weight: .medium))
+                                            .font(.system(size: 13, weight: .medium))
 
                                         if hasCustomPos {
                                             Text("已拖动定位")
@@ -1229,11 +1298,11 @@ private struct LaunchpadSettingsTabContent: View {
     // MARK: - 5. App Locations Tab (应用位置)
 
     private var locationsTab: some View {
-        VStack(alignment: .leading, spacing: 14) {
+        VStack(alignment: .leading, spacing: 12) {
             settingsCard {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("默认应用位置")
-                        .font(.system(size: 13.5, weight: .semibold))
+                        .font(.system(size: 13, weight: .semibold))
                     Text("macOS 安装应用的默认文件夹。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
@@ -1259,7 +1328,7 @@ private struct LaunchpadSettingsTabContent: View {
             settingsCard {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("其他应用位置")
-                        .font(.system(size: 13.5, weight: .semibold))
+                        .font(.system(size: 13, weight: .semibold))
                     Text("添加自定义文件夹，以包含安装在其他位置的应用，例如外置硬盘或自定义目录。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
@@ -1373,7 +1442,7 @@ private struct LaunchpadSettingsTabContent: View {
 
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(item.displayName)
-                                    .font(.system(size: 13.5, weight: .medium))
+                                    .font(.system(size: 13, weight: .medium))
                                 Text(item.bundlePath)
                                     .font(.caption2)
                                     .foregroundStyle(.secondary)
@@ -1514,18 +1583,20 @@ private struct LaunchpadSettingsTabContent: View {
     // MARK: - Card & Row Primitives
 
     private func settingsCard<Content: View>(@ViewBuilder content: () -> Content) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 12) {
             content()
         }
-        .padding(14)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 12)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .fill(Color(nsColor: .controlBackgroundColor).opacity(0.75))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .stroke(Color.secondary.opacity(0.16), lineWidth: 1)
-                )
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(Color(nsColor: .controlBackgroundColor))
+                .shadow(color: .black.opacity(0.05), radius: 1, y: 0.5)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.06), lineWidth: 0.5)
         )
     }
 
@@ -1537,10 +1608,10 @@ private struct LaunchpadSettingsTabContent: View {
         HStack(alignment: .center, spacing: 12) {
             VStack(alignment: .leading, spacing: 2) {
                 Text(title)
-                    .font(.system(size: 13.5))
+                    .font(.system(size: 13))
                 if let subtitle, !subtitle.isEmpty {
                     Text(subtitle)
-                        .font(.caption)
+                        .font(.system(size: 11))
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }

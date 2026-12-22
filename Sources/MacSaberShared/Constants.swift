@@ -10,6 +10,10 @@ public enum MacSaberConstants {
     public static let batteryHelperPlistPath = "/Library/LaunchDaemons/com.ming.sabeeer.batteryhelper.plist"
     public static let urlScheme = "sabeeer"
 
+    public static let githubRepoSlug = "Aprilming/Sabeeer"
+    public static let githubLatestReleaseAPI = URL(string: "https://api.github.com/repos/Aprilming/Sabeeer/releases/latest")!
+    public static let githubReleasesPageURL = URL(string: "https://github.com/Aprilming/Sabeeer/releases")!
+
     public static let executeActionNotification = Notification.Name("com.ming.sabeeer.executeAction")
     public static let configDidChangeNotification = Notification.Name("com.ming.sabeeer.configDidChange")
     public static let requestConfigNotification = Notification.Name("com.ming.sabeeer.requestConfig")
