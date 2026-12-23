@@ -1,9 +1,6 @@
 name: Release macOS App (manual CI fallback)
 
 on:
-  push:
-    tags:
-      - 'v*'
   workflow_dispatch:
     inputs:
       version:
