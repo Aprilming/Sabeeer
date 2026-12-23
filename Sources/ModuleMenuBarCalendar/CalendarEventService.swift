@@ -327,7 +327,25 @@ public final class CalendarEventService: ObservableObject {
         }
     }
 
+    private final class LockedGeneration: @unchecked Sendable {
+        private let lock = NSLock()
+        private var value: UInt64 = 0
+        func next() -> UInt64 {
+            lock.lock()
+            value &+= 1
+            let current = value
+            lock.unlock()
+            return current
+        }
+        func current() -> UInt64 {
+            lock.lock()
+            defer { lock.unlock() }
+            return value
+        }
+    }
+
     private let eventFetchQueue = DispatchQueue(label: "com.ming.sabeeer.calendar.eventfetch", qos: .userInitiated)
+    private let latestFetchGeneration = LockedGeneration()
 
     public func refreshAuthorizationAndReloadIfChanged() {
         let prevEvents = eventsAccess
@@ -351,6 +369,7 @@ public final class CalendarEventService: ObservableObject {
         lastIncludeCompletedReminders = includeCompletedReminders
         reloadGeneration += 1
         let generation = reloadGeneration
+        let fetchGen = latestFetchGeneration.next()
         reloadTask?.cancel()
         reloadTask = nil
         lastErrorMessage = nil
@@ -382,14 +401,24 @@ public final class CalendarEventService: ObservableObject {
             // Fetch EventKit calendar events off the MainActor to keep UI responsive
             let eventItems: [CalendarEventItem]
             if eventsAuthorized {
+                let genBox = self.latestFetchGeneration
                 eventItems = await withCheckedContinuation { continuation in
                     self.eventFetchQueue.async {
+                        // Skip stale queued EventKit queries immediately during rapid month navigation
+                        guard genBox.current() == fetchGen else {
+                            continuation.resume(returning: [])
+                            return
+                        }
                         let predicate = storeRef.predicateForEvents(
                             withStart: rangeStart,
                             end: rangeEnd,
                             calendars: nil
                         )
                         let events = storeRef.events(matching: predicate)
+                        guard genBox.current() == fetchGen else {
+                            continuation.resume(returning: [])
+                            return
+                        }
                         let mapped = events.compactMap { event -> CalendarEventItem? in
                             guard let payload = Self.makePayload(event: event, metadata: metadataSnapshot) else { return nil }
                             return CalendarEventMapper.makeItem(from: payload)

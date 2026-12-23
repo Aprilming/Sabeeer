@@ -266,13 +266,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
         // Dynamic module toggles
         for module in registry.modules {
+            let title = module.isAvailable ? module.displayName : "\(module.displayName)（不可用）"
             let toggleItem = NSMenuItem(
-                title: module.displayName,
+                title: title,
                 action: #selector(toggleModule(_:)),
                 keyEquivalent: ""
             )
             toggleItem.target = self
-            toggleItem.state = module.isEnabled ? .on : .off
+            toggleItem.state = (module.isAvailable && module.isEnabled) ? .on : .off
+            toggleItem.isEnabled = module.isAvailable
             toggleItem.representedObject = module.id
             menu.addItem(toggleItem)
         }

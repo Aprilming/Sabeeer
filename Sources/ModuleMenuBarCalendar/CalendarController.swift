@@ -25,8 +25,29 @@ public final class CalendarController: ObservableObject {
         let timeZoneID: String
     }
 
+    private struct DotsCacheKey: Equatable {
+        let firstDate: Date?
+        let lastDate: Date?
+        let items: [CalendarEventItem]
+        let disabledIDs: [String]
+        let includeCompleted: Bool
+        let timeZoneID: String
+    }
+
+    private struct AgendaCacheKey: Equatable {
+        let items: [CalendarEventItem]
+        let anchorDate: Date
+        let todayDay: Date
+        let options: CalendarAgendaOptions
+        let timeZoneID: String
+    }
+
     private var cachedGridKey: GridCacheKey?
     private var cachedGrid: CalendarMonthGrid?
+    private var cachedDotsKey: DotsCacheKey?
+    private var cachedDots: [Date: [CalendarEventItem]]?
+    private var cachedAgendaKey: AgendaCacheKey?
+    private var cachedAgenda: [CalendarDaySection]?
 
     public init(service: CalendarEventService, now: Date = Date()) {
         self.service = service
@@ -70,23 +91,53 @@ public final class CalendarController: ObservableObject {
     }
 
     public func dotItemsByDay(for grid: CalendarMonthGrid) -> [Date: [CalendarEventItem]] {
-        CalendarAgendaBuilder.dotItemsByDay(
+        let calendar = workingCalendar
+        let key = DotsCacheKey(
+            firstDate: grid.days.first?.date,
+            lastDate: grid.days.last?.date,
+            items: service.items,
+            disabledIDs: config.disabledCalendarIDs,
+            includeCompleted: config.showCompletedReminders,
+            timeZoneID: calendar.timeZone.identifier
+        )
+        if let cachedDots, cachedDotsKey == key {
+            return cachedDots
+        }
+        let result = CalendarAgendaBuilder.dotItemsByDay(
             for: grid.days.map(\.date),
             items: service.items,
             disabledCalendarIDs: Set(config.disabledCalendarIDs),
             includeCompletedReminders: config.showCompletedReminders,
-            calendar: workingCalendar
+            calendar: calendar
         )
+        cachedDotsKey = key
+        cachedDots = result
+        return result
     }
 
     public func agendaSections() -> [CalendarDaySection] {
-        CalendarAgendaBuilder.build(
+        let calendar = workingCalendar
+        let options = CalendarAgendaOptions(config: config)
+        let key = AgendaCacheKey(
+            items: service.items,
+            anchorDate: selectedDate,
+            todayDay: calendar.startOfDay(for: now),
+            options: options,
+            timeZoneID: calendar.timeZone.identifier
+        )
+        if let cachedAgenda, cachedAgendaKey == key {
+            return cachedAgenda
+        }
+        let result = CalendarAgendaBuilder.build(
             items: service.items,
             anchorDate: selectedDate,
             today: now,
-            options: CalendarAgendaOptions(config: config),
-            calendar: workingCalendar
+            options: options,
+            calendar: calendar
         )
+        cachedAgendaKey = key
+        cachedAgenda = result
+        return result
     }
 
     public func dotItems(forDay day: Date) -> [CalendarEventItem] {

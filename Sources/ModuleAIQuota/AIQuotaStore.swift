@@ -12,6 +12,7 @@ public final class AIQuotaStore: ObservableObject {
     @Published public private(set) var errors: [String: String] = [:]
 
     @Published public private(set) var agyInstalled: Bool = false
+    @Published public private(set) var agyNonCLIDetected: Bool = false
     @Published public private(set) var codexInstalled: Bool = false
     @Published public private(set) var claudeInstalled: Bool = false
     @Published public private(set) var nodeInstalled: Bool = false
@@ -24,10 +25,12 @@ public final class AIQuotaStore: ObservableObject {
     private var isRunning = false
 
     private init() {
-        // Fast, zero-process check of standard & nvm paths only at init (no login shell spam)
-        self.agyInstalled = AIQuotaCLILocator.hasQuickLocalBinary(named: "agy")
-        self.codexInstalled = AIQuotaCLILocator.hasQuickLocalBinary(named: "codex")
-        self.claudeInstalled = AIQuotaCLILocator.hasQuickLocalBinary(named: "claude")
+        // Pure static, zero-subprocess check at init so we never launch an IDE/App binary on startup
+        let staticAgy = AIQuotaCLILocator.hasQuickStaticAgyCLI()
+        self.agyInstalled = staticAgy.hasLikelyCLI
+        self.agyNonCLIDetected = staticAgy.foundNonCLI
+        self.codexInstalled = AIQuotaCLILocator.hasQuickCodexAvailable()
+        self.claudeInstalled = AIQuotaCLILocator.hasQuickClaudeAvailable()
         self.nodeInstalled = AIQuotaCLILocator.hasQuickLocalBinary(named: "node")
         loadCache()
     }
@@ -55,8 +58,18 @@ public final class AIQuotaStore: ObservableObject {
             .removeDuplicates()
             .dropFirst()
             .sink { [weak self] _ in
+                self?.ensureValidDefaultProvider()
                 self?.refreshAllIfStale()
             }
+    }
+
+    public func ensureValidDefaultProvider() {
+        let enabled = enabledProviders
+        guard !enabled.isEmpty else { return }
+        let current = ConfigStore.shared.config.aiQuota.defaultProviderID
+        if !enabled.contains(where: { $0.id == current }), let first = enabled.first {
+            ConfigStore.shared.config.aiQuota.defaultProviderID = first.id
+        }
     }
 
     public func stop() {
@@ -157,10 +170,15 @@ public final class AIQuotaStore: ObservableObject {
             AIQuotaCLILocator.invalidateCache()
         }
         if !allowLoginShell {
-            self.agyInstalled = AIQuotaCLILocator.hasQuickLocalBinary(named: "agy")
-            self.codexInstalled = AIQuotaCLILocator.hasQuickLocalBinary(named: "codex")
-            self.claudeInstalled = AIQuotaCLILocator.hasQuickLocalBinary(named: "claude")
+            let staticAgy = AIQuotaCLILocator.hasQuickStaticAgyCLI()
+            self.agyInstalled = staticAgy.hasLikelyCLI
+            self.agyNonCLIDetected = staticAgy.foundNonCLI
+            self.codexInstalled = AIQuotaCLILocator.hasQuickCodexAvailable()
+            self.claudeInstalled = AIQuotaCLILocator.hasQuickClaudeAvailable()
             self.nodeInstalled = AIQuotaCLILocator.hasQuickLocalBinary(named: "node")
+            if self.isRunning {
+                self.refreshAllIfStale()
+            }
             return
         }
 
@@ -168,20 +186,29 @@ public final class AIQuotaStore: ObservableObject {
         isCheckingCLIs = true
 
         Task { [weak self] in
-            async let agy = AIQuotaCLILocator.isInstalled(named: "agy", allowLoginShell: true, forceRefresh: forceRefresh)
-            async let codex = AIQuotaCLILocator.isInstalled(named: "codex", allowLoginShell: true, forceRefresh: forceRefresh)
-            async let claude = AIQuotaCLILocator.isInstalled(named: "claude", allowLoginShell: true, forceRefresh: forceRefresh)
+            async let agyCheck: (path: String?, foundNonCLIBinary: Bool) = withCheckedContinuation { continuation in
+                DispatchQueue.global(qos: .utility).async {
+                    continuation.resume(returning: AIQuotaCLILocator.resolveValidAgyCLIPath(allowLoginShell: true, forceRefresh: forceRefresh))
+                }
+            }
+            async let codex = AIQuotaCLILocator.isCodexAvailable(allowLoginShell: true, forceRefresh: forceRefresh)
+            async let claude = AIQuotaCLILocator.isClaudeAvailable(allowLoginShell: true, forceRefresh: forceRefresh)
             async let node = AIQuotaCLILocator.isInstalled(named: "node", allowLoginShell: true, forceRefresh: forceRefresh)
-            let (hasAgy, hasCodex, hasClaude, hasNode) = await (agy, codex, claude, node)
+            let (agyRes, hasCodex, hasClaude, hasNode) = await (agyCheck, codex, claude, node)
 
             await MainActor.run { [weak self] in
                 guard let self else { return }
                 self.isCheckingCLIs = false
                 // Only update CLI detection flags; never overwrite user's saved config toggles
-                self.agyInstalled = hasAgy
+                self.agyInstalled = (agyRes.path != nil)
+                self.agyNonCLIDetected = agyRes.foundNonCLIBinary
                 self.codexInstalled = hasCodex
                 self.claudeInstalled = hasClaude
                 self.nodeInstalled = hasNode
+                self.ensureValidDefaultProvider()
+                if self.isRunning {
+                    self.refreshAllIfStale()
+                }
             }
         }
     }

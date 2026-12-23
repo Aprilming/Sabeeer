@@ -111,5 +111,10 @@ let package = Package(
             dependencies: ["ModuleMenuBarCalendar", "MacSaberShared", "MacSaberCore"],
             path: "Tests/ModuleMenuBarCalendarTests"
         ),
+        .testTarget(
+            name: "ModuleAIQuotaTests",
+            dependencies: ["ModuleAIQuota", "MacSaberShared", "MacSaberCore"],
+            path: "Tests/ModuleAIQuotaTests"
+        ),
     ]
 )

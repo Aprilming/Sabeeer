@@ -96,6 +96,27 @@ public final class BatteryChargeController: ObservableObject {
         self.nativeMCLLimits = nativeMCL.availableLimits
         self.helperInstalled = helperClient.isInstalledOnDisk
         self.snapshot = telemetry.readSnapshot()
+        if !self.snapshot.hasBattery {
+            // Delayed one-shot retry in case IOKit power sources were not ready at early login
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
+                self?.recheckBatteryAvailability()
+            }
+        }
+    }
+
+    public func recheckBatteryAvailability(onDone: (() -> Void)? = nil) {
+        let reader = telemetry
+        Task { @MainActor [weak self] in
+            let snap = await Task.detached(priority: .utility) {
+                reader.readSnapshot()
+            }.value
+            guard let self else { return }
+            if self.snapshot != snap {
+                self.snapshot = snap
+            }
+            onDone?()
+        }
     }
 
     public var backendSummary: String {
@@ -302,6 +323,12 @@ public final class BatteryChargeController: ObservableObject {
     /// Toggles charging control; when enabling on a Mac with a battery and no running helper,
     /// automatically prompts for administrator authorization to install & start the helper in one click.
     public func setChargingControlEnabled(_ enabled: Bool, onStateChanged: (() -> Void)? = nil) {
+        if enabled && !snapshot.hasBattery {
+            ConfigStore.shared.config.battery.chargingControlEnabled = false
+            errorMessage = "当前设备未检测到内置电池，无法开启充电限制。"
+            onStateChanged?()
+            return
+        }
         ConfigStore.shared.config.battery.chargingControlEnabled = enabled
         onStateChanged?()
 

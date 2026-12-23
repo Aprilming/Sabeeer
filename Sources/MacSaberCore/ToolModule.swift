@@ -7,6 +7,8 @@ public protocol ToolModule: AnyObject, Identifiable {
     var displayName: String { get }
     var subtitle: String { get }
     var symbolName: String { get }
+    var isAvailable: Bool { get }
+    var unavailableReason: String? { get }
     var isEnabled: Bool { get set }
 
     func start()
@@ -16,6 +18,8 @@ public protocol ToolModule: AnyObject, Identifiable {
 }
 
 public extension ToolModule {
+    var isAvailable: Bool { true }
+    var unavailableReason: String? { nil }
     func makeMenuBarItems() -> [NSMenuItem] { [] }
 }
 
@@ -28,13 +32,14 @@ public final class ModuleRegistry: ObservableObject {
     public func register(_ module: any ToolModule) {
         guard !modules.contains(where: { $0.id == module.id }) else { return }
         modules.append(module)
-        if module.isEnabled {
+        if module.isAvailable && module.isEnabled {
             module.start()
         }
     }
 
     public func setEnabled(_ enabled: Bool, for moduleID: String) {
         guard let module = modules.first(where: { $0.id == moduleID }) else { return }
+        if enabled && !module.isAvailable { return }
         guard module.isEnabled != enabled else { return }
         module.isEnabled = enabled
         if enabled {

@@ -287,6 +287,7 @@ public final class LaunchpadWidgetStore: ObservableObject {
     public var isLoadingAgyQuota: Bool { AIQuotaStore.shared.loadingIDs.contains("agy") }
     public var agyQuotaErrorMessage: String? { AIQuotaStore.shared.errors["agy"] }
     public var agyCLIInstalled: Bool { AIQuotaStore.shared.agyInstalled }
+    public var agyNonCLIDetected: Bool { AIQuotaStore.shared.agyNonCLIDetected }
     public var isCheckingAgyCLI: Bool { AIQuotaStore.shared.isCheckingCLIs }
 
     public var codexQuota: AIQuotaSnapshot? { AIQuotaStore.shared.snapshots["codex"] }
@@ -414,7 +415,7 @@ public final class LaunchpadWidgetStore: ObservableObject {
         let needDisk = active.contains(.disk)
         let now = Date()
         let needSSDHealth = active.contains(.ssdHealth) && (
-            !ssdHealth.isAvailable || lastSSDHealthSampleAt.map { now.timeIntervalSince($0) >= 60 } ?? true
+            lastSSDHealthSampleAt.map { now.timeIntervalSince($0) >= 60 } ?? true
         )
         if needSSDHealth {
             lastSSDHealthSampleAt = now

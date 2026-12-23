@@ -15,9 +15,20 @@ public final class BatteryModule: ToolModule {
     private let onOpenSettings: (() -> Void)?
     private let onMenuChanged: (() -> Void)?
 
+    public var isAvailable: Bool {
+        controller.snapshot.hasBattery
+    }
+
+    public var unavailableReason: String? {
+        isAvailable ? nil : "未检测到内置电池（如 Mac mini / Mac Studio / iMac），禁止开启充电限制"
+    }
+
     public var isEnabled: Bool {
-        get { ConfigStore.shared.config.battery.enabled }
-        set { ConfigStore.shared.config.battery.enabled = newValue }
+        get { isAvailable && ConfigStore.shared.config.battery.enabled }
+        set {
+            guard isAvailable else { return }
+            ConfigStore.shared.config.battery.enabled = newValue
+        }
     }
 
     public init(onOpenSettings: (() -> Void)? = nil, onMenuChanged: (() -> Void)? = nil) {
@@ -29,6 +40,7 @@ public final class BatteryModule: ToolModule {
     }
 
     public func start() {
+        guard isAvailable else { return }
         controller.start()
         statusBarController.start()
     }

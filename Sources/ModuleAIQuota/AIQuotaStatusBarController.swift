@@ -47,6 +47,14 @@ public final class AIQuotaStatusBarController: NSObject, NSPopoverDelegate {
             .sink { [weak self] _ in self?.refreshStatusButton() }
             .store(in: &cancellables)
 
+        Publishers.CombineLatest3(
+            AIQuotaStore.shared.$agyInstalled,
+            AIQuotaStore.shared.$codexInstalled,
+            AIQuotaStore.shared.$claudeInstalled
+        )
+        .sink { [weak self] _ in self?.refreshStatusButton() }
+        .store(in: &cancellables)
+
         refreshStatusButton()
     }
 

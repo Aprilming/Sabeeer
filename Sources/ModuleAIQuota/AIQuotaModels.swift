@@ -77,7 +77,7 @@ enum AIQuotaDateFormatters {
 }
 
 public struct AIQuotaGroup: Codable, Equatable, Sendable, Identifiable {
-    public var id: String { name }
+    public var id: String
     public var name: String
     public var fiveHourRemaining: Double?
     public var fiveHourResetTime: String?
@@ -85,17 +85,33 @@ public struct AIQuotaGroup: Codable, Equatable, Sendable, Identifiable {
     public var weeklyResetTime: String?
 
     public init(
+        id: String = UUID().uuidString,
         name: String,
         fiveHourRemaining: Double? = nil,
         fiveHourResetTime: String? = nil,
         weeklyRemaining: Double? = nil,
         weeklyResetTime: String? = nil
     ) {
+        self.id = id
         self.name = name
         self.fiveHourRemaining = fiveHourRemaining
         self.fiveHourResetTime = fiveHourResetTime
         self.weeklyRemaining = weeklyRemaining
         self.weeklyResetTime = weeklyResetTime
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, fiveHourRemaining, fiveHourResetTime, weeklyRemaining, weeklyResetTime
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.name = try c.decode(String.self, forKey: .name)
+        self.id = try c.decodeIfPresent(String.self, forKey: .id) ?? UUID().uuidString
+        self.fiveHourRemaining = try c.decodeIfPresent(Double.self, forKey: .fiveHourRemaining)
+        self.fiveHourResetTime = try c.decodeIfPresent(String.self, forKey: .fiveHourResetTime)
+        self.weeklyRemaining = try c.decodeIfPresent(Double.self, forKey: .weeklyRemaining)
+        self.weeklyResetTime = try c.decodeIfPresent(String.self, forKey: .weeklyResetTime)
     }
 
     public var shortName: String {

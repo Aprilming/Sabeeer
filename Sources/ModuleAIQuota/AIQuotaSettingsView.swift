@@ -77,7 +77,10 @@ public struct AIQuotaSettingsView: View {
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         } else {
-                            Picker("", selection: $configStore.config.aiQuota.defaultProviderID) {
+                            Picker("", selection: Binding(
+                                get: { store.defaultProvider?.id ?? enabled.first?.id ?? "" },
+                                set: { configStore.config.aiQuota.defaultProviderID = $0 }
+                            )) {
                                 ForEach(enabled) { p in
                                     Text(p.name).tag(p.id)
                                 }
@@ -121,7 +124,9 @@ public struct AIQuotaSettingsView: View {
                             id: "agy",
                             title: "Agy 额度查询",
                             installedSubtitle: "调用 agy usage --json 查询 Antigravity 账号 5 小时与每周额度。",
-                            missingHint: "未检测到 agy 命令，请先安装 Antigravity CLI 后再开启。",
+                            missingHint: store.agyNonCLIDetected
+                                ? "检测到非 CLI 版 agy（不支持 usage 额度查询），请安装 Antigravity CLI 后再开启。"
+                                : "未检测到 agy 命令，请先安装 Antigravity CLI 后再开启。",
                             isInstalled: store.agyInstalled,
                             isEnabled: $configStore.config.aiQuota.agyEnabled,
                             interval: $configStore.config.aiQuota.agyRefreshInterval
@@ -132,8 +137,8 @@ public struct AIQuotaSettingsView: View {
                         builtInRow(
                             id: "codex",
                             title: "Codex / ChatGPT 额度查询",
-                            installedSubtitle: "通过 Codex CLI 查询 ChatGPT 订阅共享额度与下一次重置时间。",
-                            missingHint: "未检测到 codex 命令，请先安装 Codex CLI 后再开启。",
+                            installedSubtitle: "通过 Codex（CLI 或桌面版）查询 ChatGPT 订阅共享额度与下一次重置时间。",
+                            missingHint: "未检测到 Codex（CLI 或桌面版 Codex.app），请先安装后再开启。",
                             isInstalled: store.codexInstalled,
                             isEnabled: $configStore.config.aiQuota.codexEnabled,
                             interval: $configStore.config.aiQuota.codexRefreshInterval
@@ -144,8 +149,8 @@ public struct AIQuotaSettingsView: View {
                         builtInRow(
                             id: "claude",
                             title: "Claude Code 额度查询",
-                            installedSubtitle: "查询 Claude Code 订阅账号 5 小时与每周额度及重置时间。",
-                            missingHint: "未检测到 claude 命令，请先安装 Claude Code 后再开启。",
+                            installedSubtitle: "支持 Claude Code（CLI 或桌面版 Claude.app）查询 5 小时与每周额度及重置时间。",
+                            missingHint: "未检测到 Claude Code（CLI 或桌面版 Claude.app），请先安装后再开启。",
                             isInstalled: store.claudeInstalled,
                             isEnabled: $configStore.config.aiQuota.claudeEnabled,
                             interval: $configStore.config.aiQuota.claudeRefreshInterval
@@ -205,6 +210,7 @@ public struct AIQuotaSettingsView: View {
         }
         .onAppear {
             store.refreshCLIAvailability(allowLoginShell: false)
+            store.ensureValidDefaultProvider()
         }
         .sheet(item: $editingScript) { script in
             AIQuotaJSScriptEditorSheet(
@@ -456,7 +462,7 @@ private struct AIQuotaJSScriptEditorSheet: View {
                 Text(isNew ? "新增 JS 额度查询脚本" : "编辑 JS 额度查询脚本")
                     .font(.headline)
                 Spacer()
-                Text(nodeInstalled ? "Node.js（支持 async/fetch）" : "JavaScriptCore（同步 httpGet/httpPost）")
+                Text(nodeInstalled ? "Node.js（支持 async/fetch）" : "JavaScriptCore（同步短脚本；推荐安装 Node.js 支持完整超时强杀）")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }

@@ -67,13 +67,49 @@ public struct BatterySettingsView: View {
                         }
                     }
 
+                    if !snap.hasBattery {
+                        HStack(spacing: 10) {
+                            Image(systemName: "powerplug.fill")
+                                .font(.title3)
+                                .foregroundStyle(.orange)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("未检测到内置电池，已禁止开启充电限制")
+                                    .font(.callout.weight(.semibold))
+                                Text("当前设备为台式 Mac（如 Mac mini / Mac Studio / iMac）或未安装电池，充电限制与电量控制仅适用于带电池的 MacBook。")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Button("重新检测") {
+                                controller.recheckBatteryAvailability {
+                                    onMenuStateChanged()
+                                }
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                        }
+                        .padding(12)
+                        .background(
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .fill(Color.orange.opacity(0.10))
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .stroke(Color.orange.opacity(0.30), lineWidth: 1)
+                        )
+                    }
+
                     // Card 1: 启动与显示 / 菜单栏显示
                     sectionHeader(title: "菜单栏与显示", symbol: "menubar.rectangle", badgeColor: .pink)
                     menuBarDisplayCard
+                        .disabled(!snap.hasBattery)
+                        .opacity(snap.hasBattery ? 1.0 : 0.55)
 
                     // Card 2: 自定义控制
                     sectionHeader(title: "自定义控制", symbol: "command", badgeColor: .orange)
                     customControlCard
+                        .disabled(!snap.hasBattery)
+                        .opacity(snap.hasBattery ? 1.0 : 0.55)
 
                     // Card 3: 电池与控制
                     sectionHeader(title: "电池与控制", symbol: "slider.horizontal.3", badgeColor: .purple)
@@ -82,6 +118,8 @@ public struct BatterySettingsView: View {
                     // Card 4: 控制插件与引擎状态
                     sectionHeader(title: "控制插件与引擎", symbol: "cpu", badgeColor: .blue)
                     helperManagementCard
+                        .disabled(!snap.hasBattery)
+                        .opacity(snap.hasBattery ? 1.0 : 0.55)
                 }
                 .padding(20)
             }

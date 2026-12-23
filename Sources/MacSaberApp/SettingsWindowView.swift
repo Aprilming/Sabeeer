@@ -149,11 +149,21 @@ struct GeneralSettingsView: View {
                                     .frame(width: 32)
 
                                 VStack(alignment: .leading, spacing: 2) {
-                                    Text(module.displayName)
-                                        .font(.headline)
-                                    Text(module.subtitle)
+                                    HStack(spacing: 6) {
+                                        Text(module.displayName)
+                                            .font(.headline)
+                                        if !module.isAvailable {
+                                            Text("不可用")
+                                                .font(.system(size: 10, weight: .medium))
+                                                .foregroundStyle(Color.orange)
+                                                .padding(.horizontal, 6)
+                                                .padding(.vertical, 1.5)
+                                                .background(Capsule().fill(Color.orange.opacity(0.14)))
+                                        }
+                                    }
+                                    Text(module.unavailableReason ?? module.subtitle)
                                         .font(.caption)
-                                        .foregroundStyle(.secondary)
+                                        .foregroundStyle(module.isAvailable ? Color.secondary : Color.orange)
                                 }
 
                                 Spacer()
@@ -164,7 +174,7 @@ struct GeneralSettingsView: View {
                                 .buttonStyle(.bordered)
 
                                 Toggle("", isOn: Binding(
-                                    get: { module.isEnabled },
+                                    get: { module.isAvailable && module.isEnabled },
                                     set: { newValue in
                                         registry.setEnabled(newValue, for: module.id)
                                         onModulesChanged()
@@ -172,6 +182,7 @@ struct GeneralSettingsView: View {
                                 ))
                                 .labelsHidden()
                                 .toggleStyle(.switch)
+                                .disabled(!module.isAvailable)
                             }
                             .padding(.vertical, 4)
 

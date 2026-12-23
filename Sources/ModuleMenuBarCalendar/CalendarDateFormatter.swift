@@ -20,6 +20,9 @@ public enum CalendarDateFormatter {
         if let existing = cachedFormatters[cacheKey] {
             formatter = existing
         } else {
+            if cachedFormatters.count >= 12 {
+                cachedFormatters.removeAll(keepingCapacity: true)
+            }
             let f = DateFormatter()
             f.locale = locale
             f.timeZone = timeZone

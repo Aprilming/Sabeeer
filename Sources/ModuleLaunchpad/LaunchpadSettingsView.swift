@@ -1163,7 +1163,9 @@ private struct LaunchpadSettingsTabContent: View {
                         title: "Agy 额度查询",
                         installedSubtitle: "在启动台中显示 Antigravity 账号模型剩余额度与下一次重置时间。",
                         missingCommandName: "agy",
-                        installHint: "未检测到 agy 命令，请先安装 Antigravity CLI 后再开启。",
+                        installHint: widgetStore.agyNonCLIDetected
+                            ? "检测到非 CLI 版 agy（不支持 usage 额度查询），请安装 Antigravity CLI 后再开启。"
+                            : "未检测到 agy 命令，请先安装 Antigravity CLI 后再开启。",
                         isInstalled: widgetStore.agyCLIInstalled,
                         isCheckingCLI: widgetStore.isCheckingAgyCLI,
                         refreshInterval: $configStore.config.launchpad.agyQuotaRefreshInterval,
@@ -1179,9 +1181,9 @@ private struct LaunchpadSettingsTabContent: View {
                     aiQuotaSettingsSection(
                         kind: .codexQuota,
                         title: "Codex / ChatGPT 额度查询",
-                        installedSubtitle: "通过 Codex CLI 查询 ChatGPT 订阅共享额度（5 小时 / 每周额度与重置时间）。",
+                        installedSubtitle: "通过 Codex（CLI 或桌面版）查询 ChatGPT 订阅共享额度与重置时间。",
                         missingCommandName: "codex",
-                        installHint: "未检测到 codex 命令，请先安装 Codex CLI 后再开启。",
+                        installHint: "未检测到 Codex（CLI 或桌面版 Codex.app），请先安装后再开启。",
                         isInstalled: widgetStore.codexCLIInstalled,
                         isCheckingCLI: widgetStore.isCheckingCodexCLI,
                         refreshInterval: $configStore.config.launchpad.codexQuotaRefreshInterval,
@@ -1197,9 +1199,9 @@ private struct LaunchpadSettingsTabContent: View {
                     aiQuotaSettingsSection(
                         kind: .claudeQuota,
                         title: "Claude Code 额度查询",
-                        installedSubtitle: "查询 Claude Code 订阅账号 5 小时与每周额度及下一次重置时间。",
+                        installedSubtitle: "支持 Claude Code（CLI 或桌面版 Claude.app）查询 5 小时与每周额度及重置时间。",
                         missingCommandName: "claude",
-                        installHint: "未检测到 claude 命令，请先安装 Claude Code 后再开启。",
+                        installHint: "未检测到 Claude Code（CLI 或桌面版 Claude.app），请先安装后再开启。",
                         isInstalled: widgetStore.claudeCLIInstalled,
                         isCheckingCLI: widgetStore.isCheckingClaudeCLI,
                         refreshInterval: $configStore.config.launchpad.claudeQuotaRefreshInterval,
@@ -1317,7 +1319,7 @@ private struct LaunchpadSettingsTabContent: View {
                                 ))
                                 .labelsHidden()
                                 .toggleStyle(.switch)
-                                .disabled(!widgetStore.isAICLIInstalled(for: kind))
+                                .disabled(!widgetStore.isAICLIInstalled(for: kind) && !isEnabled)
                             }
 
                             HStack(spacing: 8) {
@@ -1405,7 +1407,7 @@ private struct LaunchpadSettingsTabContent: View {
         onRecheckCLI: @escaping () -> Void,
         onRefreshNow: @escaping () -> Void
     ) -> some View {
-        let isEnabled = isInstalled && cfg.enabledWidgets.contains(kind)
+        let isEnabled = cfg.enabledWidgets.contains(kind)
         VStack(alignment: .leading, spacing: 8) {
             settingsRow(
                 title: title,
@@ -1437,11 +1439,11 @@ private struct LaunchpadSettingsTabContent: View {
                     ))
                     .labelsHidden()
                     .toggleStyle(.switch)
-                    .disabled(!cfg.widgetsEnabled || !isInstalled)
+                    .disabled(!cfg.widgetsEnabled || (!isInstalled && !isEnabled))
                 }
             }
 
-            if isEnabled {
+            if isEnabled && isInstalled {
                 HStack(spacing: 10) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("查询频率")
@@ -1500,7 +1502,7 @@ private struct LaunchpadSettingsTabContent: View {
 
     private func missingCLIBadgeText(for kind: LaunchpadWidgetKind) -> String {
         switch kind {
-        case .agyQuota: return "未安装 agy"
+        case .agyQuota: return widgetStore.agyNonCLIDetected ? "非 CLI 版 agy" : "未安装 agy"
         case .codexQuota: return "未安装 codex"
         case .claudeQuota: return "未安装 claude"
         default: return "未安装"

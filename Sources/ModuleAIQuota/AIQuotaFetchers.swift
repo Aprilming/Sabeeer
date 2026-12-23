@@ -185,10 +185,12 @@ public enum AIQuotaCLILocator {
     private struct CacheEntry {
         let path: String?
         let resolvedViaShell: Bool
+        let foundNonCLIBinary: Bool
         let timestamp: Date
     }
 
     private static let cacheLock = NSLock()
+    private static let agyVerifyLock = NSLock()
     private static var pathCache: [String: CacheEntry] = [:]
     private static let cacheTTL: TimeInterval = 300 // 5 minutes
 
@@ -197,6 +199,7 @@ public enum AIQuotaCLILocator {
         defer { cacheLock.unlock() }
         if let command {
             pathCache.removeValue(forKey: command)
+            pathCache.removeValue(forKey: "\(command):verified")
         } else {
             pathCache.removeAll()
         }
@@ -221,7 +224,63 @@ public enum AIQuotaCLILocator {
                 paths.append("\(nvmVersionsDir)/\(ver)/bin/\(command)")
             }
         }
+
+        // Desktop app bundled binaries
+        if command == "codex" {
+            paths.append("/Applications/Codex.app/Contents/Resources/codex")
+            paths.append("\(home)/Applications/Codex.app/Contents/Resources/codex")
+        } else if command == "claude" {
+            let claudeCodeDir = "\(home)/Library/Application Support/Claude/claude-code"
+            if let versions = try? FileManager.default.contentsOfDirectory(atPath: claudeCodeDir) {
+                for ver in versions.sorted(by: { $0.localizedStandardCompare($1) == .orderedDescending }) {
+                    paths.append("\(claudeCodeDir)/\(ver)/claude")
+                }
+            }
+            paths.append("/Applications/Claude.app/Contents/Resources/claude")
+            paths.append("\(home)/Applications/Claude.app/Contents/Resources/claude")
+        }
+
         return paths
+    }
+
+    public static func hasCodexDesktopOrAuth() -> Bool {
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        let paths = [
+            "/Applications/Codex.app",
+            "\(home)/Applications/Codex.app",
+            "\(home)/.codex/auth.json",
+        ]
+        return paths.contains { FileManager.default.fileExists(atPath: $0) }
+    }
+
+    public static func hasClaudeDesktopOrAuth() -> Bool {
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        let paths = [
+            "/Applications/Claude.app",
+            "\(home)/Applications/Claude.app",
+            "\(home)/.claude/.credentials.json",
+        ]
+        return paths.contains { FileManager.default.fileExists(atPath: $0) }
+    }
+
+    public static func hasQuickCodexAvailable() -> Bool {
+        hasQuickLocalBinary(named: "codex") || hasCodexDesktopOrAuth()
+    }
+
+    public static func hasQuickClaudeAvailable() -> Bool {
+        hasQuickLocalBinary(named: "claude") || hasClaudeDesktopOrAuth()
+    }
+
+    public static func isCodexAvailable(allowLoginShell: Bool = false, forceRefresh: Bool = false) async -> Bool {
+        if !forceRefresh && hasQuickCodexAvailable() { return true }
+        if hasCodexDesktopOrAuth() { return true }
+        return await isInstalled(named: "codex", allowLoginShell: allowLoginShell, forceRefresh: forceRefresh)
+    }
+
+    public static func isClaudeAvailable(allowLoginShell: Bool = false, forceRefresh: Bool = false) async -> Bool {
+        if !forceRefresh && hasQuickClaudeAvailable() { return true }
+        if hasClaudeDesktopOrAuth() { return true }
+        return await isInstalled(named: "claude", allowLoginShell: allowLoginShell, forceRefresh: forceRefresh)
     }
 
     public static func quickLocalBinaryPath(named command: String) -> String? {
@@ -283,10 +342,146 @@ public enum AIQuotaCLILocator {
         return nil
     }
 
-    private static func storeCache(command: String, path: String?, viaShell: Bool) {
+    private static func storeCache(command: String, path: String?, viaShell: Bool, foundNonCLIBinary: Bool = false) {
         cacheLock.lock()
-        pathCache[command] = CacheEntry(path: path, resolvedViaShell: viaShell, timestamp: Date())
+        pathCache[command] = CacheEntry(
+            path: path,
+            resolvedViaShell: viaShell,
+            foundNonCLIBinary: foundNonCLIBinary,
+            timestamp: Date()
+        )
         cacheLock.unlock()
+    }
+
+    /// Collects all executable paths for `command` across standard paths, nvm, and optionally login zsh `which -a`.
+    public static func resolveAllExecutablePaths(named command: String, allowLoginShell: Bool) -> [String] {
+        var candidates: [String] = []
+        var seenResolved = Set<String>()
+
+        func appendIfExecutable(_ rawPath: String) {
+            let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, FileManager.default.isExecutableFile(atPath: trimmed) else { return }
+            let resolved = URL(fileURLWithPath: trimmed).resolvingSymlinksInPath().path
+            if seenResolved.insert(resolved).inserted {
+                candidates.append(trimmed)
+            }
+        }
+
+        for p in quickCandidatePaths(for: command) {
+            appendIfExecutable(p)
+        }
+
+        if allowLoginShell {
+            let res = AIQuotaProcessRunner.runSync(
+                executablePath: "/bin/zsh",
+                arguments: ["-lc", "which -a \(command) 2>/dev/null"],
+                timeout: 5.0
+            )
+            if !res.timedOut && res.launchError == nil {
+                let output = String(data: res.stdout, encoding: .utf8) ?? ""
+                for line in output.components(separatedBy: .newlines) {
+                    if line.hasPrefix("/") {
+                        appendIfExecutable(line)
+                    }
+                }
+            }
+        }
+
+        return candidates
+    }
+
+    /// Pure static (zero-subprocess) heuristic to detect obvious non-CLI `agy` launchers (e.g. IDE/App wrappers).
+    public static func looksLikeNonCLIAgyBinary(atPath path: String) -> Bool {
+        let resolved = URL(fileURLWithPath: path).resolvingSymlinksInPath().path
+        if resolved.contains(".app/Contents/") {
+            return true
+        }
+        // Inspect first 512 bytes if it's a small shell script pointing to Antigravity.app / Electron
+        if let fh = FileHandle(forReadingAtPath: resolved) {
+            defer { try? fh.close() }
+            if let head = try? fh.read(upToCount: 512),
+               let text = String(data: head, encoding: .utf8),
+               text.hasPrefix("#!") {
+                let lower = text.lowercased()
+                if lower.contains("antigravity.app") || lower.contains("electron") || lower.contains("contents/macos") {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    /// Zero-subprocess static check for `agy` used at app launch so we never execute an IDE launcher on startup.
+    public static func hasQuickStaticAgyCLI() -> (hasLikelyCLI: Bool, foundNonCLI: Bool) {
+        let candidates = resolveAllExecutablePaths(named: "agy", allowLoginShell: false)
+        guard !candidates.isEmpty else { return (false, false) }
+        for c in candidates {
+            if !looksLikeNonCLIAgyBinary(atPath: c) {
+                return (true, false)
+            }
+        }
+        return (false, true)
+    }
+
+    /// Resolves an `agy` executable that actually supports `agy usage --json` (Antigravity CLI),
+    /// filtering out non-CLI `agy` launchers installed by Antigravity IDE / Desktop App.
+    /// Uses `agyVerifyLock` to deduplicate concurrent in-flight verifications.
+    public static func resolveValidAgyCLIPath(
+        allowLoginShell: Bool = false,
+        forceRefresh: Bool = false
+    ) -> (path: String?, foundNonCLIBinary: Bool) {
+        agyVerifyLock.lock()
+        defer { agyVerifyLock.unlock() }
+
+        let cacheKey = "agy:verified"
+        if !forceRefresh {
+            cacheLock.lock()
+            let cached = pathCache[cacheKey]
+            cacheLock.unlock()
+            if let cached, Date().timeIntervalSince(cached.timestamp) < cacheTTL {
+                if let p = cached.path, FileManager.default.isExecutableFile(atPath: p) {
+                    return (p, false)
+                }
+                if cached.path == nil && (cached.resolvedViaShell || !allowLoginShell) {
+                    return (nil, cached.foundNonCLIBinary)
+                }
+            }
+        }
+
+        let candidates = resolveAllExecutablePaths(named: "agy", allowLoginShell: allowLoginShell)
+        guard !candidates.isEmpty else {
+            storeCache(command: cacheKey, path: nil, viaShell: allowLoginShell, foundNonCLIBinary: false)
+            return (nil, false)
+        }
+
+        for candidate in candidates {
+            // Skip obvious IDE/App wrappers without ever executing them
+            if looksLikeNonCLIAgyBinary(atPath: candidate) {
+                continue
+            }
+            if isAgyQuotaCLICapable(executablePath: candidate) {
+                storeCache(command: cacheKey, path: candidate, viaShell: allowLoginShell, foundNonCLIBinary: false)
+                return (candidate, false)
+            }
+        }
+
+        // At least one `agy` exists, but none supports `agy usage --json` (e.g. IDE/App launcher)
+        storeCache(command: cacheKey, path: nil, viaShell: allowLoginShell, foundNonCLIBinary: true)
+        return (nil, true)
+    }
+
+    private static func isAgyQuotaCLICapable(executablePath: String) -> Bool {
+        let res = AIQuotaProcessRunner.runSync(
+            executablePath: executablePath,
+            arguments: ["usage", "--help"],
+            environment: enrichedEnvironment(forExecutablePath: executablePath),
+            timeout: 3.0
+        )
+        guard !res.timedOut, res.launchError == nil, res.terminationStatus == 0 else {
+            return false
+        }
+        let out = (String(data: res.stdout, encoding: .utf8) ?? "") + "\n" + (String(data: res.stderr, encoding: .utf8) ?? "")
+        return out.localizedCaseInsensitiveContains("usage") && out.contains("--json")
     }
 
     public static func isInstalled(
@@ -338,12 +533,15 @@ enum AIQuotaAgyFetcher {
     }
 
     static func fetch() async -> Result<AIQuotaSnapshot, Error> {
-        let agyPath = await withCheckedContinuation { continuation in
+        let resolved: (path: String?, foundNonCLIBinary: Bool) = await withCheckedContinuation { continuation in
             DispatchQueue.global(qos: .utility).async {
-                continuation.resume(returning: AIQuotaCLILocator.resolveExecutablePath(named: "agy", allowLoginShell: true))
+                continuation.resume(returning: AIQuotaCLILocator.resolveValidAgyCLIPath(allowLoginShell: true))
             }
         }
-        guard let agyPath else {
+        guard let agyPath = resolved.path else {
+            if resolved.foundNonCLIBinary {
+                return .failure(makeError("检测到非 CLI 版 agy（不支持 usage 额度查询），请安装 Antigravity CLI"))
+            }
             return .failure(makeError("未找到 agy 命令（请确认已安装 Antigravity CLI）"))
         }
 
@@ -443,9 +641,17 @@ enum AIQuotaCodexFetcher {
         NSError(domain: "AIQuotaCodex", code: -1, userInfo: [NSLocalizedDescriptionKey: message])
     }
 
+    private static let whamSession: URLSession = {
+        let cfg = URLSessionConfiguration.default
+        cfg.timeoutIntervalForRequest = 12
+        cfg.timeoutIntervalForResource = 16
+        cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+        return URLSession(configuration: cfg)
+    }()
+
     static func fetch() async -> Result<AIQuotaSnapshot, Error> {
         let box = ProcessHandleBox()
-        return await withTaskCancellationHandler {
+        let rpcResult: Result<AIQuotaSnapshot, Error> = await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
                 DispatchQueue.global(qos: .utility).async {
                     continuation.resume(returning: fetchSync(box: box))
@@ -454,11 +660,117 @@ enum AIQuotaCodexFetcher {
         } onCancel: {
             box.cancel()
         }
+
+        if case .success = rpcResult {
+            return rpcResult
+        }
+
+        // Only fall back to direct wham/usage if RPC failed without timing out (prevents 15s + 16s = 31s stall)
+        if case .failure(let err) = rpcResult, err.localizedDescription.contains("超时") {
+            return rpcResult
+        }
+
+        // Fallback: query ChatGPT backend directly using ~/.codex/auth.json (supports Codex Desktop / auth.json without CLI)
+        if let fallback = await fetchViaWhamAuthJSON() {
+            return fallback
+        }
+        return rpcResult
+    }
+
+    private static func fetchViaWhamAuthJSON() async -> Result<AIQuotaSnapshot, Error>? {
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        let authPath = "\(home)/.codex/auth.json"
+        guard let data = try? Data(contentsOf: URL(fileURLWithPath: authPath)),
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        else { return nil }
+
+        let tokens = root["tokens"] as? [String: Any]
+        let accessToken = (tokens?["access_token"] as? String) ?? (root["access_token"] as? String)
+        let accountID = (tokens?["account_id"] as? String) ?? (root["account_id"] as? String)
+        guard let accessToken, !accessToken.isEmpty else { return nil }
+        guard let url = URL(string: "https://chatgpt.com/backend-api/wham/usage") else { return nil }
+
+        var req = URLRequest(url: url)
+        req.httpMethod = "GET"
+        req.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
+        if let accountID, !accountID.isEmpty {
+            req.setValue(accountID, forHTTPHeaderField: "ChatGPT-Account-Id")
+        }
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+
+        do {
+            let (respData, response) = try await whamSession.data(for: req)
+            if let http = response as? HTTPURLResponse {
+                if http.statusCode == 401 || http.statusCode == 403 {
+                    return .failure(makeError("Codex / ChatGPT 登录已过期，请在 Codex 桌面版或终端重新登录"))
+                }
+                guard (200..<300).contains(http.statusCode) else { return nil }
+            }
+            return parseWhamUsageJSON(respData)
+        } catch {
+            return nil
+        }
+    }
+
+    static func parseWhamUsageJSON(_ data: Data) -> Result<AIQuotaSnapshot, Error>? {
+        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let rateLimit = root["rate_limit"] as? [String: Any]
+        else { return nil }
+
+        func parseWhamWindow(_ raw: Any?) -> (remaining: Double, windowSecs: Int?, resetISO: String?)? {
+            guard let w = raw as? [String: Any] else { return nil }
+            guard let used = (w["used_percent"] as? Double) ?? (w["used_percent"] as? NSNumber)?.doubleValue else { return nil }
+            let remaining = min(max((100.0 - used) / 100.0, 0.0), 1.0)
+            let secs = (w["limit_window_seconds"] as? Int) ?? (w["limit_window_seconds"] as? NSNumber)?.intValue
+            let resetEpoch: Double? = (w["reset_at"] as? Int64).map(Double.init)
+                ?? (w["reset_at"] as? Int).map(Double.init)
+                ?? (w["reset_at"] as? NSNumber)?.doubleValue
+            let resetISO = resetEpoch.map { AIQuotaDateFormatters.formatISO8601(Date(timeIntervalSince1970: $0)) }
+            return (remaining, secs, resetISO)
+        }
+
+        var fiveH: Double?
+        var fiveHReset: String?
+        var weekly: Double?
+        var weeklyReset: String?
+
+        if let p = parseWhamWindow(rateLimit["primary_window"]) {
+            if let s = p.windowSecs, s > 28800 {
+                weekly = p.remaining
+                weeklyReset = p.resetISO
+            } else {
+                fiveH = p.remaining
+                fiveHReset = p.resetISO
+            }
+        }
+        if let sec = parseWhamWindow(rateLimit["secondary_window"]) {
+            if let s = sec.windowSecs, s <= 28800, fiveH == nil {
+                fiveH = sec.remaining
+                fiveHReset = sec.resetISO
+            } else {
+                weekly = sec.remaining
+                weeklyReset = sec.resetISO
+            }
+        }
+
+        guard fiveH != nil || weekly != nil else { return nil }
+        let plan = (root["plan_type"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let name = (!plan.isEmpty && plan.lowercased() != "unknown") ? "ChatGPT (\(plan.capitalized))" : "Codex / ChatGPT"
+        return .success(AIQuotaSnapshot(
+            groups: [AIQuotaGroup(
+                name: name,
+                fiveHourRemaining: fiveH,
+                fiveHourResetTime: fiveHReset,
+                weeklyRemaining: weekly,
+                weeklyResetTime: weeklyReset
+            )],
+            updatedAt: Date()
+        ))
     }
 
     private static func fetchSync(box: ProcessHandleBox) -> Result<AIQuotaSnapshot, Error> {
         guard let codexPath = AIQuotaCLILocator.resolveExecutablePath(named: "codex", allowLoginShell: true) else {
-            return .failure(makeError("未找到 codex 命令（请先安装 Codex CLI）"))
+            return .failure(makeError("未找到 codex 命令或 Codex 桌面版（请先安装并登录 Codex）"))
         }
 
         let proc = Process()
@@ -509,7 +821,15 @@ enum AIQuotaCodexFetcher {
         ].joined(separator: "\n") + "\n"
 
         if let data = payload.data(using: .utf8) {
-            inPipe.fileHandleForWriting.write(data)
+            do {
+                try inPipe.fileHandleForWriting.write(contentsOf: data)
+            } catch {
+                try? inPipe.fileHandleForWriting.close()
+                let errText = String(data: errBuf.snapshot(), encoding: .utf8)?
+                    .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let detail = errText.isEmpty ? error.localizedDescription : String(errText.prefix(100))
+                return .failure(makeError("写入 Codex 进程失败：\(detail)"))
+            }
         }
 
         let outFD = outPipe.fileHandleForReading.fileDescriptor
@@ -670,8 +990,8 @@ enum AIQuotaClaudeFetcher {
     }
 
     static func fetch() async -> Result<AIQuotaSnapshot, Error> {
-        guard await AIQuotaCLILocator.isInstalled(named: "claude", allowLoginShell: true) else {
-            return .failure(makeError("未找到 claude 命令（请先安装 Claude Code）"))
+        guard await AIQuotaCLILocator.isClaudeAvailable(allowLoginShell: true) else {
+            return .failure(makeError("未找到 Claude Code 或 Claude 桌面版（请先安装）"))
         }
 
         let tokenResult = await readOAuthAccessToken()
@@ -937,7 +1257,7 @@ public enum AIQuotaJSScriptRunner {
             guard let url = URL(string: urlStr) else { return "" }
             var req = URLRequest(url: url)
             req.httpMethod = method
-            req.timeoutInterval = 10
+            req.timeoutInterval = 8
             if let headers {
                 for (k, v) in headers {
                     req.setValue(v, forHTTPHeaderField: k)
@@ -955,7 +1275,7 @@ public enum AIQuotaJSScriptRunner {
                 sem.signal()
             }
             task.resume()
-            if sem.wait(timeout: .now() + 12) == .timedOut {
+            if sem.wait(timeout: .now() + 9) == .timedOut {
                 task.cancel()
             }
             return box.get()
