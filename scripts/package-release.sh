@@ -39,12 +39,24 @@ trap 'rm -rf "$DMG_STAGE"' EXIT
 ditto "$APP_BUNDLE" "$DMG_STAGE/Sabeeer.app"
 ln -s /Applications "$DMG_STAGE/Applications"
 
-hdiutil create \
-  -volname "Sabeeer ${APP_VERSION}" \
-  -srcfolder "$DMG_STAGE" \
-  -ov \
-  -format UDZO \
-  "$DMG_PATH"
+DMG_CREATED=0
+for ATTEMPT in 1 2 3; do
+  if hdiutil create \
+    -volname "Sabeeer ${APP_VERSION}" \
+    -srcfolder "$DMG_STAGE" \
+    -ov \
+    -format UDZO \
+    "$DMG_PATH"; then
+    DMG_CREATED=1
+    break
+  fi
+  echo "⚠️  hdiutil create failed (attempt $ATTEMPT/3), retrying in 2s..." >&2
+  sleep 2
+done
+if (( DMG_CREATED == 0 )); then
+  echo "❌ Failed to create DMG image after 3 attempts" >&2
+  exit 1
+fi
 
 rm -rf "$DMG_STAGE"
 trap - EXIT

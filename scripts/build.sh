@@ -140,10 +140,15 @@ fi
 
 SIGN_EXTRA_ARGS=()
 SIGN_KEYCHAIN_ARGS=()
+SIGN_TARGET_IDENTITY="$CODESIGN_IDENTITY"
 SIGN_KEYCHAIN_DIR=""
 SIGN_KEYCHAIN=""
+ORIG_KEYCHAINS=()
 
 cleanup_signing_keychain() {
+  if (( ${#ORIG_KEYCHAINS[@]} > 0 )); then
+    security list-keychains -d user -s "${ORIG_KEYCHAINS[@]}" >/dev/null 2>&1 || true
+  fi
   if [[ -n "$SIGN_KEYCHAIN_DIR" && -d "$SIGN_KEYCHAIN_DIR" ]]; then
     rm -rf "$SIGN_KEYCHAIN_DIR"
   fi
@@ -157,14 +162,27 @@ if [[ "$CODESIGN_IDENTITY" == "$LOCAL_SIGN_IDENTITY" ]]; then
     echo "❌ Missing bundled signing certificate: $LOCAL_SIGN_P12" >&2
     exit 1
   fi
+  while IFS= read -r kc; do
+    [[ -n "$kc" ]] && ORIG_KEYCHAINS+=("$kc")
+  done < <(security list-keychains -d user | sed -E 's/^[[:space:]]*"//; s/"[[:space:]]*$//')
+
   SIGN_KEYCHAIN_DIR="$(mktemp -d)"
   SIGN_KEYCHAIN="$SIGN_KEYCHAIN_DIR/SabeeerSigning.keychain-db"
   security create-keychain -p "$LOCAL_SIGN_P12_PASSWORD" "$SIGN_KEYCHAIN"
+  security set-keychain-settings -lut 21600 "$SIGN_KEYCHAIN"
   security unlock-keychain -p "$LOCAL_SIGN_P12_PASSWORD" "$SIGN_KEYCHAIN"
-  security import "$LOCAL_SIGN_P12" -k "$SIGN_KEYCHAIN" -P "$LOCAL_SIGN_P12_PASSWORD" -A >/dev/null
-  security set-key-partition-list -S apple-tool:,apple: -s -k "$LOCAL_SIGN_P12_PASSWORD" "$SIGN_KEYCHAIN" >/dev/null 2>&1 || true
+  security import "$LOCAL_SIGN_P12" -k "$SIGN_KEYCHAIN" -P "$LOCAL_SIGN_P12_PASSWORD" -A -T /usr/bin/codesign -T /usr/bin/security >/dev/null
+  security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$LOCAL_SIGN_P12_PASSWORD" "$SIGN_KEYCHAIN" >/dev/null 2>&1 || true
+  security list-keychains -d user -s "$SIGN_KEYCHAIN" "${ORIG_KEYCHAINS[@]}"
+
+  SIGN_CERT_HASH="$(security find-certificate -a -c "$LOCAL_SIGN_IDENTITY" -Z "$SIGN_KEYCHAIN" | awk '/SHA-1 hash:/ {print $3; exit}')"
+  if [[ -z "$SIGN_CERT_HASH" ]]; then
+    echo "❌ Failed to locate signing certificate '$LOCAL_SIGN_IDENTITY' in temporary keychain" >&2
+    exit 1
+  fi
+  SIGN_TARGET_IDENTITY="$SIGN_CERT_HASH"
   SIGN_KEYCHAIN_ARGS=(--keychain "$SIGN_KEYCHAIN")
-  echo "==> [4/4] Code signing bundle (self-signed identity: $CODESIGN_IDENTITY)..."
+  echo "==> [4/4] Code signing bundle (self-signed identity: $CODESIGN_IDENTITY [$SIGN_CERT_HASH])..."
 elif [[ "$CODESIGN_IDENTITY" != "-" ]]; then
   SIGN_EXTRA_ARGS=(--options runtime --timestamp)
   echo "==> [4/4] Code signing bundle (identity: $CODESIGN_IDENTITY)..."
@@ -173,10 +191,10 @@ else
 fi
 
 if [[ -f "$APP_BUNDLE/Contents/Helpers/SabeeerBatteryHelper" ]]; then
-  codesign --force "${SIGN_EXTRA_ARGS[@]}" "${SIGN_KEYCHAIN_ARGS[@]}" --sign "$CODESIGN_IDENTITY" "$APP_BUNDLE/Contents/Helpers/SabeeerBatteryHelper"
+  codesign --force "${SIGN_EXTRA_ARGS[@]}" "${SIGN_KEYCHAIN_ARGS[@]}" --sign "$SIGN_TARGET_IDENTITY" "$APP_BUNDLE/Contents/Helpers/SabeeerBatteryHelper"
 fi
-codesign --force "${SIGN_EXTRA_ARGS[@]}" "${SIGN_KEYCHAIN_ARGS[@]}" --sign "$CODESIGN_IDENTITY" --entitlements "$ROOT_DIR/Resources/FinderSync.entitlements" "$APPEX_BUNDLE"
-codesign --force "${SIGN_EXTRA_ARGS[@]}" "${SIGN_KEYCHAIN_ARGS[@]}" --sign "$CODESIGN_IDENTITY" "$APP_BUNDLE"
+codesign --force "${SIGN_EXTRA_ARGS[@]}" "${SIGN_KEYCHAIN_ARGS[@]}" --sign "$SIGN_TARGET_IDENTITY" --entitlements "$ROOT_DIR/Resources/FinderSync.entitlements" "$APPEX_BUNDLE"
+codesign --force "${SIGN_EXTRA_ARGS[@]}" "${SIGN_KEYCHAIN_ARGS[@]}" --sign "$SIGN_TARGET_IDENTITY" "$APP_BUNDLE"
 
 echo ""
 echo "✅ Build complete: $APP_BUNDLE"
