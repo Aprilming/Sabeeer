@@ -4,6 +4,7 @@ import Combine
 import Foundation
 import MacSaberCore
 import MacSaberShared
+import QuartzCore
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -121,12 +122,18 @@ public final class LaunchpadWindowController: NSObject, NSMenuDelegate {
         }
     }
 
-    /// Prewarms the blurred desktop wallpaper off the main thread so the very first open is instant.
+    /// Prewarms the blurred desktop wallpaper off the main thread and prepares the panel
+    /// off-screen after launch so the very first open is instant.
     public func prewarmBackgroundAsync() {
         let screen = resolveTargetScreen()
         let cfg = ConfigStore.shared.config.launchpad
         LaunchpadWallpaperProvider.shared.renderBackgroundAsync(for: screen, config: cfg) { [weak self] render in
             self?.viewModel.backgroundRender = render
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
+            guard let self, self.panel == nil else { return }
+            let targetScreen = self.resolveTargetScreen()
+            _ = self.ensurePanel(for: targetScreen)
         }
     }
 
@@ -216,25 +223,32 @@ public final class LaunchpadWindowController: NSObject, NSMenuDelegate {
 
         if animated {
             isAnimatingVisibility = true
-            viewModel.presentationProgress = 0
-            panel.alphaValue = 1.0
+            let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+            let duration: CFTimeInterval = reduceMotion ? 0.10 : 0.18
+            let timing = CAMediaTimingFunction(controlPoints: 0.2, 0.9, 0.25, 1.0)
+            applyContentLayerScale(reduceMotion ? 1.0 : 0.92)
+            panel.alphaValue = 0.0
             NSApp.activate(ignoringOtherApps: true)
             panel.makeKeyAndOrderFront(nil)
-            panel.displayIfNeeded()
 
-            DispatchQueue.main.async { [weak self] in
-                guard let self else { return }
-                withAnimation(.spring(response: 0.30, dampingFraction: 0.86)) {
-                    self.viewModel.presentationProgress = 1
+            animateContentLayerScale(
+                from: reduceMotion ? 1.0 : 0.92,
+                to: 1.0,
+                duration: duration,
+                timing: timing
+            )
+            NSAnimationContext.runAnimationGroup({ ctx in
+                ctx.duration = duration
+                ctx.timingFunction = timing
+                panel.animator().alphaValue = 1.0
+            }, completionHandler: { [weak self] in
+                Task { @MainActor [weak self] in
+                    self?.resetContentLayerScale()
+                    self?.isAnimatingVisibility = false
                 }
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.36) { [weak self] in
-                    Task { @MainActor [weak self] in
-                        self?.isAnimatingVisibility = false
-                    }
-                }
-            }
+            })
         } else {
-            viewModel.presentationProgress = 1
+            resetContentLayerScale()
             panel.alphaValue = 1.0
             NSApp.activate(ignoringOtherApps: true)
             panel.makeKeyAndOrderFront(nil)
@@ -250,20 +264,95 @@ public final class LaunchpadWindowController: NSObject, NSMenuDelegate {
 
         if animated {
             isAnimatingVisibility = true
-            withAnimation(.easeIn(duration: 0.16)) {
-                viewModel.presentationProgress = 0
-            }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) { [weak self] in
+            let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+            let duration: CFTimeInterval = reduceMotion ? 0.08 : 0.14
+            let timing = CAMediaTimingFunction(name: .easeIn)
+            animateContentLayerScale(
+                from: 1.0,
+                to: reduceMotion ? 1.0 : 0.94,
+                duration: duration,
+                timing: timing
+            )
+            NSAnimationContext.runAnimationGroup({ ctx in
+                ctx.duration = duration
+                ctx.timingFunction = timing
+                panel.animator().alphaValue = 0.0
+            }, completionHandler: { [weak self] in
                 Task { @MainActor [weak self] in
                     guard let self, let panel = self.panel else { return }
                     panel.orderOut(nil)
+                    panel.alphaValue = 1.0
+                    self.resetContentLayerScale()
                     self.isAnimatingVisibility = false
                 }
-            }
+            })
         } else {
             panel.orderOut(nil)
-            viewModel.presentationProgress = 1
+            panel.alphaValue = 1.0
+            resetContentLayerScale()
         }
+    }
+
+    // MARK: - Layer-Backed Presentation Scale/Opacity Animation
+
+    private static let contentScaleAnimationKey = "com.ming.sabeeer.launchpad.contentScale"
+
+    /// Builds a scale transform about the layer's visual center, compensating for the backing
+    /// layer's actual anchorPoint (NSView backing layers often use (0, 0)).
+    private func contentScaleTransform(scale: CGFloat, layer: CALayer) -> CATransform3D {
+        let bounds = layer.bounds
+        let anchor = CGPoint(
+            x: bounds.minX + layer.anchorPoint.x * bounds.width,
+            y: bounds.minY + layer.anchorPoint.y * bounds.height
+        )
+        let center = CGPoint(x: bounds.midX, y: bounds.midY)
+        var transform = CATransform3DIdentity
+        transform.m11 = scale
+        transform.m22 = scale
+        transform.m41 = (1 - scale) * (center.x - anchor.x)
+        transform.m42 = (1 - scale) * (center.y - anchor.y)
+        return transform
+    }
+
+    private func applyContentLayerScale(_ scale: CGFloat) {
+        guard let layer = panel?.contentView?.layer else { return }
+        layer.removeAnimation(forKey: Self.contentScaleAnimationKey)
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        layer.transform = contentScaleTransform(scale: scale, layer: layer)
+        CATransaction.commit()
+    }
+
+    private func animateContentLayerScale(
+        from: CGFloat,
+        to: CGFloat,
+        duration: CFTimeInterval,
+        timing: CAMediaTimingFunction
+    ) {
+        guard let layer = panel?.contentView?.layer else { return }
+        layer.removeAnimation(forKey: Self.contentScaleAnimationKey)
+        let fromTransform = contentScaleTransform(scale: from, layer: layer)
+        let toTransform = contentScaleTransform(scale: to, layer: layer)
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        layer.transform = toTransform
+        CATransaction.commit()
+        guard from != to else { return }
+        let animation = CABasicAnimation(keyPath: "transform")
+        animation.fromValue = NSValue(caTransform3D: fromTransform)
+        animation.toValue = NSValue(caTransform3D: toTransform)
+        animation.duration = duration
+        animation.timingFunction = timing
+        layer.add(animation, forKey: Self.contentScaleAnimationKey)
+    }
+
+    private func resetContentLayerScale() {
+        guard let layer = panel?.contentView?.layer else { return }
+        layer.removeAnimation(forKey: Self.contentScaleAnimationKey)
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        layer.transform = CATransform3DIdentity
+        CATransaction.commit()
     }
 
     public func dismissInlineSettings() {

@@ -23,6 +23,7 @@ public final class FanControlController: ObservableObject {
     private var pollTimer: Timer?
     private var currentPollInterval: Double = 2.0
     private var cancellables: Set<AnyCancellable> = []
+    private var workspaceObservers: [NSObjectProtocol] = []
     private var isPolling = false
     private var applyTask: Task<Void, Never>?
     private var helperProbeTask: Task<Void, Never>?
@@ -90,6 +91,8 @@ public final class FanControlController: ObservableObject {
             .store(in: &cancellables)
 
         refreshHelperStatus()
+        refreshConflictingApps()
+        installWorkspaceObservers()
         pollOnce(forceApply: true)
         rescheduleTimer(interval: config.pollIntervalSeconds)
     }
@@ -100,6 +103,7 @@ public final class FanControlController: ObservableObject {
         pollTimer?.invalidate()
         pollTimer = nil
         cancellables.removeAll()
+        removeWorkspaceObservers()
         applyTask?.cancel()
         applyTask = nil
         helperProbeTask?.cancel()
@@ -139,7 +143,6 @@ public final class FanControlController: ObservableObject {
             guard let self else { return }
             self.isPolling = false
             self.snapshot = snap
-            self.conflictingApps = Self.detectConflictingFanApps()
 
             // Periodically re-check helper status if installed but not yet connected
             if Date().timeIntervalSince(self.lastHelperProbeTime) >= 15 {
@@ -575,6 +578,37 @@ public final class FanControlController: ObservableObject {
             let startStr = cfg.temperatureUnit.format(rule.startTempCelsius)
             let maxStr = cfg.temperatureUnit.format(rule.maxTempCelsius)
             return "基于 \(sensorName)（\(startStr)–\(maxStr)）"
+        }
+    }
+
+    private func installWorkspaceObservers() {
+        removeWorkspaceObservers()
+        let nc = NSWorkspace.shared.notificationCenter
+        let launchObs = nc.addObserver(forName: NSWorkspace.didLaunchApplicationNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.refreshConflictingApps()
+            }
+        }
+        let termObs = nc.addObserver(forName: NSWorkspace.didTerminateApplicationNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.refreshConflictingApps()
+            }
+        }
+        workspaceObservers = [launchObs, termObs]
+    }
+
+    private func removeWorkspaceObservers() {
+        let nc = NSWorkspace.shared.notificationCenter
+        for obs in workspaceObservers {
+            nc.removeObserver(obs)
+        }
+        workspaceObservers.removeAll()
+    }
+
+    private func refreshConflictingApps() {
+        let detected = Self.detectConflictingFanApps()
+        if conflictingApps != detected {
+            conflictingApps = detected
         }
     }
 

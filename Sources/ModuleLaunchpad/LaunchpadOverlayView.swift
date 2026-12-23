@@ -257,7 +257,6 @@ public final class LaunchpadViewModel: ObservableObject {
     @Published public var isEditingFolderName: Bool = false
     @Published public var editingFolderNameText: String = ""
     @Published public var searchFocusToken: Int = 0
-    @Published public var presentationProgress: CGFloat = 1
 
     public let swipeState = LaunchpadSwipeState()
     public let dragState = LaunchpadDragState()
@@ -479,12 +478,12 @@ public struct LaunchpadOverlayView: View {
     @ObservedObject var store: LaunchpadStore
     @ObservedObject var viewModel: LaunchpadViewModel
     @ObservedObject var dragState: LaunchpadDragState
-    @ObservedObject private var configStore = ConfigStore.shared
+    @StateObject private var configSlice = ConfigSlice(\.launchpad)
 
     @State private var edgePagingTask: DispatchWorkItem?
     @State private var activeEdgeDirection: Int = 0
 
-    private var cfg: LaunchpadConfig { configStore.config.launchpad }
+    private var cfg: LaunchpadConfig { configSlice.value }
 
     private var usesDarkText: Bool {
         switch cfg.textColorMode {
@@ -534,7 +533,6 @@ public struct LaunchpadOverlayView: View {
                     .onTapGesture {
                         handleBackgroundTap()
                     }
-                    .opacity(viewModel.presentationProgress)
 
                 // 2-5. Foreground content (fades and scales in/out as one unit)
                 ZStack {
@@ -607,8 +605,6 @@ public struct LaunchpadOverlayView: View {
                     }
                 }
                 .frame(width: geo.size.width, height: geo.size.height)
-                .scaleEffect(0.92 + 0.08 * viewModel.presentationProgress)
-                .opacity(viewModel.presentationProgress)
             }
             .coordinateSpace(name: "launchpadCanvas")
             .onAppear {
@@ -1532,6 +1528,8 @@ private struct LaunchpadFolderIconArtwork: View, Equatable {
         let cornerRadius = containerSize * 0.23
 
         ZStack(alignment: .topTrailing) {
+            // Flatten only the inner icon grid + highlight stroke; the "+" badge lives outside
+            // the drawingGroup layer so its (5, -5) offset is never clipped by rasterization.
             ZStack {
                 RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
                     .fill(Color.black.opacity(0.12))
@@ -1570,6 +1568,8 @@ private struct LaunchpadFolderIconArtwork: View, Equatable {
                 .padding(padding)
                 .frame(width: containerSize, height: containerSize)
             }
+            .frame(width: containerSize, height: containerSize)
+            .drawingGroup()
 
             if isMergeHighlighted {
                 Image(systemName: "plus.circle.fill")

@@ -486,12 +486,95 @@ private struct WidgetSizePreferenceKey: PreferenceKey {
     }
 }
 
+// MARK: - Isolated Drag Snap Guides & Positioned Slot (Prevents Full Widget Layer Rebuilds at 120Hz)
+
+private struct LaunchpadWidgetSnapGuidesOverlay: View {
+    @ObservedObject var dragState: LaunchpadWidgetDragState
+    let canvasSize: CGSize
+    let guideLineColor: Color
+
+    var body: some View {
+        ZStack {
+            if dragState.draggingKind != nil {
+                if let gx = dragState.snapGuideX {
+                    Rectangle()
+                        .fill(guideLineColor)
+                        .frame(width: 1, height: canvasSize.height)
+                        .position(x: gx, y: canvasSize.height / 2)
+                }
+                if let gy = dragState.snapGuideY {
+                    Rectangle()
+                        .fill(guideLineColor)
+                        .frame(width: canvasSize.width, height: 1)
+                        .position(x: canvasSize.width / 2, y: gy)
+                }
+            }
+        }
+        .allowsHitTesting(false)
+    }
+}
+
+private struct LaunchpadWidgetCardObserver<Content: View>: View {
+    @ObservedObject private var widgetStore = LaunchpadWidgetStore.shared
+    let kind: LaunchpadWidgetKind
+    let isDragging: Bool
+    let isPressed: Bool
+    let builder: (LaunchpadWidgetStore) -> Content
+
+    var body: some View {
+        builder(widgetStore)
+    }
+}
+
+private struct LaunchpadWidgetPositionedSlot<Content: View>: View {
+    @ObservedObject var dragState: LaunchpadWidgetDragState
+    let kind: LaunchpadWidgetKind
+    let restCenter: CGPoint
+    let zRankValue: Int
+    let widgetPositions: [String: LaunchpadWidgetPoint]
+    let widgetPosition: LaunchpadWidgetPosition
+    let onDragChanged: (DragGesture.Value) -> Void
+    let onDragEnded: (DragGesture.Value) -> Void
+    let content: (_ isDragging: Bool, _ isPressed: Bool) -> Content
+
+    var body: some View {
+        let isDraggingThis = (dragState.draggingKind == kind)
+        let isPressedThis = (dragState.pressedKind == kind && !isDraggingThis)
+        let displayCenter = isDraggingThis ? dragState.currentCenter : restCenter
+
+        content(isDraggingThis, isPressedThis)
+            .background(
+                GeometryReader { g in
+                    Color.clear.preference(key: WidgetSizePreferenceKey.self, value: [kind: g.size])
+                }
+            )
+            .gesture(
+                DragGesture(minimumDistance: 0, coordinateSpace: .named("launchpadCanvas"))
+                    .onChanged(onDragChanged)
+                    .onEnded(onDragEnded)
+            )
+            .position(displayCenter)
+            .animation(
+                dragState.draggingKind == nil
+                    ? .interactiveSpring(response: 0.28, dampingFraction: 0.86)
+                    : nil,
+                value: widgetPositions
+            )
+            .animation(
+                dragState.draggingKind == nil
+                    ? .interactiveSpring(response: 0.28, dampingFraction: 0.86)
+                    : nil,
+                value: widgetPosition
+            )
+            .zIndex(isDraggingThis ? 100 : Double(zRankValue))
+    }
+}
+
 // MARK: - Full-Canvas Free-Draggable Widget Layer
 
 public struct LaunchpadWidgetLayerView: View {
-    @ObservedObject private var widgetStore = LaunchpadWidgetStore.shared
-    @ObservedObject private var configStore = ConfigStore.shared
-    @ObservedObject var dragState: LaunchpadWidgetDragState
+    @StateObject private var configSlice = ConfigSlice(\.launchpad)
+    let dragState: LaunchpadWidgetDragState
 
     let usesDarkText: Bool
     let canvasSize: CGSize
@@ -504,7 +587,7 @@ public struct LaunchpadWidgetLayerView: View {
     @State private var zOrder: [LaunchpadWidgetKind] = []
     @State private var copiedIPNotice = false
 
-    private var cfg: LaunchpadConfig { configStore.config.launchpad }
+    private var cfg: LaunchpadConfig { configSlice.value }
 
     private var primaryText: Color {
         usesDarkText ? Color.black.opacity(0.88) : Color.white.opacity(0.95)
@@ -570,71 +653,52 @@ public struct LaunchpadWidgetLayerView: View {
         )
 
         ZStack(alignment: .topLeading) {
-            // Subtle magnetic snap guide hairlines (visible ONLY while actively dragging a widget)
-            if dragState.draggingKind != nil {
-                if let gx = dragState.snapGuideX {
-                    Rectangle()
-                        .fill(guideLineColor)
-                        .frame(width: 1, height: canvasSize.height)
-                        .position(x: gx, y: canvasSize.height / 2)
-                        .allowsHitTesting(false)
-                }
-                if let gy = dragState.snapGuideY {
-                    Rectangle()
-                        .fill(guideLineColor)
-                        .frame(width: canvasSize.width, height: 1)
-                        .position(x: canvasSize.width / 2, y: gy)
-                        .allowsHitTesting(false)
-                }
-            }
+            // Subtle magnetic snap guide hairlines (isolated so 120Hz drag never rebuilds layout engine)
+            LaunchpadWidgetSnapGuidesOverlay(
+                dragState: dragState,
+                canvasSize: canvasSize,
+                guideLineColor: guideLineColor
+            )
 
             ForEach(kinds, id: \.self) { kind in
-                let isDraggingThis = (dragState.draggingKind == kind)
-                let isPressedThis = (dragState.pressedKind == kind && !isDraggingThis)
                 let restCenter = restCenters[kind] ?? CGPoint(x: canvasSize.width / 2, y: 120)
-                let displayCenter = isDraggingThis ? dragState.currentCenter : restCenter
 
-                widgetCard(for: kind, isDragging: isDraggingThis, isPressed: isPressedThis)
-                    .background(
-                        GeometryReader { g in
-                            Color.clear.preference(key: WidgetSizePreferenceKey.self, value: [kind: g.size])
-                        }
-                    )
-                    .gesture(
-                        DragGesture(minimumDistance: 0, coordinateSpace: .named("launchpadCanvas"))
-                            .onChanged { value in
-                                handleDragChanged(
-                                    kind: kind,
-                                    restCenter: restCenter,
-                                    allKinds: kinds,
-                                    allRestCenters: restCenters,
-                                    value: value
-                                )
+                LaunchpadWidgetPositionedSlot(
+                    dragState: dragState,
+                    kind: kind,
+                    restCenter: restCenter,
+                    zRankValue: zRank(for: kind, in: kinds),
+                    widgetPositions: cfg.widgetPositions,
+                    widgetPosition: cfg.widgetPosition,
+                    onDragChanged: { value in
+                        handleDragChanged(
+                            kind: kind,
+                            restCenter: restCenter,
+                            allKinds: kinds,
+                            allRestCenters: restCenters,
+                            value: value
+                        )
+                    },
+                    onDragEnded: { value in
+                        handleDragEnded(
+                            kind: kind,
+                            restCenter: restCenter,
+                            allKinds: kinds,
+                            allRestCenters: restCenters,
+                            value: value
+                        )
+                    },
+                    content: { isDraggingThis, isPressedThis in
+                        LaunchpadWidgetCardObserver(
+                            kind: kind,
+                            isDragging: isDraggingThis,
+                            isPressed: isPressedThis,
+                            builder: { widgetStore in
+                                widgetCard(for: kind, widgetStore: widgetStore, isDragging: isDraggingThis, isPressed: isPressedThis)
                             }
-                            .onEnded { value in
-                                handleDragEnded(
-                                    kind: kind,
-                                    restCenter: restCenter,
-                                    allKinds: kinds,
-                                    allRestCenters: restCenters,
-                                    value: value
-                                )
-                            }
-                    )
-                    .position(displayCenter)
-                    .animation(
-                        dragState.draggingKind == nil
-                            ? .interactiveSpring(response: 0.28, dampingFraction: 0.86)
-                            : nil,
-                        value: cfg.widgetPositions
-                    )
-                    .animation(
-                        dragState.draggingKind == nil
-                            ? .interactiveSpring(response: 0.28, dampingFraction: 0.86)
-                            : nil,
-                        value: cfg.widgetPosition
-                    )
-                    .zIndex(isDraggingThis ? 100 : Double(zRank(for: kind, in: kinds)))
+                        )
+                    }
+                )
             }
         }
         .frame(width: canvasSize.width, height: canvasSize.height, alignment: .topLeading)
@@ -779,7 +843,7 @@ public struct LaunchpadWidgetLayerView: View {
                     x: Double(snapped.center.x / canvasSize.width),
                     y: Double(snapped.center.y / canvasSize.height)
                 )
-                configStore.config.launchpad.setCustomWidgetPosition(normalized, for: kind)
+                ConfigStore.shared.config.launchpad.setCustomWidgetPosition(normalized, for: kind)
             }
 
             bringToFront(kind, enabledKinds: allKinds)
@@ -816,7 +880,7 @@ public struct LaunchpadWidgetLayerView: View {
         case .digitalClock:
             onLaunchSystemTarget(.openApp("/System/Applications/Clock.app"))
         case .weather:
-            widgetStore.refreshWeather(force: true)
+            LaunchpadWidgetStore.shared.refreshWeather(force: true)
         case .disk:
             onLaunchSystemTarget(.openURL("x-apple.systempreferences:com.apple.settings.Storage"))
         case .battery:
@@ -824,7 +888,7 @@ public struct LaunchpadWidgetLayerView: View {
         case .system:
             onLaunchSystemTarget(.openApp("/System/Applications/Utilities/Activity Monitor.app"))
         case .network:
-            let ip = widgetStore.network.localIP
+            let ip = LaunchpadWidgetStore.shared.network.localIP
             guard ip != "--" else { return }
             NSPasteboard.general.clearContents()
             NSPasteboard.general.setString(ip, forType: .string)
@@ -907,30 +971,35 @@ public struct LaunchpadWidgetLayerView: View {
     // MARK: - Widget Card Router
 
     @ViewBuilder
-    private func widgetCard(for kind: LaunchpadWidgetKind, isDragging: Bool, isPressed: Bool) -> some View {
+    private func widgetCard(
+        for kind: LaunchpadWidgetKind,
+        widgetStore: LaunchpadWidgetStore,
+        isDragging: Bool,
+        isPressed: Bool
+    ) -> some View {
         switch kind {
         case .clock:
-            clockCard(isDragging: isDragging, isPressed: isPressed)
+            clockCard(widgetStore: widgetStore, isDragging: isDragging, isPressed: isPressed)
         case .analogClock:
             analogClockCard(isDragging: isDragging, isPressed: isPressed)
         case .digitalClock:
             digitalClockCard(isDragging: isDragging, isPressed: isPressed)
         case .weather:
-            weatherCard(isDragging: isDragging, isPressed: isPressed)
+            weatherCard(widgetStore: widgetStore, isDragging: isDragging, isPressed: isPressed)
         case .disk:
-            diskCard(isDragging: isDragging, isPressed: isPressed)
+            diskCard(widgetStore: widgetStore, isDragging: isDragging, isPressed: isPressed)
         case .battery:
-            batteryCard(isDragging: isDragging, isPressed: isPressed)
+            batteryCard(widgetStore: widgetStore, isDragging: isDragging, isPressed: isPressed)
         case .system:
-            systemCard(isDragging: isDragging, isPressed: isPressed)
+            systemCard(widgetStore: widgetStore, isDragging: isDragging, isPressed: isPressed)
         case .network:
-            networkCard(isDragging: isDragging, isPressed: isPressed)
+            networkCard(widgetStore: widgetStore, isDragging: isDragging, isPressed: isPressed)
         }
     }
 
     // MARK: - 1. Clock & Date Widget
 
-    private func clockCard(isDragging: Bool, isPressed: Bool) -> some View {
+    private func clockCard(widgetStore: LaunchpadWidgetStore, isDragging: Bool, isPressed: Bool) -> some View {
         WidgetPillContainer(
             baseFill: cardBaseFill,
             tintFill: cardTintFill,
@@ -1007,7 +1076,7 @@ public struct LaunchpadWidgetLayerView: View {
 
     // MARK: - 2. Weather Widget
 
-    private func weatherCard(isDragging: Bool, isPressed: Bool) -> some View {
+    private func weatherCard(widgetStore: LaunchpadWidgetStore, isDragging: Bool, isPressed: Bool) -> some View {
         WidgetPillContainer(
             baseFill: cardBaseFill,
             tintFill: cardTintFill,
@@ -1076,7 +1145,7 @@ public struct LaunchpadWidgetLayerView: View {
 
     // MARK: - 3. Disk Usage Widget
 
-    private func diskCard(isDragging: Bool, isPressed: Bool) -> some View {
+    private func diskCard(widgetStore: LaunchpadWidgetStore, isDragging: Bool, isPressed: Bool) -> some View {
         let d = widgetStore.disk
         let ringColor: Color = d.usedFraction >= 0.90 ? .red : (d.usedFraction >= 0.75 ? .orange : .cyan)
 
@@ -1116,7 +1185,7 @@ public struct LaunchpadWidgetLayerView: View {
 
     // MARK: - 4. Battery Widget
 
-    private func batteryCard(isDragging: Bool, isPressed: Bool) -> some View {
+    private func batteryCard(widgetStore: LaunchpadWidgetStore, isDragging: Bool, isPressed: Bool) -> some View {
         let b = widgetStore.battery
         let fraction = Double(b.percentage) / 100.0
         let ringColor: Color = {
@@ -1173,7 +1242,7 @@ public struct LaunchpadWidgetLayerView: View {
 
     // MARK: - 5. System Performance (CPU & Memory) Widget
 
-    private func systemCard(isDragging: Bool, isPressed: Bool) -> some View {
+    private func systemCard(widgetStore: LaunchpadWidgetStore, isDragging: Bool, isPressed: Bool) -> some View {
         let s = widgetStore.system
         let cpuColor: Color = s.cpuUsageFraction >= 0.85 ? .red : (s.cpuUsageFraction >= 0.60 ? .orange : .blue)
         let memColor: Color = s.memoryFraction >= 0.88 ? .red : (s.memoryFraction >= 0.72 ? .orange : .purple)
@@ -1225,7 +1294,7 @@ public struct LaunchpadWidgetLayerView: View {
 
     // MARK: - 6. Network Speed Widget
 
-    private func networkCard(isDragging: Bool, isPressed: Bool) -> some View {
+    private func networkCard(widgetStore: LaunchpadWidgetStore, isDragging: Bool, isPressed: Bool) -> some View {
         let n = widgetStore.network
 
         return WidgetPillContainer(

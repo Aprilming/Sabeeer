@@ -46,7 +46,9 @@ public final class MenuBarFloatingPanelController {
         onPromoteItem: ((MenuBarStatusItemInfo, NSPoint) -> Void)? = nil,
         onOpenSettings: @escaping () -> Void
     ) {
-        hide(notify: false)
+        hideDragGhost()
+        setDropHighlighted(false)
+        removeMonitors()
 
         lastAnchorRect = anchorRect
         lastIconSize = iconSize
@@ -55,54 +57,81 @@ public final class MenuBarFloatingPanelController {
         lastOnOpenSettings = onOpenSettings
 
         let contentView = makeContentView(items: items, iconSize: iconSize)
-        let hosting = NSHostingView(rootView: contentView)
+
+        let panel: MenuBarFloatingPanel
+        let container: NSVisualEffectView
+        let hosting: NSHostingView<MenuBarFloatingPanelContentView>
+
+        if let existingPanel = self.panel,
+           let existingContainer = self.containerView,
+           let existingHosting = self.hostingView {
+            panel = existingPanel
+            container = existingContainer
+            hosting = existingHosting
+            hosting.rootView = contentView
+            hosting.layoutSubtreeIfNeeded()
+        } else {
+            let newHosting = NSHostingView(rootView: contentView)
+            let newPanel = MenuBarFloatingPanel(
+                contentRect: NSRect(x: 0, y: 0, width: 160, height: 48),
+                styleMask: [.borderless, .nonactivatingPanel],
+                backing: .buffered,
+                defer: false
+            )
+            newPanel.level = .statusBar
+            newPanel.isOpaque = false
+            newPanel.backgroundColor = .clear
+            newPanel.hasShadow = false
+            newPanel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
+            newPanel.hidesOnDeactivate = false
+            newPanel.isMovableByWindowBackground = false
+
+            let shadowHost = NSView(frame: NSRect(x: 0, y: 0, width: 160, height: 48))
+            shadowHost.wantsLayer = true
+            shadowHost.layer?.backgroundColor = NSColor.clear.cgColor
+            shadowHost.layer?.masksToBounds = false
+            shadowHost.layer?.shadowColor = NSColor.black.cgColor
+            shadowHost.layer?.shadowOpacity = 0.28
+            shadowHost.layer?.shadowRadius = 16
+            shadowHost.layer?.shadowOffset = CGSize(width: 0, height: -5)
+
+            let newContainer = NSVisualEffectView(frame: .zero)
+            newContainer.material = .popover
+            newContainer.blendingMode = .behindWindow
+            newContainer.state = .active
+            newContainer.wantsLayer = true
+            newContainer.layer?.masksToBounds = true
+            newContainer.layer?.borderWidth = 0.75
+            newContainer.layer?.borderColor = NSColor.separatorColor.withAlphaComponent(0.45).cgColor
+            shadowHost.addSubview(newContainer)
+
+            newHosting.autoresizingMask = [.width, .height]
+            newContainer.addSubview(newHosting)
+            newPanel.contentView = shadowHost
+
+            self.panel = newPanel
+            self.containerView = newContainer
+            self.hostingView = newHosting
+            panel = newPanel
+            container = newContainer
+            hosting = newHosting
+        }
+
         let (frame, containerFrame, cornerRadius) = computeFrames(for: hosting, below: anchorRect)
-
-        let panel = MenuBarFloatingPanel(
-            contentRect: frame,
-            styleMask: [.borderless, .nonactivatingPanel],
-            backing: .buffered,
-            defer: false
-        )
-        panel.level = .statusBar
-        panel.isOpaque = false
-        panel.backgroundColor = .clear
-        panel.hasShadow = false
-        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
-        panel.hidesOnDeactivate = false
-        panel.isMovableByWindowBackground = false
-
-        let shadowHost = NSView(frame: NSRect(origin: .zero, size: frame.size))
-        shadowHost.wantsLayer = true
-        shadowHost.layer?.backgroundColor = NSColor.clear.cgColor
-        shadowHost.layer?.masksToBounds = false
-        shadowHost.layer?.shadowColor = NSColor.black.cgColor
-        shadowHost.layer?.shadowOpacity = 0.28
-        shadowHost.layer?.shadowRadius = 16
-        shadowHost.layer?.shadowOffset = CGSize(width: 0, height: -5)
-        shadowHost.layer?.shadowPath = CGPath(
-            roundedRect: containerFrame,
-            cornerWidth: cornerRadius,
-            cornerHeight: cornerRadius,
-            transform: nil
-        )
-
-        let container = NSVisualEffectView(frame: containerFrame)
-        container.material = .popover
-        container.blendingMode = .behindWindow
-        container.state = .active
-        container.wantsLayer = true
+        panel.setFrame(frame, display: false)
+        if let shadowHost = panel.contentView {
+            shadowHost.frame = NSRect(origin: .zero, size: frame.size)
+            shadowHost.layer?.shadowPath = CGPath(
+                roundedRect: containerFrame,
+                cornerWidth: cornerRadius,
+                cornerHeight: cornerRadius,
+                transform: nil
+            )
+        }
+        container.frame = containerFrame
         container.layer?.cornerRadius = cornerRadius
-        container.layer?.masksToBounds = true
-        container.layer?.borderWidth = 0.75
-        container.layer?.borderColor = NSColor.separatorColor.withAlphaComponent(0.45).cgColor
-        shadowHost.addSubview(container)
-
         hosting.frame = container.bounds
-        hosting.autoresizingMask = [.width, .height]
-        container.addSubview(hosting)
 
-        panel.contentView = shadowHost
         panel.alphaValue = 0
         panel.orderFrontRegardless()
 
@@ -112,9 +141,6 @@ public final class MenuBarFloatingPanelController {
             panel.animator().alphaValue = 1
         }
 
-        self.panel = panel
-        self.containerView = container
-        self.hostingView = hosting
         self.isDropHighlighted = false
         installDismissMonitors()
     }
@@ -170,11 +196,8 @@ public final class MenuBarFloatingPanelController {
         hideDragGhost()
         setDropHighlighted(false)
         removeMonitors()
-        if let panel {
+        if let panel, panel.isVisible {
             panel.orderOut(nil)
-            self.panel = nil
-            self.containerView = nil
-            self.hostingView = nil
             if notify {
                 onDismiss?()
             }

@@ -16,6 +16,7 @@ public final class LaunchpadStore: ObservableObject {
     @Published public var searchQuery: String = "" {
         didSet {
             selectedSearchIndex = 0
+            invalidateFilteredAppsCache()
         }
     }
     @Published public var selectedSearchIndex: Int = 0
@@ -24,6 +25,13 @@ public final class LaunchpadStore: ObservableObject {
     private var watcher: LaunchpadDirectoryWatcher?
     private var configCancellables = Set<AnyCancellable>()
     private var hasInitialized = false
+    private var cachedFilteredApps: [LaunchpadAppInfo]?
+    private var cachedFilteredQuery: String = ""
+    private nonisolated static let persistenceQueue = DispatchQueue(
+        label: "com.ming.sabeeer.launchpad.persistence",
+        qos: .utility
+    )
+    private var pendingLayoutSaveWorkItem: DispatchWorkItem?
 
     private init() {
         loadLayoutsFromDisk()
@@ -73,21 +81,32 @@ public final class LaunchpadStore: ObservableObject {
         return nil
     }
 
+    private func invalidateFilteredAppsCache() {
+        cachedFilteredApps = nil
+        cachedFilteredQuery = ""
+    }
+
     public var filteredApps: [LaunchpadAppInfo] {
         let query = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !query.isEmpty else { return [] }
+        if let cached = cachedFilteredApps, cachedFilteredQuery == query {
+            return cached
+        }
         let hidden = hiddenAppPathSet
         let scored: [(LaunchpadAppInfo, Int)] = installedApps.values.compactMap { app in
             guard !hidden.contains(app.id) else { return nil }
             guard let score = app.searchScore(for: query) else { return nil }
             return (app, score)
         }
-        return scored
+        let result = scored
             .sorted { lhs, rhs in
                 if lhs.1 != rhs.1 { return lhs.1 > rhs.1 }
                 return lhs.0.displayName.localizedStandardCompare(rhs.0.displayName) == .orderedAscending
             }
             .map(\.0)
+        cachedFilteredQuery = query
+        cachedFilteredApps = result
+        return result
     }
 
     // MARK: - Lifecycle & App Scanning
@@ -129,6 +148,7 @@ public final class LaunchpadStore: ObservableObject {
                     dict[app.id] = app
                 }
                 self.installedApps = dict
+                self.invalidateFilteredAppsCache()
                 self.reconcileAllScenes()
                 self.isScanning = false
                 completion?()
@@ -171,6 +191,7 @@ public final class LaunchpadStore: ObservableObject {
             .removeDuplicates()
             .dropFirst()
             .sink { [weak self] newHiddenApps in
+                self?.invalidateFilteredAppsCache()
                 self?.reconcileAllScenes(hiddenPathsOverride: Set(newHiddenApps.map(\.bundlePath)))
             }
             .store(in: &configCancellables)
@@ -204,16 +225,48 @@ public final class LaunchpadStore: ObservableObject {
     }
 
     public func saveLayoutsToDisk() {
-        ensureDirectory()
         let doc = LaunchpadLayoutDocument(
             version: 1,
             activeSceneID: activeSceneID,
             scenes: scenes
         )
+        let dir = MacSaberConstants.launchpadDirectory
+        let targetURL = MacSaberConstants.launchpadLayoutsFileURL
+        pendingLayoutSaveWorkItem?.cancel()
+        let work = DispatchWorkItem {
+            Self.writeLayoutDocumentSync(doc, directory: dir, url: targetURL)
+        }
+        pendingLayoutSaveWorkItem = work
+        Self.persistenceQueue.asyncAfter(deadline: .now() + 0.12, execute: work)
+    }
+
+    /// Flushes any pending debounced layout save synchronously (called on app termination).
+    public func flushLayoutSaveSync() {
+        guard pendingLayoutSaveWorkItem != nil else { return }
+        pendingLayoutSaveWorkItem?.cancel()
+        pendingLayoutSaveWorkItem = nil
+        let doc = LaunchpadLayoutDocument(
+            version: 1,
+            activeSceneID: activeSceneID,
+            scenes: scenes
+        )
+        let dir = MacSaberConstants.launchpadDirectory
+        let targetURL = MacSaberConstants.launchpadLayoutsFileURL
+        Self.persistenceQueue.sync {
+            Self.writeLayoutDocumentSync(doc, directory: dir, url: targetURL)
+        }
+    }
+
+    private nonisolated static func writeLayoutDocumentSync(
+        _ doc: LaunchpadLayoutDocument,
+        directory: URL,
+        url: URL
+    ) {
+        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         if let data = try? encoder.encode(doc) {
-            try? data.write(to: MacSaberConstants.launchpadLayoutsFileURL, options: .atomic)
+            try? data.write(to: url, options: .atomic)
         }
     }
 

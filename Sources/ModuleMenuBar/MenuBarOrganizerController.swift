@@ -108,6 +108,15 @@ public final class MenuBarOrganizerController: NSObject, ObservableObject {
     private var cmdDragSourceSection: MenuBarItemSection?
 
     private var isStarted = false
+    private var refreshTask: Task<Void, Never>?
+    private var backgroundScanTask: Task<Void, Never>?
+    /// Separate generations: foreground refreshes and background new-item scans must never cancel
+    /// each other's results, and background scans must bail if a newer foreground refresh started.
+    private var refreshGeneration: UInt64 = 0
+    private var backgroundScanGeneration: UInt64 = 0
+    /// Completions registered by superseded refreshItems calls; drained once the latest refresh applies.
+    private var pendingRefreshCompletions: [() -> Void] = []
+    private var hasAppliedInitialVisibility = false
 
     public override init() {
         super.init()
@@ -121,6 +130,7 @@ public final class MenuBarOrganizerController: NSObject, ObservableObject {
     public func start() {
         guard !isStarted else { return }
         isStarted = true
+        hasAppliedInitialVisibility = false
 
         setupStatusItems()
         observeConfig()
@@ -134,8 +144,11 @@ public final class MenuBarOrganizerController: NSObject, ObservableObject {
             if !self.usesNativeVisibilityControl {
                 await self.ensureStatusItemsVisibleAndOrdered()
             }
-            self.refreshItems(captureSnapshots: true, force: true)
-            self.applyVisibilityForCurrentState()
+            self.refreshItems(captureSnapshots: true, force: true) { [weak self] in
+                guard let self else { return }
+                self.applyVisibilityForCurrentState()
+                self.hasAppliedInitialVisibility = true
+            }
         }
 
         backgroundScanTimer = Timer.scheduledTimer(withTimeInterval: 8.0, repeats: true) { [weak self] _ in
@@ -152,6 +165,13 @@ public final class MenuBarOrganizerController: NSObject, ObservableObject {
 
         moveWorkerTask?.cancel()
         moveWorkerTask = nil
+        refreshTask?.cancel()
+        refreshTask = nil
+        backgroundScanTask?.cancel()
+        backgroundScanTask = nil
+        pendingRefreshCompletions.removeAll()
+        refreshGeneration &+= 1
+        backgroundScanGeneration &+= 1
         pendingMoves.removeAll()
         tempShownItem = nil
         isReorganizing = false
@@ -776,7 +796,6 @@ public final class MenuBarOrganizerController: NSObject, ObservableObject {
     }
 
     private func expandBelowPanel() {
-        refreshItems(captureSnapshots: false)
         guard let buttonWindow = controlStatusItem?.button?.window else {
             expandInline(autoCollapse: true)
             return
@@ -805,6 +824,11 @@ public final class MenuBarOrganizerController: NSObject, ObservableObject {
                 self?.onOpenSettings?()
             }
         )
+
+        // Refresh asynchronously in the background so opening the panel is instantaneous
+        refreshItems(captureSnapshots: false) { [weak self] in
+            self?.refreshFloatingPanelIfVisible()
+        }
     }
 
     private func refreshFloatingPanelIfVisible() {
@@ -865,8 +889,9 @@ public final class MenuBarOrganizerController: NSObject, ObservableObject {
             }
             self.syncLastKnownControlPosition()
             self.isReorganizing = false
-            self.refreshItems(captureSnapshots: false, force: true)
-            self.refreshFloatingPanelIfVisible()
+            self.refreshItems(captureSnapshots: false, force: true) { [weak self] in
+                self?.refreshFloatingPanelIfVisible()
+            }
         }
     }
 
@@ -875,9 +900,11 @@ public final class MenuBarOrganizerController: NSObject, ObservableObject {
     private func installMenuBarCmdDragMonitor() {
         removeMenuBarCmdDragMonitor()
         menuBarCmdDragMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .leftMouseUp]) { [weak self] event in
-            Task { @MainActor in
+            // Fast-path reject normal clicks without allocating a Task when Command is not held
+            MainActor.assumeIsolated {
                 guard let self, self.isStarted, !self.isReorganizing else { return }
                 if event.type == .leftMouseDown {
+                    guard event.modifierFlags.contains(.command) else { return }
                     self.handleGlobalLeftMouseDown(event)
                 } else if event.type == .leftMouseUp, self.isCmdDraggingInMenuBar {
                     self.finishMenuBarCmdDrag(at: NSEvent.mouseLocation)
@@ -1003,13 +1030,15 @@ public final class MenuBarOrganizerController: NSObject, ObservableObject {
                 )
                 self.syncLastKnownControlPosition()
                 self.isReorganizing = false
-                self.refreshItems(captureSnapshots: false, force: true)
-                self.refreshFloatingPanelIfVisible()
+                self.refreshItems(captureSnapshots: false, force: true) { [weak self] in
+                    self?.refreshFloatingPanelIfVisible()
+                }
                 return
             }
 
-            self.refreshItems(captureSnapshots: false, force: true)
-            self.refreshFloatingPanelIfVisible()
+            self.refreshItems(captureSnapshots: false, force: true) { [weak self] in
+                self?.refreshFloatingPanelIfVisible()
+            }
         }
     }
 
@@ -1242,17 +1271,51 @@ public final class MenuBarOrganizerController: NSObject, ObservableObject {
         ].compactMap { $0 }
     }
 
-    public func refreshItems(captureSnapshots: Bool = true, force: Bool = false) {
+    public func refreshItems(
+        captureSnapshots: Bool = true,
+        force: Bool = false,
+        onComplete: (() -> Void)? = nil
+    ) {
         if isReorganizing && !force {
             return
         }
 
-        let scanned = MenuBarWindowService.scanMenuBarItems(
-            excludingWindowNumbers: ownOrganizerWindowIDs,
-            excludingFrames: ownOrganizerFramesInQuartz,
-            captureSnapshots: captureSnapshots
-        )
+        if let onComplete {
+            pendingRefreshCompletions.append(onComplete)
+        }
+        let excludedWindowIDs = ownOrganizerWindowIDs
+        let excludedFrames = ownOrganizerFramesInQuartz
+        let screenWidth = NSScreen.screens.first?.frame.width ?? NSScreen.main?.frame.width ?? 1440
+        refreshGeneration &+= 1
+        let gen = refreshGeneration
 
+        refreshTask?.cancel()
+        backgroundScanTask?.cancel()
+        backgroundScanTask = nil
+        refreshTask = Task { @MainActor [weak self] in
+            let scanned = await MenuBarWindowService.scanMenuBarItemsAsync(
+                excludingWindowNumbers: excludedWindowIDs,
+                excludingFrames: excludedFrames,
+                captureSnapshots: captureSnapshots,
+                screenWidth: screenWidth
+            )
+            guard let self, !Task.isCancelled, self.refreshGeneration == gen else { return }
+            self.refreshTask = nil
+            if self.isReorganizing && !force { return }
+            self.applyScannedItems(scanned)
+            self.drainPendingRefreshCompletions()
+        }
+    }
+
+    private func drainPendingRefreshCompletions() {
+        let completions = pendingRefreshCompletions
+        pendingRefreshCompletions.removeAll()
+        for completion in completions {
+            completion()
+        }
+    }
+
+    private func applyScannedItems(_ scanned: [MenuBarStatusItemInfo]) {
         let controlFrame = organizerControlFrameInQuartz()
         let controlIconLeftX = controlFrame?.minX
         let hiddenSepFrame = hiddenSeparatorFrameInQuartz()
@@ -1339,8 +1402,23 @@ public final class MenuBarOrganizerController: NSObject, ObservableObject {
             }
         }
 
-        self.previewItems = updatedPreview
-        self.managedItems = usesNativeVisibilityControl ? applySavedOrder(updatedManaged) : updatedManaged
+        let finalManaged = usesNativeVisibilityControl ? applySavedOrder(updatedManaged) : updatedManaged
+        if !Self.itemsMatch(self.previewItems, updatedPreview) {
+            self.previewItems = updatedPreview
+        }
+        if !Self.itemsMatch(self.managedItems, finalManaged) {
+            self.managedItems = finalManaged
+        }
+    }
+
+    private static func itemsMatch(_ lhs: [MenuBarStatusItemInfo], _ rhs: [MenuBarStatusItemInfo]) -> Bool {
+        guard lhs.count == rhs.count else { return false }
+        for i in lhs.indices {
+            if !lhs[i].isStructurallyEqual(to: rhs[i]) {
+                return false
+            }
+        }
+        return true
     }
 
     private func applySavedOrder(_ items: [MenuBarStatusItemInfo]) -> [MenuBarStatusItemInfo] {
@@ -1403,27 +1481,48 @@ public final class MenuBarOrganizerController: NSObject, ObservableObject {
             refreshItems(captureSnapshots: false)
             return
         }
+        // Never race/steal the initial scan or a foreground refresh; background scans also have
+        // their own generation and bail if a foreground refresh starts while they are in flight.
+        guard hasAppliedInitialVisibility, refreshTask == nil else { return }
 
-        let cfg = ConfigStore.shared.config.menuBar
-        let scanned = MenuBarWindowService.scanMenuBarItems(
-            excludingWindowNumbers: ownOrganizerWindowIDs,
-            excludingFrames: ownOrganizerFramesInQuartz,
-            captureSnapshots: false
-        )
-        let knownKeys = Set(cfg.itemAssignments.keys)
-        let newManageable = scanned.filter { !$0.isSystemFixed && !knownKeys.contains($0.id) }
-        guard !newManageable.isEmpty else { return }
+        let excludedWindowIDs = ownOrganizerWindowIDs
+        let excludedFrames = ownOrganizerFramesInQuartz
+        let screenWidth = NSScreen.screens.first?.frame.width ?? NSScreen.main?.frame.width ?? 1440
 
-        var assignments = ConfigStore.shared.config.menuBar.itemAssignments
-        let targetSection = cfg.defaultSectionForNewIcons
+        let refreshGenAtStart = refreshGeneration
+        backgroundScanGeneration &+= 1
+        let gen = backgroundScanGeneration
+        backgroundScanTask?.cancel()
+        backgroundScanTask = Task { @MainActor [weak self] in
+            let scanned = await MenuBarWindowService.scanMenuBarItemsAsync(
+                excludingWindowNumbers: excludedWindowIDs,
+                excludingFrames: excludedFrames,
+                captureSnapshots: false,
+                screenWidth: screenWidth
+            )
+            guard let self, !Task.isCancelled, !self.isReorganizing,
+                  self.backgroundScanGeneration == gen,
+                  self.refreshGeneration == refreshGenAtStart,
+                  self.refreshTask == nil
+            else { return }
+            self.backgroundScanTask = nil
 
-        for item in newManageable {
-            assignments[item.id] = targetSection
+            let cfg = ConfigStore.shared.config.menuBar
+            let knownKeys = Set(cfg.itemAssignments.keys)
+            let newManageable = scanned.filter { !$0.isSystemFixed && !knownKeys.contains($0.id) }
+            guard !newManageable.isEmpty else { return }
+
+            var assignments = ConfigStore.shared.config.menuBar.itemAssignments
+            let targetSection = cfg.defaultSectionForNewIcons
+
+            for item in newManageable {
+                assignments[item.id] = targetSection
+            }
+            ConfigStore.shared.config.menuBar.itemAssignments = assignments
+
+            self.applyScannedItems(scanned)
+            self.applyVisibilityForCurrentState()
         }
-        ConfigStore.shared.config.menuBar.itemAssignments = assignments
-
-        refreshItems(captureSnapshots: false)
-        applyVisibilityForCurrentState()
     }
 
     // MARK: - Moving & Reordering Items

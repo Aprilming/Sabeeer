@@ -254,12 +254,14 @@ public final class FanTelemetryService: @unchecked Sendable {
     private let hardwareModel: String
     private let cpuBrand: String
 
-    // Dynamic IOHIDEventSystemClient handles (loaded once via dlopen)
-    private typealias HIDCreateFn = @convention(c) (CFAllocator?) -> CFTypeRef?
+    // Dynamic IOHIDEventSystemClient handles (loaded once via dlopen).
+    // Create/Copy CoreFoundation functions return +1 retained objects -> must use Unmanaged + takeRetainedValue()
+    // so ARC releases them properly instead of leaking Mach ports & CF objects on every poll.
+    private typealias HIDCreateFn = @convention(c) (CFAllocator?) -> Unmanaged<CFTypeRef>?
     private typealias HIDSetMatchingFn = @convention(c) (CFTypeRef, CFDictionary) -> Void
-    private typealias HIDCopyServicesFn = @convention(c) (CFTypeRef) -> CFArray?
-    private typealias HIDCopyPropertyFn = @convention(c) (CFTypeRef, CFString) -> CFTypeRef?
-    private typealias HIDCopyEventFn = @convention(c) (CFTypeRef, Int64, Int32, Int64) -> CFTypeRef?
+    private typealias HIDCopyServicesFn = @convention(c) (CFTypeRef) -> Unmanaged<CFArray>?
+    private typealias HIDCopyPropertyFn = @convention(c) (CFTypeRef, CFString) -> Unmanaged<CFTypeRef>?
+    private typealias HIDCopyEventFn = @convention(c) (CFTypeRef, Int64, Int32, Int64) -> Unmanaged<CFTypeRef>?
     private typealias HIDGetFloatValueFn = @convention(c) (CFTypeRef, UInt32) -> Double
 
     private var hidCreate: HIDCreateFn?
@@ -268,6 +270,7 @@ public final class FanTelemetryService: @unchecked Sendable {
     private var hidCopyProperty: HIDCopyPropertyFn?
     private var hidCopyEvent: HIDCopyEventFn?
     private var hidGetFloatValue: HIDGetFloatValueFn?
+    private var cachedHIDClient: CFTypeRef?
 
     private let kSMCHandleYPCEvent: UInt32 = 2
     private let kSMCReadKey: UInt8 = 5
@@ -282,6 +285,7 @@ public final class FanTelemetryService: @unchecked Sendable {
 
     deinit {
         lock.lock()
+        cachedHIDClient = nil
         if smcConn != 0 {
             IOServiceClose(smcConn)
             smcConn = 0
@@ -949,21 +953,29 @@ public final class FanTelemetryService: @unchecked Sendable {
               let copyServices = hidCopyServices,
               let copyProperty = hidCopyProperty,
               let copyEvent = hidCopyEvent,
-              let getFloat = hidGetFloatValue,
-              let client = create(kCFAllocatorDefault)
+              let getFloat = hidGetFloatValue
         else { return [] }
 
-        let matching: [String: Any] = ["PrimaryUsagePage": 0xFF00, "PrimaryUsage": 5]
-        setMatching(client, matching as CFDictionary)
-        guard let services = copyServices(client) as? [AnyObject] else { return [] }
+        let client: CFTypeRef
+        if let existing = cachedHIDClient {
+            client = existing
+        } else {
+            guard let created = create(kCFAllocatorDefault)?.takeRetainedValue() else { return [] }
+            let matching: [String: Any] = ["PrimaryUsagePage": 0xFF00, "PrimaryUsage": 5]
+            setMatching(created, matching as CFDictionary)
+            cachedHIDClient = created
+            client = created
+        }
+
+        guard let services = copyServices(client)?.takeRetainedValue() as? [AnyObject] else { return [] }
 
         var results: [(String, Double)] = []
         results.reserveCapacity(services.count)
         for svc in services {
-            guard let product = copyProperty(svc, "Product" as CFString) as? String, !product.isEmpty else {
+            guard let product = copyProperty(svc, "Product" as CFString)?.takeRetainedValue() as? String, !product.isEmpty else {
                 continue
             }
-            if let event = copyEvent(svc, 15, 0, 0) { // kIOHIDEventTypeTemperature = 15
+            if let event = copyEvent(svc, 15, 0, 0)?.takeRetainedValue() { // kIOHIDEventTypeTemperature = 15
                 let celsius = getFloat(event, 15 << 16)
                 if celsius.isFinite && celsius > 10.0 && celsius < 125.0 {
                     results.append((product, celsius))

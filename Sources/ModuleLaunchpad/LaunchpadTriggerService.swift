@@ -285,6 +285,8 @@ public final class LaunchpadTriggerService {
     private var globalMouseMonitor: Any?
     private var localMouseMonitor: Any?
     private var wakeObserver: Any?
+    private var screenParamsObserver: Any?
+    private var cachedCornerPoints: [NSPoint] = []
     private var hotCornerDwellTimer: DispatchWorkItem?
     private var hotCornerArmed = true
     private var isInCorner = false
@@ -390,8 +392,20 @@ public final class LaunchpadTriggerService {
         teardownHotCornerMonitor()
         guard isRunning, currentHotCorner != .none else { return }
 
+        rebuildCachedCornerPoints()
+        screenParamsObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.rebuildCachedCornerPoints()
+            }
+        }
+
+        // AppKit invokes global & local monitors on the main thread; avoid allocating a Swift Task per mouseMoved event.
         globalMouseMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.mouseMoved]) { [weak self] _ in
-            Task { @MainActor [weak self] in
+            MainActor.assumeIsolated {
                 self?.evaluateHotCorner(at: NSEvent.mouseLocation)
             }
         }
@@ -401,11 +415,24 @@ public final class LaunchpadTriggerService {
         }
     }
 
+    private func rebuildCachedCornerPoints() {
+        guard currentHotCorner != .none else {
+            cachedCornerPoints = []
+            return
+        }
+        cachedCornerPoints = NSScreen.screens.map { cornerPoint(for: currentHotCorner, in: $0.frame) }
+    }
+
     private func teardownHotCornerMonitor() {
         hotCornerDwellTimer?.cancel()
         hotCornerDwellTimer = nil
         isInCorner = false
         hotCornerArmed = true
+        cachedCornerPoints = []
+        if let screenParamsObserver {
+            NotificationCenter.default.removeObserver(screenParamsObserver)
+            self.screenParamsObserver = nil
+        }
         if let globalMouseMonitor {
             NSEvent.removeMonitor(globalMouseMonitor)
             self.globalMouseMonitor = nil
@@ -417,22 +444,23 @@ public final class LaunchpadTriggerService {
     }
 
     private func evaluateHotCorner(at point: NSPoint) {
-        guard currentHotCorner != .none else { return }
+        guard currentHotCorner != .none, !cachedCornerPoints.isEmpty else { return }
 
-        let triggerThreshold: CGFloat = 5.0
-        let rearmThreshold: CGFloat = 48.0
+        let triggerThresholdSq: CGFloat = 25.0   // 5pt squared
+        let rearmThresholdSq: CGFloat = 2304.0   // 48pt squared
 
         var matchedTrigger = false
         var nearAnyCorner = false
 
-        for screen in NSScreen.screens {
-            let cornerPt = cornerPoint(for: currentHotCorner, in: screen.frame)
-            let dist = hypot(point.x - cornerPt.x, point.y - cornerPt.y)
-            if dist <= triggerThreshold {
-                matchedTrigger = true
-            }
-            if dist <= rearmThreshold {
+        for cornerPt in cachedCornerPoints {
+            let dx = point.x - cornerPt.x
+            let dy = point.y - cornerPt.y
+            let distSq = dx * dx + dy * dy
+            if distSq <= rearmThresholdSq {
                 nearAnyCorner = true
+                if distSq <= triggerThresholdSq {
+                    matchedTrigger = true
+                }
             }
         }
 

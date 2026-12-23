@@ -121,13 +121,26 @@ public struct MenuBarSettingsView: View {
         }
         .onAppear {
             isAccessibilityTrusted = MenuBarWindowService.isAccessibilityTrusted
-            controller.refreshItems()
+            controller.refreshItems(captureSnapshots: selectedTab == .icons)
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            // Settings window stays alive when closed (isReleasedWhenClosed = false);
+            // inspect the actual window visibility instead of fragile SwiftUI onAppear/onDisappear state.
+            guard Self.isSettingsWindowActuallyVisible() else { return }
             isAccessibilityTrusted = MenuBarWindowService.isAccessibilityTrusted
-            if !controller.isReorganizing {
-                controller.refreshItems()
+            if selectedTab == .icons && !controller.isReorganizing {
+                controller.refreshItems(captureSnapshots: false)
             }
+        }
+    }
+
+    /// True only while the Sabeeer settings window is on screen (not closed/hidden/miniaturized).
+    private static func isSettingsWindowActuallyVisible() -> Bool {
+        NSApp.windows.contains { window in
+            window.isVisible
+                && !window.isMiniaturized
+                && window.title == "Sabeeer 设置"
+                && window.occlusionState.contains(.visible)
         }
     }
 

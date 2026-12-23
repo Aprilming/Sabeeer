@@ -26,7 +26,19 @@ public final class ClipboardStore: ObservableObject {
         label: "com.ming.sabeeer.clipboard.persistence",
         qos: .utility
     )
+    private nonisolated static let imageProcessingQueue = DispatchQueue(
+        label: "com.ming.sabeeer.clipboard.image",
+        qos: .userInitiated
+    )
+    /// Dedicated queue for LaunchServices/icon cache misses so AppKit icon lookups never block
+    /// thumbnail decoding on `imageProcessingQueue`.
+    private nonisolated static let iconQueue = DispatchQueue(
+        label: "com.ming.sabeeer.clipboard.icon",
+        qos: .utility
+    )
     private var pendingSaveWorkItem: DispatchWorkItem?
+    private var captureSequence: UInt64 = 0
+    private var itemOrderSequence: [UUID: UInt64] = [:]
 
     private let ignoredPasteboardTypes: Set<String> = [
         "org.nspasteboard.ConcealedType",
@@ -42,7 +54,7 @@ public final class ClipboardStore: ObservableObject {
         appIconCache.countLimit = 80
         fileIconCache.countLimit = 120
         ensureDirectories()
-        loadHistory()
+        loadHistoryAsync()
     }
 
     // MARK: - Monitoring
@@ -50,8 +62,9 @@ public final class ClipboardStore: ObservableObject {
     public func startMonitoring() {
         stopMonitoring()
         lastChangeCount = NSPasteboard.general.changeCount
+        // Timer runs on RunLoop.main; use MainActor.assumeIsolated directly instead of allocating a Task every 350ms.
         timer = Timer.scheduledTimer(withTimeInterval: 0.35, repeats: true) { [weak self] _ in
-            Task { @MainActor in
+            MainActor.assumeIsolated {
                 self?.checkPasteboard()
             }
         }
@@ -82,6 +95,9 @@ public final class ClipboardStore: ObservableObject {
         let frontApp = NSWorkspace.shared.frontmostApplication
         let bundleID = frontApp?.bundleIdentifier
         let appName = frontApp?.localizedName
+        // Capture temporal ordering at pasteboard-read time (not async completion time).
+        let capturedAt = Date()
+        let capturedSequence = nextCaptureSequence()
 
         // 1. File URLs (excluding single image paste that also attaches a temp file if raw image is primary)
         if let urls = pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],
@@ -95,49 +111,101 @@ public final class ClipboardStore: ObservableObject {
                 sourceAppBundleID: bundleID,
                 sourceAppName: appName,
                 headerColorHex: headerHex,
+                createdAt: capturedAt,
                 contentHash: hash
             )
-            insertOrPromote(item)
+            insertOrPromote(item, capturedAt: capturedAt, sequence: capturedSequence)
             return
         }
 
         // 2. Image data (PNG or TIFF) when there is no plain text (or screenshot/image copy)
         let hasText = pb.string(forType: .string)?.isEmpty == false
-        if !hasText, let imageData = extractPNGData(from: pb) {
-            let hash = sha256(imageData)
-            if let existingIndex = items.firstIndex(where: { $0.contentHash == hash }) {
-                promoteItem(at: existingIndex, sourceBundleID: bundleID, sourceName: appName)
+        if !hasText {
+            let rawPNG = pb.data(forType: .png)
+            let rawTIFF = (rawPNG == nil || rawPNG?.isEmpty == true) ? pb.data(forType: .tiff) : nil
+            if (rawPNG != nil && rawPNG?.isEmpty == false) || (rawTIFF != nil && rawTIFF?.isEmpty == false) {
+                let headerHex = resolveHeaderColorHex(bundleID: bundleID, fallback: ClipboardItemKind.image.fallbackColorHex)
+                let imagesDir = MacSaberConstants.clipboardImagesDirectory
+                let clipDir = MacSaberConstants.clipboardDirectory
+                Self.imageProcessingQueue.async { [weak self] in
+                    let imageData: Data?
+                    if let rawPNG, !rawPNG.isEmpty {
+                        imageData = rawPNG
+                    } else if let rawTIFF,
+                              let rep = NSBitmapImageRep(data: rawTIFF),
+                              let converted = rep.representation(using: .png, properties: [:]) {
+                        imageData = converted
+                    } else {
+                        imageData = nil
+                    }
+                    guard let imageData, !imageData.isEmpty else { return }
+
+                    let hash = Self.sha256Static(imageData)
+                    let fileName = "\(UUID().uuidString).png"
+                    let fileURL = imagesDir.appendingPathComponent(fileName)
+
+                    // Decode dimensions & pre-generate downsampled 360px thumbnail off the main thread
+                    var width = 0
+                    var height = 0
+                    var thumbImage: NSImage?
+                    if let source = CGImageSourceCreateWithData(imageData as CFData, [kCGImageSourceShouldCache: false] as CFDictionary) {
+                        if let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any] {
+                            width = (props[kCGImagePropertyPixelWidth] as? Int) ?? 0
+                            height = (props[kCGImagePropertyPixelHeight] as? Int) ?? 0
+                        }
+                        let thumbOptions: [CFString: Any] = [
+                            kCGImageSourceCreateThumbnailFromImageAlways: true,
+                            kCGImageSourceShouldCacheImmediately: true,
+                            kCGImageSourceCreateThumbnailWithTransform: true,
+                            kCGImageSourceThumbnailMaxPixelSize: 360,
+                        ]
+                        if let cgThumb = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbOptions as CFDictionary) {
+                            thumbImage = NSImage(cgImage: cgThumb, size: NSSize(width: cgThumb.width, height: cgThumb.height))
+                        }
+                    }
+
+                    // Write PNG to disk off the main thread
+                    try? FileManager.default.createDirectory(at: clipDir, withIntermediateDirectories: true)
+                    try? FileManager.default.createDirectory(at: imagesDir, withIntermediateDirectories: true)
+                    do {
+                        try imageData.write(to: fileURL, options: .atomic)
+                    } catch {
+                        return
+                    }
+
+                    DispatchQueue.main.async { [weak self] in
+                        guard let self else { return }
+                        if let existingIndex = self.items.firstIndex(where: { $0.contentHash == hash }) {
+                            // Duplicate image already exists — remove the newly written temp file and promote existing
+                            try? FileManager.default.removeItem(at: fileURL)
+                            self.promoteItem(
+                                at: existingIndex,
+                                sourceBundleID: bundleID,
+                                sourceName: appName,
+                                capturedAt: capturedAt,
+                                sequence: capturedSequence
+                            )
+                            return
+                        }
+                        let item = ClipboardItem(
+                            kind: .image,
+                            imageFileName: fileName,
+                            imageWidth: width,
+                            imageHeight: height,
+                            sourceAppBundleID: bundleID,
+                            sourceAppName: appName,
+                            headerColorHex: headerHex,
+                            createdAt: capturedAt,
+                            contentHash: hash
+                        )
+                        if let thumbImage {
+                            self.thumbnailCache.setObject(thumbImage, forKey: "\(fileName)#360" as NSString)
+                        }
+                        self.insertOrPromote(item, capturedAt: capturedAt, sequence: capturedSequence)
+                    }
+                }
                 return
             }
-
-            ensureDirectories()
-            let fileName = "\(UUID().uuidString).png"
-            let fileURL = MacSaberConstants.clipboardImagesDirectory.appendingPathComponent(fileName)
-            do {
-                try imageData.write(to: fileURL, options: .atomic)
-                let rep = NSBitmapImageRep(data: imageData)
-                let width = rep?.pixelsWide ?? 0
-                let height = rep?.pixelsHigh ?? 0
-                let headerHex = resolveHeaderColorHex(bundleID: bundleID, fallback: ClipboardItemKind.image.fallbackColorHex)
-                let item = ClipboardItem(
-                    kind: .image,
-                    imageFileName: fileName,
-                    imageWidth: width,
-                    imageHeight: height,
-                    sourceAppBundleID: bundleID,
-                    sourceAppName: appName,
-                    headerColorHex: headerHex,
-                    contentHash: hash
-                )
-                if let img = NSImage(data: imageData) {
-                    imageCache.setObject(img, forKey: fileName as NSString)
-                }
-                _ = thumbnailImage(for: item, maxPixelSize: 360)
-                insertOrPromote(item)
-            } catch {
-                // Ignore write failure
-            }
-            return
         }
 
         // 3. Text / Link / Color (with optional RTF / HTML)
@@ -175,35 +243,66 @@ public final class ClipboardStore: ObservableObject {
                 sourceAppBundleID: bundleID,
                 sourceAppName: appName,
                 headerColorHex: headerHex,
+                createdAt: capturedAt,
                 contentHash: hash
             )
-            insertOrPromote(item)
+            insertOrPromote(item, capturedAt: capturedAt, sequence: capturedSequence)
         }
     }
 
-    private func insertOrPromote(_ newItem: ClipboardItem) {
+    private func nextCaptureSequence() -> UInt64 {
+        captureSequence &+= 1
+        return captureSequence
+    }
+
+    private func insertOrPromote(_ newItem: ClipboardItem, capturedAt: Date, sequence: UInt64) {
         if let idx = items.firstIndex(where: { $0.contentHash == newItem.contentHash }) {
             var existing = items.remove(at: idx)
-            existing.createdAt = Date()
+            existing.createdAt = capturedAt
             if let b = newItem.sourceAppBundleID { existing.sourceAppBundleID = b }
             if let n = newItem.sourceAppName { existing.sourceAppName = n }
             if existing.rtfDataBase64 == nil { existing.rtfDataBase64 = newItem.rtfDataBase64 }
             if existing.htmlString == nil { existing.htmlString = newItem.htmlString }
-            items.insert(existing, at: 0)
+            itemOrderSequence[existing.id] = sequence
+            items.append(existing)
         } else {
-            items.insert(newItem, at: 0)
+            var item = newItem
+            item.createdAt = capturedAt
+            itemOrderSequence[item.id] = sequence
+            items.append(item)
         }
+        sortHistoryItems()
         trimHistory()
         saveHistory()
     }
 
-    private func promoteItem(at index: Int, sourceBundleID: String?, sourceName: String?) {
+    private func promoteItem(
+        at index: Int,
+        sourceBundleID: String?,
+        sourceName: String?,
+        capturedAt: Date,
+        sequence: UInt64
+    ) {
         var existing = items.remove(at: index)
-        existing.createdAt = Date()
+        existing.createdAt = capturedAt
         if let sourceBundleID { existing.sourceAppBundleID = sourceBundleID }
         if let sourceName { existing.sourceAppName = sourceName }
-        items.insert(existing, at: 0)
+        itemOrderSequence[existing.id] = sequence
+        items.append(existing)
+        sortHistoryItems()
         saveHistory()
+    }
+
+    /// Keeps history ordered by capture time even when async image captures complete out of order.
+    private func sortHistoryItems() {
+        items.sort { lhs, rhs in
+            if lhs.createdAt != rhs.createdAt {
+                return lhs.createdAt > rhs.createdAt
+            }
+            let lSeq = itemOrderSequence[lhs.id] ?? 0
+            let rSeq = itemOrderSequence[rhs.id] ?? 0
+            return lSeq > rSeq
+        }
     }
 
     public func enforceHistoryLimit() {
@@ -373,6 +472,7 @@ public final class ClipboardStore: ObservableObject {
             let rep = NSBitmapImageRep(data: pngData)
             items[idx].imageWidth = rep?.pixelsWide ?? Int(rotated.size.width)
             items[idx].imageHeight = rep?.pixelsHigh ?? Int(rotated.size.height)
+            items[idx].revision &+= 1
             if let fileName = items[idx].imageFileName {
                 imageCache.setObject(rotated, forKey: fileName as NSString)
                 invalidateThumbnails(for: fileName)
@@ -484,6 +584,49 @@ public final class ClipboardStore: ObservableObject {
         return img
     }
 
+    /// Fast in-memory thumbnail cache lookup (zero disk/decode I/O on main thread).
+    public func cachedThumbnailImage(for item: ClipboardItem, maxPixelSize: Int = 360) -> NSImage? {
+        guard let fileName = item.imageFileName else { return nil }
+        return thumbnailCache.object(forKey: "\(fileName)#\(maxPixelSize)" as NSString)
+    }
+
+    /// Decodes a downsampled thumbnail off the main thread and populates the in-memory cache.
+    public func loadThumbnailImageAsync(for item: ClipboardItem, maxPixelSize: Int = 360) async -> NSImage? {
+        guard let fileName = item.imageFileName, let url = item.imageURL else { return nil }
+        let cacheKey = "\(fileName)#\(maxPixelSize)" as NSString
+        if let cached = thumbnailCache.object(forKey: cacheKey) {
+            return cached
+        }
+        let img: NSImage? = await withCheckedContinuation { continuation in
+            Self.imageProcessingQueue.async {
+                let sourceOptions: [CFString: Any] = [kCGImageSourceShouldCache: false]
+                if let source = CGImageSourceCreateWithURL(url as CFURL, sourceOptions as CFDictionary) {
+                    let thumbOptions: [CFString: Any] = [
+                        kCGImageSourceCreateThumbnailFromImageAlways: true,
+                        kCGImageSourceShouldCacheImmediately: true,
+                        kCGImageSourceCreateThumbnailWithTransform: true,
+                        kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
+                    ]
+                    if let cgThumb = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbOptions as CFDictionary) {
+                        continuation.resume(returning: NSImage(cgImage: cgThumb, size: NSSize(width: cgThumb.width, height: cgThumb.height)))
+                        return
+                    }
+                }
+                continuation.resume(returning: NSImage(contentsOf: url))
+            }
+        }
+        if let img {
+            // Skip caching if the item was rotated/mutated while the off-main decode was in flight.
+            let currentRevision = items.first(where: { $0.id == item.id })?.revision
+            if currentRevision == nil || currentRevision == item.revision {
+                thumbnailCache.setObject(img, forKey: cacheKey)
+                return img
+            }
+            return nil
+        }
+        return img
+    }
+
     /// Downsampled pre-decoded thumbnail so card & list views never decode or scale 4K/5K full bitmaps during animation.
     public func thumbnailImage(for item: ClipboardItem, maxPixelSize: Int = 360) -> NSImage? {
         guard let fileName = item.imageFileName else { return nil }
@@ -522,6 +665,32 @@ public final class ClipboardStore: ObservableObject {
         }
     }
 
+    /// Fast in-memory app icon cache lookup (zero LaunchServices/disk I/O on main thread).
+    public func cachedAppIcon(for bundleID: String?) -> NSImage? {
+        guard let bundleID, !bundleID.isEmpty else { return nil }
+        return appIconCache.object(forKey: bundleID as NSString)
+    }
+
+    public func loadAppIconAsync(for bundleID: String?) async -> NSImage? {
+        guard let bundleID, !bundleID.isEmpty else { return nil }
+        if let cached = appIconCache.object(forKey: bundleID as NSString) {
+            return cached
+        }
+        // Resolve the bundle path off-main, but create the AppKit NSImage on the main actor
+        // so the serial thumbnail decoding queue is never blocked by LaunchServices/AppKit work.
+        let appPath: String? = await withCheckedContinuation { continuation in
+            Self.iconQueue.async {
+                let path = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID)?.path
+                continuation.resume(returning: path)
+            }
+        }
+        guard let appPath else { return nil }
+        let icon = NSWorkspace.shared.icon(forFile: appPath)
+        icon.size = NSSize(width: 64, height: 64)
+        appIconCache.setObject(icon, forKey: bundleID as NSString)
+        return icon
+    }
+
     public func appIcon(for bundleID: String?) -> NSImage? {
         guard let bundleID, !bundleID.isEmpty else { return nil }
         if let cached = appIconCache.object(forKey: bundleID as NSString) {
@@ -533,6 +702,24 @@ public final class ClipboardStore: ObservableObject {
         let icon = NSWorkspace.shared.icon(forFile: appURL.path)
         icon.size = NSSize(width: 64, height: 64)
         appIconCache.setObject(icon, forKey: bundleID as NSString)
+        return icon
+    }
+
+    /// Fast in-memory file icon cache lookup.
+    public func cachedFileIcon(forPath path: String) -> NSImage? {
+        fileIconCache.object(forKey: path as NSString)
+    }
+
+    public func loadFileIconAsync(forPath path: String) async -> NSImage {
+        if let cached = fileIconCache.object(forKey: path as NSString) {
+            return cached
+        }
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            Self.iconQueue.async { continuation.resume() }
+        }
+        let icon = NSWorkspace.shared.icon(forFile: path)
+        icon.size = NSSize(width: 64, height: 64)
+        fileIconCache.setObject(icon, forKey: path as NSString)
         return icon
     }
 
@@ -586,14 +773,36 @@ public final class ClipboardStore: ObservableObject {
         )
     }
 
-    private func loadHistory() {
+    private func loadHistoryAsync() {
         let url = MacSaberConstants.clipboardHistoryFileURL
-        guard let data = try? Data(contentsOf: url),
-              let decoded = try? JSONDecoder().decode([ClipboardItem].self, from: data)
-        else {
-            return
+        Self.persistenceQueue.async { [weak self] in
+            guard let data = try? Data(contentsOf: url),
+                  let decoded = try? JSONDecoder().decode([ClipboardItem].self, from: data)
+            else {
+                return
+            }
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                // If captures happened while the async load was in flight (and may have already
+                // overwritten the file with a partial history), merge and mark dirty + re-save.
+                let hadLocalItems = !self.items.isEmpty
+                if self.items.isEmpty {
+                    self.items = decoded
+                } else {
+                    // Merge any items captured while async load was in flight
+                    let existingHashes = Set(self.items.map(\.contentHash))
+                    let rest = decoded.filter { !existingHashes.contains($0.contentHash) }
+                    if !rest.isEmpty {
+                        self.items.append(contentsOf: rest)
+                    }
+                    self.sortHistoryItems()
+                }
+                if hadLocalItems {
+                    // Push the merged history back to disk so older history is never lost.
+                    self.saveHistory()
+                }
+            }
         }
-        self.items = decoded
     }
 
     private func saveHistory() {
@@ -715,10 +924,14 @@ public final class ClipboardStore: ObservableObject {
     }
 
     private func sha256(_ string: String) -> String {
-        sha256(Data(string.utf8))
+        Self.sha256Static(Data(string.utf8))
     }
 
     private func sha256(_ data: Data) -> String {
+        Self.sha256Static(data)
+    }
+
+    private nonisolated static func sha256Static(_ data: Data) -> String {
         let digest = SHA256.hash(data: data)
         return digest.map { String(format: "%02x", $0) }.joined()
     }

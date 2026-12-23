@@ -10,10 +10,21 @@ public final class FanStatusBarController: NSObject, NSPopoverDelegate {
     public var onOpenSettings: (() -> Void)?
     public var onMenuStateChanged: (() -> Void)?
 
+    private struct DisplayKey: Equatable {
+        let hasFan: Bool
+        let rpmText: String
+        let tempText: String
+        let tempColorBucket: Int
+        let style: FanMenuBarDisplayStyle
+        let colored: Bool
+    }
+
     private var statusItem: NSStatusItem?
     private var popover: NSPopover?
     private var cancellables: Set<AnyCancellable> = []
     private var isStarted = false
+    private var lastDisplayKey: DisplayKey?
+    private var lastToolTip: String?
 
     private static let autosaveName = "com.ming.sabeeer.fan.statusitem"
 
@@ -99,6 +110,8 @@ public final class FanStatusBarController: NSObject, NSPopoverDelegate {
             let savedPos = UserDefaults.standard.object(forKey: prefKey)
             NSStatusBar.system.removeStatusItem(item)
             statusItem = nil
+            lastDisplayKey = nil
+            lastToolTip = nil
             if let savedPos {
                 UserDefaults.standard.set(savedPos, forKey: prefKey)
             }
@@ -108,19 +121,50 @@ public final class FanStatusBarController: NSObject, NSPopoverDelegate {
     private func updateStatusItemAppearance(cfg: FanControlConfig, snap: FanTelemetrySnapshot) {
         guard let button = statusItem?.button else { return }
 
-        let image = Self.renderStatusBarImage(snapshot: snap, config: cfg)
-        button.image = image
-        button.title = ""
+        let fan = Self.selectedFan(in: snap, config: cfg)
+        let sensor = Self.selectedSensor(in: snap, config: cfg)
+        let rpmStr = fan.map { "\($0.roundedRPM)rpm" } ?? "--rpm"
+        let tempStr = sensor.map { cfg.temperatureUnit.format($0.celsius) } ?? "--\(cfg.temperatureUnit.symbol)"
+        let tempCelsius = sensor?.celsius ?? 45.0
+        let displayKey = DisplayKey(
+            hasFan: fan != nil,
+            rpmText: rpmStr,
+            tempText: tempStr,
+            tempColorBucket: cfg.coloredMenuBarIcon ? Self.temperatureColorBucket(tempCelsius) : 0,
+            style: cfg.menuBarStyle,
+            colored: cfg.coloredMenuBarIcon
+        )
+
+        if displayKey != lastDisplayKey {
+            lastDisplayKey = displayKey
+            let image = Self.renderStatusBarImage(snapshot: snap, config: cfg)
+            button.image = image
+            button.title = ""
+        }
 
         var parts: [String] = []
-        if let fan = Self.selectedFan(in: snap, config: cfg) {
+        if let fan {
             parts.append("\(fan.name) \(fan.rpmText)")
         }
-        if let sensor = Self.selectedSensor(in: snap, config: cfg) {
+        if let sensor {
             parts.append("\(sensor.name) \(cfg.temperatureUnit.format(sensor.celsius))")
         }
         parts.append("预设：\(controller.activePresetDisplayName)")
-        button.toolTip = parts.joined(separator: " · ") + "（左键展开面板，右键快速切换预设）"
+        let tip = parts.joined(separator: " · ") + "（左键展开面板，右键快速切换预设）"
+        if tip != lastToolTip {
+            lastToolTip = tip
+            button.toolTip = tip
+        }
+    }
+
+    /// Buckets temperature by the actual color thresholds used by `FanColorPalette.temperatureNSColor`
+    /// (55/70/85) plus the 75°C icon-only threshold, so boundary crossings always re-render.
+    private static func temperatureColorBucket(_ celsius: Double) -> Int {
+        if celsius >= 85 { return 4 }
+        if celsius >= 75 { return 3 }
+        if celsius >= 70 { return 2 }
+        if celsius >= 55 { return 1 }
+        return 0
     }
 
     @objc private func handleStatusItemClick(_ sender: NSButton) {

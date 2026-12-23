@@ -160,7 +160,7 @@ public struct BatterySnapshot: Equatable, Sendable {
     }
 }
 
-public final class BatteryTelemetryReader {
+public final class BatteryTelemetryReader: @unchecked Sendable {
     private let cacheLock = NSLock()
     private var cachedSystemHealthPercent: Int?
     private var lastSystemHealthFetch: Date = .distantPast

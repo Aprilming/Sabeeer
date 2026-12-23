@@ -67,6 +67,9 @@ public struct ClipboardItem: Codable, Identifiable, Equatable, Hashable {
     public var createdAt: Date
     public var pinboardIDs: [UUID]
     public var contentHash: String
+    /// In-memory revision bumped when the item's binary payload changes in place (e.g. image rotation),
+    /// so views can invalidate cached thumbnails even when pixel dimensions stay identical.
+    public var revision: Int = 0
 
     // Precomputed display strings so SwiftUI rendering & animations perform zero O(N) text scans
     public private(set) var cardPreviewText: String = ""
@@ -114,7 +117,8 @@ public struct ClipboardItem: Codable, Identifiable, Equatable, Hashable {
         headerColorHex: String,
         createdAt: Date = Date(),
         pinboardIDs: [UUID] = [],
-        contentHash: String
+        contentHash: String,
+        revision: Int = 0
     ) {
         self.id = id
         self.kind = kind
@@ -132,6 +136,7 @@ public struct ClipboardItem: Codable, Identifiable, Equatable, Hashable {
         self.createdAt = createdAt
         self.pinboardIDs = pinboardIDs
         self.contentHash = contentHash
+        self.revision = revision
         refreshDerivedDisplayCache()
     }
 
@@ -167,6 +172,7 @@ public struct ClipboardItem: Codable, Identifiable, Equatable, Hashable {
             && lhs.imageWidth == rhs.imageWidth
             && lhs.imageHeight == rhs.imageHeight
             && lhs.sourceAppBundleID == rhs.sourceAppBundleID
+            && lhs.revision == rhs.revision
     }
 
     public func hash(into hasher: inout Hasher) {

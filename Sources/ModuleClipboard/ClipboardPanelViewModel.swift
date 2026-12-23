@@ -16,8 +16,17 @@ public struct ClipboardScrollRequest: Equatable {
     public let token: UInt64
 }
 
+/// Isolated selection state so hover / keyboard arrow navigation does NOT rebuild
+/// the top bar, pinboard tabs, or outer container of the clipboard panel.
+@MainActor
+public final class ClipboardSelectionState: ObservableObject {
+    @Published public var selectedIndex: Int = 0
+}
+
 @MainActor
 public final class ClipboardPanelViewModel: ObservableObject {
+    public let selectionState = ClipboardSelectionState()
+
     @Published public var selectedTab: ClipboardTab = .history {
         didSet {
             if oldValue != selectedTab {
@@ -34,12 +43,26 @@ public final class ClipboardPanelViewModel: ObservableObject {
     }
     @Published public var isSearchActive: Bool = false
     @Published public private(set) var searchFocusToken: UInt64 = 0
-    @Published public var selectedIndex: Int = 0
     @Published public var previewItem: ClipboardItem? = nil
     @Published public var toastMessage: String? = nil
 
     @Published public private(set) var filteredItems: [ClipboardItem] = []
     @Published public private(set) var scrollRequest: ClipboardScrollRequest? = nil
+
+    /// Non-published hovered item tracked for panel-level right-click hit resolution (zero re-render cost).
+    public var hoveredItem: ClipboardItem? = nil
+
+    /// Card/row frames reported by SwiftUI in the panel's named coordinate space (non-published).
+    public var cardFrames: [UUID: CGRect] = [:]
+
+    public var selectedIndex: Int {
+        get { selectionState.selectedIndex }
+        set {
+            if selectionState.selectedIndex != newValue {
+                selectionState.selectedIndex = newValue
+            }
+        }
+    }
 
     public var onPaste: ((ClipboardItem, Bool) -> Void)?
     public var onCopyOnly: ((ClipboardItem, Bool) -> Void)?
@@ -84,6 +107,7 @@ public final class ClipboardPanelViewModel: ObservableObject {
         isResettingForShow = true
         initialShowMouseLocation = initialMouseLocation
         hasMouseMovedSinceShow = false
+        hoveredItem = nil
 
         if isSearchActive { isSearchActive = false }
         if previewItem != nil { previewItem = nil }
@@ -167,6 +191,24 @@ public final class ClipboardPanelViewModel: ObservableObject {
         if selectedIndex != index {
             selectedIndex = index
         }
+    }
+
+    public func updateCardFrames(_ frames: [UUID: CGRect]) {
+        cardFrames = frames
+    }
+
+    /// Resolves the exact card/row under a point in panel coordinates (top-left origin),
+    /// independent of hover state or the currently filtered item list.
+    public func item(atPanelPoint point: CGPoint, in items: [ClipboardItem]) -> ClipboardItem? {
+        var best: (item: ClipboardItem, area: CGFloat)?
+        for item in items {
+            guard let frame = cardFrames[item.id], frame.contains(point) else { continue }
+            let area = frame.width * frame.height
+            if best == nil || area < best!.area {
+                best = (item, area)
+            }
+        }
+        return best?.item
     }
 
     /// Mouse hover selection: ignores accidental hover fires while panel slides in under a stationary cursor,

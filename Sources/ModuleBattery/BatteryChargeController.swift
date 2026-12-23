@@ -58,6 +58,7 @@ public final class BatteryChargeController: ObservableObject {
     @Published public var errorMessage: String?
 
     private let telemetry = BatteryTelemetryReader()
+    private var isRefreshingSnapshot = false
     private let helperClient = BatteryHelperClient.shared
     private let nativeMCL = PowerUIMCLClient.shared
 
@@ -67,6 +68,7 @@ public final class BatteryChargeController: ObservableObject {
     private var workspaceObservers: [NSObjectProtocol] = []
 
     private var isStarted = false
+    private var lifecycleGeneration: UInt64 = 0
     private var isHoldingAtLimit = false
     private var isThermallyPaused = false
     private var didApplyNativeMCL = false
@@ -157,6 +159,7 @@ public final class BatteryChargeController: ObservableObject {
     public func start() {
         guard !isStarted else { return }
         isStarted = true
+        lifecycleGeneration &+= 1
 
         refreshSnapshot()
         refreshHelperStatusAndEvaluate()
@@ -182,9 +185,12 @@ public final class BatteryChargeController: ObservableObject {
     public func stop() {
         guard isStarted else { return }
         isStarted = false
+        lifecycleGeneration &+= 1
 
         pollTimer?.invalidate()
         pollTimer = nil
+        isRefreshingSnapshot = false
+        isBusyWithHelper = false
         helperDrainTask?.cancel()
         helperDrainTask = nil
         pendingHelperCommand = nil
@@ -218,14 +224,60 @@ public final class BatteryChargeController: ObservableObject {
     // MARK: - Public Actions
 
     public func refreshSnapshot() {
-        snapshot = telemetry.readSnapshot()
+        refreshSnapshotAsync(evaluateAfter: false, forceApply: false)
+    }
+
+    private func refreshSnapshotAsync(
+        evaluateAfter: Bool,
+        forceApply: Bool,
+        checkHelperIfNeeded: Bool = false
+    ) {
+        guard !isRefreshingSnapshot else { return }
+        isRefreshingSnapshot = true
+        let gen = lifecycleGeneration
+        let reader = telemetry
+
+        Task { [weak self] in
+            let snap = await Task.detached(priority: .utility) {
+                reader.readSnapshot()
+            }.value
+
+            guard let self else { return }
+            guard self.isStarted, self.lifecycleGeneration == gen else {
+                if self.lifecycleGeneration == gen {
+                    self.isRefreshingSnapshot = false
+                }
+                return
+            }
+            self.isRefreshingSnapshot = false
+            if self.snapshot != snap {
+                self.snapshot = snap
+            }
+
+            if checkHelperIfNeeded && self.helperInstalled && !self.helperRunning {
+                if let resp = await self.helperClient.fetchCapabilities(), resp.ok {
+                    guard self.isStarted, self.lifecycleGeneration == gen else { return }
+                    self.helperRunning = true
+                    self.helperCapabilities = resp.capabilities ?? BatteryHelperCapabilities()
+                    self.evaluateAndApplyControl(forceApply: true)
+                    return
+                }
+            }
+
+            if evaluateAfter, self.isStarted, self.lifecycleGeneration == gen {
+                self.evaluateAndApplyControl(forceApply: forceApply)
+            }
+        }
     }
 
     public func refreshHelperStatusAndEvaluate() {
         helperInstalled = helperClient.isInstalledOnDisk
+        let gen = lifecycleGeneration
         Task { @MainActor [weak self] in
             guard let self else { return }
-            if let resp = await self.helperClient.fetchCapabilities(), resp.ok {
+            let resp = await self.helperClient.fetchCapabilities()
+            guard self.isStarted, self.lifecycleGeneration == gen else { return }
+            if let resp, resp.ok {
                 self.helperRunning = true
                 self.helperCapabilities = resp.capabilities ?? BatteryHelperCapabilities()
             } else {
@@ -258,17 +310,37 @@ public final class BatteryChargeController: ObservableObject {
             return
         }
 
-        refreshSnapshot()
-        guard snapshot.hasBattery else {
-            evaluateAndApplyControl(forceApply: true)
-            return
-        }
+        let gen = lifecycleGeneration
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            // Wait for a fresh snapshot instead of deciding from a stale/not-yet-ready value.
+            let fresh = await self.readSnapshotOffMain()
+            guard self.isStarted, self.lifecycleGeneration == gen else { return }
+            guard ConfigStore.shared.config.battery.chargingControlEnabled else {
+                self.evaluateAndApplyControl(forceApply: true)
+                return
+            }
+            if self.snapshot != fresh {
+                self.snapshot = fresh
+            }
+            guard fresh.hasBattery else {
+                self.evaluateAndApplyControl(forceApply: true)
+                return
+            }
 
-        if !helperRunning && !isBusyWithHelper {
-            installHelper(revertControlOnCancelOrFailure: !nativeMCLSupported, onComplete: onStateChanged)
-        } else {
-            evaluateAndApplyControl(forceApply: true)
+            if !self.helperRunning && !self.isBusyWithHelper {
+                self.installHelper(revertControlOnCancelOrFailure: !self.nativeMCLSupported, onComplete: onStateChanged)
+            } else {
+                self.evaluateAndApplyControl(forceApply: true)
+            }
         }
+    }
+
+    private func readSnapshotOffMain() async -> BatterySnapshot {
+        let reader = telemetry
+        return await Task.detached(priority: .utility) {
+            reader.readSnapshot()
+        }.value
     }
 
     public func installHelper(
@@ -279,16 +351,20 @@ public final class BatteryChargeController: ObservableObject {
         isBusyWithHelper = true
         errorMessage = nil
         feedbackMessage = nil
+        let gen = lifecycleGeneration
 
         Task { @MainActor [weak self] in
             guard let self else { return }
             let result = await self.helperClient.installHelper()
+            guard self.isStarted, self.lifecycleGeneration == gen else { return }
             switch result {
             case .success:
                 // Give LaunchDaemon a moment to bind the socket
                 for _ in 0..<15 {
                     try? await Task.sleep(nanoseconds: 200_000_000)
+                    guard self.isStarted, self.lifecycleGeneration == gen else { return }
                     if let resp = await self.helperClient.fetchCapabilities(), resp.ok {
+                        guard self.isStarted, self.lifecycleGeneration == gen else { return }
                         self.helperInstalled = true
                         self.helperRunning = true
                         self.helperCapabilities = resp.capabilities ?? BatteryHelperCapabilities()
@@ -325,6 +401,7 @@ public final class BatteryChargeController: ObservableObject {
         isBusyWithHelper = true
         errorMessage = nil
         feedbackMessage = nil
+        let gen = lifecycleGeneration
 
         Task { @MainActor [weak self] in
             guard let self else { return }
@@ -335,6 +412,7 @@ public final class BatteryChargeController: ObservableObject {
             }
 
             let result = await self.helperClient.uninstallHelper()
+            guard self.isStarted, self.lifecycleGeneration == gen else { return }
             self.helperInstalled = self.helperClient.isInstalledOnDisk
             self.helperRunning = false
             self.helperCapabilities = BatteryHelperCapabilities()
@@ -355,20 +433,7 @@ public final class BatteryChargeController: ObservableObject {
     // MARK: - Polling & Power Events
 
     private func tick() {
-        refreshSnapshot()
-        // Periodically verify helper connectivity if installed
-        if helperInstalled && !helperRunning {
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                if let resp = await self.helperClient.fetchCapabilities(), resp.ok {
-                    self.helperRunning = true
-                    self.helperCapabilities = resp.capabilities ?? BatteryHelperCapabilities()
-                    self.evaluateAndApplyControl(forceApply: true)
-                }
-            }
-        } else {
-            evaluateAndApplyControl(forceApply: false)
-        }
+        refreshSnapshotAsync(evaluateAfter: true, forceApply: false, checkHelperIfNeeded: true)
     }
 
     private func registerPowerSourceCallback() {
@@ -377,8 +442,7 @@ public final class BatteryChargeController: ObservableObject {
             guard let ctx else { return }
             let controller = Unmanaged<BatteryChargeController>.fromOpaque(ctx).takeUnretainedValue()
             Task { @MainActor in
-                controller.refreshSnapshot()
-                controller.evaluateAndApplyControl(forceApply: false)
+                controller.refreshSnapshotAsync(evaluateAfter: true, forceApply: false)
             }
         }, context).takeRetainedValue()
         CFRunLoopAddSource(CFRunLoopGetMain(), source, .defaultMode)
@@ -395,8 +459,7 @@ public final class BatteryChargeController: ObservableObject {
         let wakeObs = nc.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor in
                 try? await Task.sleep(nanoseconds: 1_000_000_000)
-                self?.refreshSnapshot()
-                self?.evaluateAndApplyControl(forceApply: true)
+                self?.refreshSnapshotAsync(evaluateAfter: true, forceApply: true)
             }
         }
         workspaceObservers = [sleepObs, wakeObs]
@@ -420,6 +483,7 @@ public final class BatteryChargeController: ObservableObject {
     // MARK: - Core Charge Control State Machine
 
     public func evaluateAndApplyControl(forceApply: Bool) {
+        guard isStarted else { return }
         let cfg = ConfigStore.shared.config.battery
         let snap = snapshot
 

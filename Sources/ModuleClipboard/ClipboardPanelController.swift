@@ -7,6 +7,7 @@ import SwiftUI
 private final class ClipboardFloatingPanel: NSPanel {
     var onKeyDown: ((NSEvent) -> Bool)?
     var onScrollWheel: ((NSEvent) -> Bool)?
+    var onRightClick: ((NSEvent) -> Bool)?
 
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
@@ -17,6 +18,11 @@ private final class ClipboardFloatingPanel: NSPanel {
         }
         if event.type == .scrollWheel, onScrollWheel?(event) == true {
             return
+        }
+        if event.type == .rightMouseDown || (event.type == .leftMouseDown && event.modifierFlags.contains(.control)) {
+            if onRightClick?(event) == true {
+                return
+            }
         }
         super.sendEvent(event)
     }
@@ -117,6 +123,9 @@ public final class ClipboardPanelController: NSObject, NSMenuDelegate {
         p.onScrollWheel = { [weak self] event in
             self?.handleScrollWheel(event) ?? false
         }
+        p.onRightClick = { [weak self] event in
+            self?.handlePanelRightClick(event) ?? false
+        }
 
         visualEffectView.material = .hudWindow
         visualEffectView.blendingMode = .behindWindow
@@ -188,12 +197,13 @@ public final class ClipboardPanelController: NSObject, NSMenuDelegate {
             self.panel?.makeFirstResponder(nil)
         }
 
-        let duration: TimeInterval = (cfg.displayStyle == .edgeDock) ? 0.18 : 0.14
+        let duration: TimeInterval = (cfg.displayStyle == .edgeDock) ? 0.16 : 0.13
         NSAnimationContext.runAnimationGroup { ctx in
-            ctx.duration = reduceMotion ? 0.11 : duration
+            ctx.duration = reduceMotion ? 0.10 : duration
             ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.2, 0.9, 0.25, 1.0)
             if startOrigin != targetFrame.origin {
-                panel.animator().setFrame(targetFrame, display: true)
+                // display: false translates the pre-laid-out backing store without redrawing views every frame
+                panel.animator().setFrame(targetFrame, display: false)
             }
             panel.animator().alphaValue = 1.0
         }
@@ -225,7 +235,7 @@ public final class ClipboardPanelController: NSObject, NSMenuDelegate {
             NSAnimationContext.runAnimationGroup({ ctx in
                 ctx.duration = 0.13
                 ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.4, 0.0, 1.0, 1.0)
-                panel.animator().setFrame(endFrame, display: true)
+                panel.animator().setFrame(endFrame, display: false)
                 panel.animator().alphaValue = 0.0
             }, completionHandler: { [weak self] in
                 Task { @MainActor [weak self] in
@@ -443,6 +453,31 @@ public final class ClipboardPanelController: NSObject, NSMenuDelegate {
         )
         cg.setDoubleValueField(.scrollWheelEventFixedPtDeltaAxis1, value: 0)
         return NSEvent(cgEvent: cg)
+    }
+
+    // MARK: - Single-Point Panel Right-Click (Replaces Per-Card NSViewRepresentable Overlays)
+
+    private func handlePanelRightClick(_ event: NSEvent) -> Bool {
+        guard viewModel.previewItem == nil,
+              let contentView = panel?.contentView,
+              let hostingView
+        else { return false }
+        // Only intercept right-clicks that actually land on a clipboard card/row.
+        // Resolve the exact item from SwiftUI-reported frames rather than hover/selection,
+        // so search field, top bar, pinboard tabs, scrollbar and empty space keep native behavior.
+        let hostingPoint = hostingView.convert(event.locationInWindow, from: nil)
+        let panelPoint = hostingView.isFlipped
+            ? hostingPoint
+            : NSPoint(x: hostingPoint.x, y: hostingView.bounds.height - hostingPoint.y)
+        guard let targetItem = viewModel.item(atPanelPoint: panelPoint, in: viewModel.filteredItems) else {
+            return false
+        }
+        if let idx = viewModel.filteredItems.firstIndex(where: { $0.id == targetItem.id }) {
+            viewModel.selectIndex(idx)
+        }
+        let localPoint = contentView.convert(event.locationInWindow, from: nil)
+        showContextMenu(for: targetItem, in: contentView, at: localPoint)
+        return true
     }
 
     // MARK: - Keyboard Navigation

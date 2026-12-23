@@ -1,6 +1,7 @@
 import AppKit
 import CoreImage
 import Foundation
+import ImageIO
 @preconcurrency import MacSaberShared
 
 public struct LaunchpadBackgroundRender: Equatable {
@@ -24,15 +25,35 @@ public struct LaunchpadBackgroundRender: Equatable {
 public final class LaunchpadWallpaperProvider: @unchecked Sendable {
     public static let shared = LaunchpadWallpaperProvider()
 
+    private struct FileIdentity: Hashable {
+        let modTime: TimeInterval
+        let size: Int64
+        let inode: UInt64
+    }
+
     private struct CacheKey: Hashable {
         let path: String
-        let modTime: TimeInterval
+        let identity: FileIdentity
         let blurBucket: Int
         let aspectBucket: Int
     }
 
+    private struct FastCacheKey: Hashable {
+        let sourcePath: String
+        let blurBucket: Int
+        let aspectBucket: Int
+    }
+
+    private struct FastCacheEntry {
+        let image: NSImage
+        let luminance: Double
+        let filePath: String
+        let identity: FileIdentity
+    }
+
     private let lock = NSLock()
     private var cache: [CacheKey: (NSImage, Double)] = [:]
+    private var fastCache: [FastCacheKey: FastCacheEntry] = [:]
     private let ciContext = CIContext(options: [.useSoftwareRenderer: false])
     private let renderQueue = DispatchQueue(label: "com.ming.sabeeer.launchpad.wallpaper", qos: .userInitiated)
 
@@ -75,14 +96,20 @@ public final class LaunchpadWallpaperProvider: @unchecked Sendable {
             )
         case .customImage:
             guard !config.customBackgroundImagePath.isEmpty,
-                  let url = resolveImageFileURL(from: URL(fileURLWithPath: config.customBackgroundImagePath)),
-                  let (img, lum) = lookupCache(url: url, blurLevel: config.blurLevel, targetSize: screen.frame.size)
+                  let (img, lum) = lookupFastCache(
+                      sourcePath: config.customBackgroundImagePath,
+                      blurLevel: config.blurLevel,
+                      targetSize: screen.frame.size
+                  )
             else { return nil }
             return LaunchpadBackgroundRender(image: img, solidColor: nil, useVisualEffect: false, luminance: lum, scrimOpacity: 0.18)
         case .systemWallpaper:
             guard let desktopURL = NSWorkspace.shared.desktopImageURL(for: screen),
-                  let url = resolveImageFileURL(from: desktopURL),
-                  let (img, lum) = lookupCache(url: url, blurLevel: config.blurLevel, targetSize: screen.frame.size)
+                  let (img, lum) = lookupFastCache(
+                      sourcePath: desktopURL.path,
+                      blurLevel: config.blurLevel,
+                      targetSize: screen.frame.size
+                  )
             else { return nil }
             return LaunchpadBackgroundRender(image: img, solidColor: nil, useVisualEffect: false, luminance: lum, scrimOpacity: 0.22)
         }
@@ -120,6 +147,7 @@ public final class LaunchpadWallpaperProvider: @unchecked Sendable {
     public func clearCache() {
         lock.lock()
         cache.removeAll()
+        fastCache.removeAll()
         lock.unlock()
     }
 
@@ -152,7 +180,12 @@ public final class LaunchpadWallpaperProvider: @unchecked Sendable {
         case .customImage:
             if !config.customBackgroundImagePath.isEmpty,
                let url = resolveImageFileURL(from: URL(fileURLWithPath: config.customBackgroundImagePath)),
-               let (img, lum) = loadAndBlurImage(at: url, blurLevel: config.blurLevel, targetSize: targetSize) {
+               let (img, lum) = loadAndBlurImage(
+                   at: url,
+                   sourcePath: config.customBackgroundImagePath,
+                   blurLevel: config.blurLevel,
+                   targetSize: targetSize
+               ) {
                 return LaunchpadBackgroundRender(
                     image: img,
                     solidColor: nil,
@@ -166,7 +199,12 @@ public final class LaunchpadWallpaperProvider: @unchecked Sendable {
         case .systemWallpaper:
             if let desktopURL,
                let fileURL = resolveImageFileURL(from: desktopURL),
-               let (img, lum) = loadAndBlurImage(at: fileURL, blurLevel: config.blurLevel, targetSize: targetSize) {
+               let (img, lum) = loadAndBlurImage(
+                   at: fileURL,
+                   sourcePath: desktopURL.path,
+                   blurLevel: config.blurLevel,
+                   targetSize: targetSize
+               ) {
                 return LaunchpadBackgroundRender(
                     image: img,
                     solidColor: nil,
@@ -203,35 +241,95 @@ public final class LaunchpadWallpaperProvider: @unchecked Sendable {
         return children.first { allowedExts.contains($0.pathExtension.lowercased()) }
     }
 
-    private func makeCacheKey(url: URL, blurLevel: Double, targetSize: CGSize) -> CacheKey {
-        let attrs = try? FileManager.default.attributesOfItem(atPath: url.path)
-        let modTime = (attrs?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+    private func fileIdentity(for url: URL) -> FileIdentity? {
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path) else { return nil }
+        let modTime = (attrs[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+        let size = (attrs[.size] as? NSNumber)?.int64Value ?? 0
+        let inode = (attrs[.systemFileNumber] as? NSNumber)?.uint64Value ?? 0
+        return FileIdentity(modTime: modTime, size: size, inode: inode)
+    }
+
+    private func makeCacheKey(url: URL, identity: FileIdentity, blurLevel: Double, targetSize: CGSize) -> CacheKey {
         let blurBucket = Int((min(max(blurLevel, 0), 1) * 20).rounded())
         let aspect = targetSize.height > 0 ? targetSize.width / targetSize.height : 1.6
         let aspectBucket = Int((aspect * 20).rounded())
-        return CacheKey(path: url.path, modTime: modTime, blurBucket: blurBucket, aspectBucket: aspectBucket)
+        return CacheKey(path: url.path, identity: identity, blurBucket: blurBucket, aspectBucket: aspectBucket)
     }
 
-    private func lookupCache(url: URL, blurLevel: Double, targetSize: CGSize) -> (NSImage, Double)? {
-        let key = makeCacheKey(url: url, blurLevel: blurLevel, targetSize: targetSize)
+    private func makeFastCacheKey(
+        sourcePath: String,
+        blurLevel: Double,
+        targetSize: CGSize
+    ) -> FastCacheKey {
+        let blurBucket = Int((min(max(blurLevel, 0), 1) * 20).rounded())
+        let aspect = targetSize.height > 0 ? targetSize.width / targetSize.height : 1.6
+        let aspectBucket = Int((aspect * 20).rounded())
+        return FastCacheKey(sourcePath: sourcePath, blurBucket: blurBucket, aspectBucket: aspectBucket)
+    }
+
+    private func lookupFastCache(sourcePath: String, blurLevel: Double, targetSize: CGSize) -> (NSImage, Double)? {
+        let key = makeFastCacheKey(sourcePath: sourcePath, blurLevel: blurLevel, targetSize: targetSize)
         lock.lock()
-        let val = cache[key]
+        let entry = fastCache[key]
         lock.unlock()
-        return val
+        guard let entry else { return nil }
+        // Verify the cached file identity cheaply (stat) so overwritten files at the same path invalidate.
+        guard let currentIdentity = fileIdentity(for: URL(fileURLWithPath: entry.filePath)),
+              currentIdentity == entry.identity
+        else {
+            lock.lock()
+            fastCache.removeValue(forKey: key)
+            lock.unlock()
+            return nil
+        }
+        return (entry.image, entry.luminance)
     }
 
-    private func loadAndBlurImage(at url: URL, blurLevel: Double, targetSize: CGSize) -> (NSImage, Double)? {
-        let key = makeCacheKey(url: url, blurLevel: blurLevel, targetSize: targetSize)
+    private func loadAndBlurImage(at url: URL, sourcePath: String, blurLevel: Double, targetSize: CGSize) -> (NSImage, Double)? {
+        let identity = fileIdentity(for: url) ?? FileIdentity(modTime: 0, size: 0, inode: 0)
+        let key = makeCacheKey(url: url, identity: identity, blurLevel: blurLevel, targetSize: targetSize)
+        let fastKey = makeFastCacheKey(
+            sourcePath: sourcePath,
+            blurLevel: blurLevel,
+            targetSize: targetSize
+        )
         lock.lock()
         if let cached = cache[key] {
+            fastCache[fastKey] = FastCacheEntry(
+                image: cached.0,
+                luminance: cached.1,
+                filePath: url.path,
+                identity: identity
+            )
             lock.unlock()
             return cached
         }
         lock.unlock()
 
-        guard let sourceImage = NSImage(contentsOf: url),
-              let cgSource = sourceImage.cgImage(forProposedRect: nil, context: nil, hints: nil)
-        else {
+        let clampedBlur = min(max(blurLevel, 0.0), 1.0)
+        // Decode directly to a downsampled bitmap via ImageIO so 5K/6K HEIC wallpapers don't allocate huge buffers
+        let decodeMaxDim: Int = clampedBlur > 0.25 ? 1152 : 1680
+        let cgSource: CGImage
+        let sourceOpts: [CFString: Any] = [kCGImageSourceShouldCache: false]
+        if let imageSource = CGImageSourceCreateWithURL(url as CFURL, sourceOpts as CFDictionary) {
+            let thumbOpts: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceShouldCacheImmediately: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: decodeMaxDim,
+            ]
+            if let thumb = CGImageSourceCreateThumbnailAtIndex(imageSource, 0, thumbOpts as CFDictionary) {
+                cgSource = thumb
+            } else if let fallbackImage = NSImage(contentsOf: url),
+                      let fallbackCG = fallbackImage.cgImage(forProposedRect: nil, context: nil, hints: nil) {
+                cgSource = fallbackCG
+            } else {
+                return nil
+            }
+        } else if let fallbackImage = NSImage(contentsOf: url),
+                  let fallbackCG = fallbackImage.cgImage(forProposedRect: nil, context: nil, hints: nil) {
+            cgSource = fallbackCG
+        } else {
             return nil
         }
 
@@ -254,7 +352,6 @@ public final class LaunchpadWallpaperProvider: @unchecked Sendable {
         var ciImage = CIImage(cgImage: cgSource).cropped(to: cropRect)
         ciImage = ciImage.transformed(by: CGAffineTransform(translationX: -cropRect.origin.x, y: -cropRect.origin.y))
 
-        let clampedBlur = min(max(blurLevel, 0.0), 1.0)
         // Downscale more aggressively when blurred (visually identical, 3x faster & lighter on GPU)
         let maxDim: CGFloat = clampedBlur > 0.25 ? 960 : 1440
         let scale = min(1.0, maxDim / max(cropRect.width, cropRect.height))
@@ -286,7 +383,16 @@ public final class LaunchpadWallpaperProvider: @unchecked Sendable {
         if cache.count > 10 {
             cache.removeAll()
         }
+        if fastCache.count > 10 {
+            fastCache.removeAll()
+        }
         cache[key] = (resultNSImage, lum)
+        fastCache[fastKey] = FastCacheEntry(
+            image: resultNSImage,
+            luminance: lum,
+            filePath: url.path,
+            identity: identity
+        )
         lock.unlock()
         return (resultNSImage, lum)
     }

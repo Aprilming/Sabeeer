@@ -5,6 +5,58 @@ import Foundation
 import MacSaberShared
 
 public enum MenuBarWindowService {
+    /// Dedicated serial background queue for CGWindowList / AX IPC / snapshot scans so the main thread never blocks.
+    private static let scanQueue = DispatchQueue(
+        label: "com.ming.sabeeer.menubar.scan",
+        qos: .userInitiated
+    )
+
+    /// AX IPC timeout for background scans (seconds) so an unresponsive app never freezes menu bar scanning.
+    private static let axScanTimeoutSeconds: Float = 0.5
+    /// Slightly more generous timeout for user-initiated AX press actions so slow/Electron apps don't drop clicks.
+    private static let axPressTimeoutSeconds: Float = 1.0
+
+    private final class ScanCancellationFlag: @unchecked Sendable {
+        private let lock = NSLock()
+        private var cancelled = false
+
+        func cancel() {
+            lock.lock()
+            cancelled = true
+            lock.unlock()
+        }
+
+        var isCancelled: Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return cancelled
+        }
+    }
+
+    /// Immutable snapshot of a running application gathered on the main thread so background
+    /// scans never touch NSWorkspace/NSImage AppKit APIs off-main.
+    private struct RunningAppSnapshot: @unchecked Sendable {
+        let pid: pid_t
+        let bundleIdentifier: String?
+        let localizedName: String
+        let icon: NSImage?
+    }
+
+    private struct BadgeIconSet: @unchecked Sendable {
+        let icons: [String: NSImage]
+        let fallback: NSImage
+    }
+
+    private struct ScanContext: @unchecked Sendable {
+        let appsByPID: [pid_t: RunningAppSnapshot]
+        let apps: [RunningAppSnapshot]
+        let badgeIcons: [String: NSImage]
+        let fallbackBadgeIcon: NSImage
+    }
+
+    @MainActor private static var cachedAppIcons: [String: NSImage] = [:]
+    @MainActor private static var cachedBadgeIcons: BadgeIconSet?
+
     public static var isAccessibilityTrusted: Bool {
         AXIsProcessTrusted()
     }
@@ -38,6 +90,7 @@ public enum MenuBarWindowService {
 
     /// Returns the rightmost X coordinate (in Quartz screen coordinates) of the frontmost app's
     /// left-side menu bar items, plus MacBook notch right edge if present.
+    @MainActor
     public static func menuBarLeftBoundaryX() -> CGFloat {
         var leftBoundary: CGFloat = 120
 
@@ -50,6 +103,7 @@ public enum MenuBarWindowService {
 
         if isAccessibilityTrusted, let front = NSWorkspace.shared.frontmostApplication {
             let axApp = AXUIElementCreateApplication(front.processIdentifier)
+            AXUIElementSetMessagingTimeout(axApp, axScanTimeoutSeconds)
             var mbRef: CFTypeRef?
             if AXUIElementCopyAttributeValue(axApp, kAXMenuBarAttribute as CFString, &mbRef) == .success,
                let mb = mbRef {
@@ -92,6 +146,7 @@ public enum MenuBarWindowService {
 
     /// Returns the leftmost X coordinate (in Quartz screen coordinates) of fixed right-edge
     /// system menu bar items (Clock, Control Center, Siri, etc.), falling back near screen right edge.
+    @MainActor
     public static func fixedRightSystemBoundaryX(excludingWindowNumbers: Set<CGWindowID> = []) -> CGFloat {
         let screenWidth = NSScreen.screens.first?.frame.width ?? NSScreen.main?.frame.width ?? 1440
         let items = scanMenuBarItems(
@@ -120,22 +175,149 @@ public enum MenuBarWindowService {
         )
     }
 
+    /// Off-main-thread async wrapper for `scanMenuBarItems` so CGWindowList, AX IPC,
+    /// and optional `CGWindowListCreateImage` snapshots never block `@MainActor`.
+    /// Running-app metadata and icons are gathered on the main thread before dispatching to the scan queue.
+    @MainActor
+    public static func scanMenuBarItemsAsync(
+        excludingWindowNumbers: Set<CGWindowID>,
+        excludingFrames: [CGRect] = [],
+        captureSnapshots: Bool = true,
+        screenWidth: CGFloat? = nil
+    ) async -> [MenuBarStatusItemInfo] {
+        let context = makeScanContext()
+        let cancelFlag = ScanCancellationFlag()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                scanQueue.async {
+                    let items = scanMenuBarItemsWithContext(
+                        excludingWindowNumbers: excludingWindowNumbers,
+                        excludingFrames: excludingFrames,
+                        captureSnapshots: captureSnapshots,
+                        screenWidth: screenWidth,
+                        context: context,
+                        isCancelled: { cancelFlag.isCancelled }
+                    )
+                    continuation.resume(returning: items)
+                }
+            }
+        } onCancel: {
+            cancelFlag.cancel()
+        }
+    }
+
     /// Scans all macOS status bar windows (`kCGStatusWindowLevel`), falling back to
     /// Accessibility (`kAXExtrasMenuBarAttribute`) on macOS versions where CGWindowList
     /// no longer exposes status bar item windows.
+    @MainActor
     public static func scanMenuBarItems(
         excludingWindowNumbers: Set<CGWindowID>,
         excludingFrames: [CGRect] = [],
-        captureSnapshots: Bool = true
+        captureSnapshots: Bool = true,
+        screenWidth: CGFloat? = nil
     ) -> [MenuBarStatusItemInfo] {
+        scanMenuBarItemsWithContext(
+            excludingWindowNumbers: excludingWindowNumbers,
+            excludingFrames: excludingFrames,
+            captureSnapshots: captureSnapshots,
+            screenWidth: screenWidth,
+            context: makeScanContext(),
+            isCancelled: { false }
+        )
+    }
+
+    @MainActor
+    private static func makeScanContext() -> ScanContext {
+        let badgeSet: BadgeIconSet
+        if let cached = cachedBadgeIcons {
+            badgeSet = cached
+        } else {
+            let built = makeBadgeIconSet()
+            cachedBadgeIcons = built
+            badgeSet = built
+        }
+
+        var appsByPID: [pid_t: RunningAppSnapshot] = [:]
+        var apps: [RunningAppSnapshot] = []
+        for app in NSWorkspace.shared.runningApplications {
+            let pid = app.processIdentifier
+            let bundleID = app.bundleIdentifier
+            let cacheKey = bundleID ?? "pid:\(pid)"
+            var icon = cachedAppIcons[cacheKey]
+            // Only regular/accessory apps can own visible menu bar status items; skip expensive icon
+            // lookups for background agents (.prohibited).
+            if icon == nil, app.activationPolicy != .prohibited {
+                icon = app.icon
+                if let icon {
+                    cachedAppIcons[cacheKey] = icon
+                }
+            }
+            let snapshot = RunningAppSnapshot(
+                pid: pid,
+                bundleIdentifier: bundleID,
+                localizedName: app.localizedName ?? "",
+                icon: icon
+            )
+            apps.append(snapshot)
+            appsByPID[pid] = snapshot
+        }
+        if cachedAppIcons.count > 300 {
+            cachedAppIcons.removeAll()
+        }
+        return ScanContext(
+            appsByPID: appsByPID,
+            apps: apps,
+            badgeIcons: badgeSet.icons,
+            fallbackBadgeIcon: badgeSet.fallback
+        )
+    }
+
+    @MainActor
+    private static func makeBadgeIconSet() -> BadgeIconSet {
+        let specs: [(key: String, symbol: String, background: NSColor)] = [
+            ("wifi", "wifi", .systemBlue),
+            ("bluetooth", "wave.3.right", .systemBlue),
+            ("battery", "battery.100.bolt", .systemGreen),
+            ("sound", "speaker.wave.2.fill", .systemPink),
+            ("focus", "moon.fill", .systemIndigo),
+            ("nowplaying", "play.fill", .systemRed),
+            ("screenmirroring", "rectangle.on.rectangle", .systemBlue),
+            ("globe", "globe", .systemBlue),
+            ("app", "app.fill", .systemGray),
+        ]
+        var icons: [String: NSImage] = [:]
+        for spec in specs {
+            icons[spec.key] = makeBadgeIcon(symbol: spec.symbol, background: spec.background)
+        }
+        let fallback = icons["app"] ?? makeBadgeIcon(symbol: "app.fill", background: .systemGray)
+        return BadgeIconSet(icons: icons, fallback: fallback)
+    }
+
+    private static func scanMenuBarItemsWithContext(
+        excludingWindowNumbers: Set<CGWindowID>,
+        excludingFrames: [CGRect],
+        captureSnapshots: Bool,
+        screenWidth: CGFloat?,
+        context: ScanContext,
+        isCancelled: () -> Bool
+    ) -> [MenuBarStatusItemInfo] {
+        if isCancelled() { return [] }
         let cgResults = scanMenuBarItemsViaCGWindowList(
             excludingWindowNumbers: excludingWindowNumbers,
-            captureSnapshots: captureSnapshots
+            captureSnapshots: captureSnapshots,
+            screenWidth: screenWidth,
+            context: context,
+            isCancelled: isCancelled
         )
         if !cgResults.isEmpty {
             return cgResults
         }
-        return scanMenuBarItemsViaAccessibility(excludingFrames: excludingFrames)
+        if isCancelled() { return [] }
+        return scanMenuBarItemsViaAccessibility(
+            excludingFrames: excludingFrames,
+            context: context,
+            isCancelled: isCancelled
+        )
     }
 
     private struct AXExtraMetadata {
@@ -154,17 +336,22 @@ public enum MenuBarWindowService {
     /// Queries Accessibility metadata only for fast system menu bar hosts (`ControlCenter`,
     /// `SystemUIServer`) so we can accurately identify Clock / Control Center / Siri / Wi-Fi
     /// and filter disabled ControlCenter ghost windows even when Screen Recording isn't granted.
-    private static func systemAXExtrasByPID() -> [pid_t: [AXExtraMetadata]] {
+    private static func systemAXExtrasByPID(
+        context: ScanContext,
+        isCancelled: () -> Bool
+    ) -> [pid_t: [AXExtraMetadata]] {
         guard isAccessibilityTrusted else { return [:] }
         let targetBundleIDs: Set<String> = [
             "com.apple.controlcenter",
             "com.apple.systemuiserver"
         ]
         var map: [pid_t: [AXExtraMetadata]] = [:]
-        for app in NSWorkspace.shared.runningApplications {
+        for app in context.apps {
+            if isCancelled() { return map }
             guard let bid = app.bundleIdentifier, targetBundleIDs.contains(bid) else { continue }
-            let pid = app.processIdentifier
+            let pid = app.pid
             let axApp = AXUIElementCreateApplication(pid)
+            AXUIElementSetMessagingTimeout(axApp, axScanTimeoutSeconds)
             var extrasRef: CFTypeRef?
             guard AXUIElementCopyAttributeValue(axApp, kAXExtrasMenuBarAttribute as CFString, &extrasRef) == .success,
                   let extras = extrasRef
@@ -175,6 +362,7 @@ public enum MenuBarWindowService {
             else { continue }
             var entries: [AXExtraMetadata] = []
             for child in children {
+                if isCancelled() { return map }
                 let frame = axFrame(of: child)
                 guard frame.width >= 4, frame.width <= 320, frame.height >= 10, frame.height <= 48 else { continue }
                 entries.append(AXExtraMetadata(
@@ -193,7 +381,10 @@ public enum MenuBarWindowService {
 
     private static func scanMenuBarItemsViaCGWindowList(
         excludingWindowNumbers: Set<CGWindowID>,
-        captureSnapshots: Bool
+        captureSnapshots: Bool,
+        screenWidth: CGFloat? = nil,
+        context: ScanContext,
+        isCancelled: () -> Bool
     ) -> [MenuBarStatusItemInfo] {
         let statusLevel = Int(CGWindowLevelForKey(.statusWindow))
 
@@ -202,13 +393,16 @@ public enum MenuBarWindowService {
         }
 
         let onScreenIDs = onScreenWindowIDs()
-        let systemAXMap = systemAXExtrasByPID()
-        let screenWidth = NSScreen.screens.first?.frame.width ?? NSScreen.main?.frame.width ?? 1440
+        let systemAXMap = systemAXExtrasByPID(context: context, isCancelled: isCancelled)
+        let resolvedScreenWidth = screenWidth
+            ?? (Thread.isMainThread ? (NSScreen.screens.first?.frame.width ?? NSScreen.main?.frame.width) : nil)
+            ?? 1440
 
         let canCapture = captureSnapshots && isScreenRecordingGranted
         var results: [MenuBarStatusItemInfo] = []
 
         for dict in allList {
+            if isCancelled() { return [] }
             guard let layer = dict[kCGWindowLayer as String] as? Int, layer == statusLevel else {
                 continue
             }
@@ -235,7 +429,7 @@ public enum MenuBarWindowService {
             if ownerName == "Window Server" || ownerName == "WindowServer" { continue }
             if ownerName.isEmpty && windowName.isEmpty { continue }
 
-            let app = NSRunningApplication(processIdentifier: ownerPID)
+            let app = context.appsByPID[ownerPID]
             let bundleID = app?.bundleIdentifier
             let isOnScreen = onScreenIDs.contains(windowNum) && bounds.maxX > 0
 
@@ -267,7 +461,7 @@ public enum MenuBarWindowService {
             // Check if this is a system-fixed (non-movable) status item
             var isSystemFixed = isFixedSystemItem(bundleID: bundleID, ownerName: ownerName, windowName: windowName)
             // Fallback when AX & Screen Recording are both unavailable: Clock sits flush at the right edge
-            if !isSystemFixed, bundleID == "com.apple.controlcenter", isOnScreen, bounds.maxX >= screenWidth - 6 {
+            if !isSystemFixed, bundleID == "com.apple.controlcenter", isOnScreen, bounds.maxX >= resolvedScreenWidth - 6 {
                 isSystemFixed = true
             }
 
@@ -275,17 +469,18 @@ public enum MenuBarWindowService {
                 bundleID: bundleID,
                 ownerName: ownerName,
                 windowName: windowName,
-                app: app
+                localizedName: app?.localizedName
             )
             let icon = resolveIcon(
                 bundleID: bundleID,
                 ownerName: ownerName,
                 windowName: windowName,
-                app: app
+                appIcon: app?.icon,
+                context: context
             )
 
             var snapshot: NSImage?
-            if canCapture && isOnScreen {
+            if canCapture && isOnScreen && !isCancelled() {
                 snapshot = captureWindowSnapshot(windowID: windowNum)
             }
 
@@ -320,16 +515,20 @@ public enum MenuBarWindowService {
     }
 
     private static func scanMenuBarItemsViaAccessibility(
-        excludingFrames: [CGRect]
+        excludingFrames: [CGRect],
+        context: ScanContext,
+        isCancelled: () -> Bool
     ) -> [MenuBarStatusItemInfo] {
         guard isAccessibilityTrusted else { return [] }
 
         let ownPID = ProcessInfo.processInfo.processIdentifier
         var results: [MenuBarStatusItemInfo] = []
 
-        for app in NSWorkspace.shared.runningApplications {
-            let pid = app.processIdentifier
+        for app in context.apps {
+            if isCancelled() { return [] }
+            let pid = app.pid
             let axApp = AXUIElementCreateApplication(pid)
+            AXUIElementSetMessagingTimeout(axApp, axScanTimeoutSeconds)
             var extrasRef: CFTypeRef?
             guard AXUIElementCopyAttributeValue(axApp, kAXExtrasMenuBarAttribute as CFString, &extrasRef) == .success,
                   let extras = extrasRef
@@ -341,12 +540,13 @@ public enum MenuBarWindowService {
                   !children.isEmpty
             else { continue }
 
-            let ownerName = app.localizedName ?? ""
+            let ownerName = app.localizedName
             let bundleID = app.bundleIdentifier
 
             // 按屏幕 X 排序，保证同一 App 多个状态项的序号稳定
             let orderedChildren = children.sorted { axFrame(of: $0).minX < axFrame(of: $1).minX }
             for child in orderedChildren {
+                if isCancelled() { return [] }
                 let bounds = axFrame(of: child)
                 // Skip spacer windows or tiny invisible 0-4px placeholders
                 guard bounds.width >= 6, bounds.width <= 320,
@@ -384,13 +584,14 @@ public enum MenuBarWindowService {
                     bundleID: bundleID,
                     ownerName: ownerName,
                     windowName: windowName,
-                    app: app
+                    localizedName: app.localizedName
                 )
                 let icon = resolveIcon(
                     bundleID: bundleID,
                     ownerName: ownerName,
                     windowName: windowName,
-                    app: app
+                    appIcon: app.icon,
+                    context: context
                 )
 
                 let isOnScreen = bounds.minY >= -5 && bounds.minY <= 60 && bounds.maxX > 0
@@ -456,6 +657,7 @@ public enum MenuBarWindowService {
         }
         guard isAccessibilityTrusted else { return nil }
         let axApp = AXUIElementCreateApplication(item.ownerPID)
+        AXUIElementSetMessagingTimeout(axApp, axScanTimeoutSeconds)
         var extrasRef: CFTypeRef?
         guard AXUIElementCopyAttributeValue(axApp, kAXExtrasMenuBarAttribute as CFString, &extrasRef) == .success,
               let extras = extrasRef
@@ -546,7 +748,7 @@ public enum MenuBarWindowService {
         bundleID: String?,
         ownerName: String,
         windowName: String,
-        app: NSRunningApplication?
+        localizedName: String?
     ) -> String {
         if bundleID == "com.apple.controlcenter" {
             let lower = windowName.lowercased()
@@ -565,7 +767,7 @@ public enum MenuBarWindowService {
         if bundleID == "com.apple.TextInputMenuAgent" || ownerName == "TextInputMenuAgent" {
             return "输入法"
         }
-        if let localized = app?.localizedName, !localized.isEmpty {
+        if let localized = localizedName, !localized.isEmpty {
             return localized
         }
         if !ownerName.isEmpty {
@@ -578,39 +780,40 @@ public enum MenuBarWindowService {
         bundleID: String?,
         ownerName: String,
         windowName: String,
-        app: NSRunningApplication?
+        appIcon: NSImage?,
+        context: ScanContext
     ) -> NSImage {
         if bundleID == "com.apple.controlcenter" {
             let lower = windowName.lowercased()
             if lower.contains("wifi") || lower.contains("wi-fi") || lower.contains("wi‑fi") {
-                return makeBadgeIcon(symbol: "wifi", background: .systemBlue)
+                return context.badgeIcons["wifi"] ?? context.fallbackBadgeIcon
             }
             if lower.contains("bluetooth") || lower.contains("蓝牙") {
-                return makeBadgeIcon(symbol: "wave.3.right", background: .systemBlue)
+                return context.badgeIcons["bluetooth"] ?? context.fallbackBadgeIcon
             }
             if lower.contains("battery") || lower.contains("电池") {
-                return makeBadgeIcon(symbol: "battery.100.bolt", background: .systemGreen)
+                return context.badgeIcons["battery"] ?? context.fallbackBadgeIcon
             }
             if lower.contains("sound") || lower.contains("audio") || lower.contains("声音") {
-                return makeBadgeIcon(symbol: "speaker.wave.2.fill", background: .systemPink)
+                return context.badgeIcons["sound"] ?? context.fallbackBadgeIcon
             }
             if lower.contains("focus") || lower.contains("专注") {
-                return makeBadgeIcon(symbol: "moon.fill", background: .systemIndigo)
+                return context.badgeIcons["focus"] ?? context.fallbackBadgeIcon
             }
             if lower.contains("nowplaying") || lower.contains("播放") {
-                return makeBadgeIcon(symbol: "play.fill", background: .systemRed)
+                return context.badgeIcons["nowplaying"] ?? context.fallbackBadgeIcon
             }
             if lower.contains("screenmirroring") || lower.contains("镜像") {
-                return makeBadgeIcon(symbol: "rectangle.on.rectangle", background: .systemBlue)
+                return context.badgeIcons["screenmirroring"] ?? context.fallbackBadgeIcon
             }
         }
         if bundleID == "com.apple.TextInputMenuAgent" || ownerName == "TextInputMenuAgent" {
-            return makeBadgeIcon(symbol: "globe", background: .systemBlue)
+            return context.badgeIcons["globe"] ?? context.fallbackBadgeIcon
         }
-        if let icon = app?.icon {
+        if let icon = appIcon {
             return icon
         }
-        return makeBadgeIcon(symbol: "app.fill", background: .systemGray)
+        return context.fallbackBadgeIcon
     }
 
     private static func makeBadgeIcon(symbol: String, background: NSColor) -> NSImage {
@@ -690,6 +893,7 @@ public enum MenuBarWindowService {
     public static func performAXPress(for item: MenuBarStatusItemInfo, rightClick: Bool) -> Bool {
         guard isAccessibilityTrusted else { return false }
         let axApp = AXUIElementCreateApplication(item.ownerPID)
+        AXUIElementSetMessagingTimeout(axApp, axPressTimeoutSeconds)
         var extrasRef: CFTypeRef?
         guard AXUIElementCopyAttributeValue(axApp, kAXExtrasMenuBarAttribute as CFString, &extrasRef) == .success,
               let extras = extrasRef
