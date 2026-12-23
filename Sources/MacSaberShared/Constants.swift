@@ -65,4 +65,24 @@ public enum MacSaberConstants {
     public static var launchpadWeatherCacheFileURL: URL {
         launchpadDirectory.appendingPathComponent("weather_cache.json")
     }
+
+    public static var launchpadAgyQuotaCacheFileURL: URL {
+        launchpadDirectory.appendingPathComponent("agy_quota_cache.json")
+    }
+
+    public static var launchpadCodexQuotaCacheFileURL: URL {
+        launchpadDirectory.appendingPathComponent("codex_quota_cache.json")
+    }
+
+    public static var launchpadClaudeQuotaCacheFileURL: URL {
+        launchpadDirectory.appendingPathComponent("claude_quota_cache.json")
+    }
+
+    public static var aiQuotaDirectory: URL {
+        appSupportDirectory.appendingPathComponent("AIQuota", isDirectory: true)
+    }
+
+    public static var aiQuotaCacheFileURL: URL {
+        aiQuotaDirectory.appendingPathComponent("quota_cache.json")
+    }
 }

@@ -2,11 +2,13 @@ import AppKit
 import Combine
 import MacSaberCore
 import MacSaberShared
+import ModuleAIQuota
 import ModuleBattery
 import ModuleClipboard
 import ModuleFanControl
 import ModuleLaunchpad
 import ModuleMenuBar
+import ModuleMenuBarCalendar
 import ModuleQuickShelf
 import ModuleScreenshot
 import ModuleSuperRightClick
@@ -75,6 +77,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             },
             onOpenBatterySettings: { [weak self] in
                 self?.openSettingsWindow(selectingModuleID: "battery")
+            }
+        ))
+        registry.register(CalendarModule(
+            onOpenSettings: { [weak self] in
+                self?.openSettingsWindow(selectingModuleID: "menu_bar_calendar")
+            },
+            onMenuChanged: { [weak self] in
+                self?.rebuildMenu()
+            }
+        ))
+        registry.register(AIQuotaModule(
+            onOpenSettings: { [weak self] in
+                self?.openSettingsWindow(selectingModuleID: "ai_quota")
+            },
+            onMenuChanged: { [weak self] in
+                self?.rebuildMenu()
             }
         ))
 

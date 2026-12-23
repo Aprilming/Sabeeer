@@ -1157,6 +1157,64 @@ private struct LaunchpadSettingsTabContent: View {
             }
 
             settingsCard {
+                VStack(alignment: .leading, spacing: 10) {
+                    aiQuotaSettingsSection(
+                        kind: .agyQuota,
+                        title: "Agy 额度查询",
+                        installedSubtitle: "在启动台中显示 Antigravity 账号模型剩余额度与下一次重置时间。",
+                        missingCommandName: "agy",
+                        installHint: "未检测到 agy 命令，请先安装 Antigravity CLI 后再开启。",
+                        isInstalled: widgetStore.agyCLIInstalled,
+                        isCheckingCLI: widgetStore.isCheckingAgyCLI,
+                        refreshInterval: $configStore.config.launchpad.agyQuotaRefreshInterval,
+                        quota: widgetStore.agyQuota,
+                        isLoading: widgetStore.isLoadingAgyQuota,
+                        errorMessage: widgetStore.agyQuotaErrorMessage,
+                        onRecheckCLI: { widgetStore.refreshAllAICLIAvailability(allowLoginShell: true) },
+                        onRefreshNow: { widgetStore.refreshAgyQuota(force: true) }
+                    )
+
+                    Divider()
+
+                    aiQuotaSettingsSection(
+                        kind: .codexQuota,
+                        title: "Codex / ChatGPT 额度查询",
+                        installedSubtitle: "通过 Codex CLI 查询 ChatGPT 订阅共享额度（5 小时 / 每周额度与重置时间）。",
+                        missingCommandName: "codex",
+                        installHint: "未检测到 codex 命令，请先安装 Codex CLI 后再开启。",
+                        isInstalled: widgetStore.codexCLIInstalled,
+                        isCheckingCLI: widgetStore.isCheckingCodexCLI,
+                        refreshInterval: $configStore.config.launchpad.codexQuotaRefreshInterval,
+                        quota: widgetStore.codexQuota,
+                        isLoading: widgetStore.isLoadingCodexQuota,
+                        errorMessage: widgetStore.codexQuotaErrorMessage,
+                        onRecheckCLI: { widgetStore.refreshAllAICLIAvailability(allowLoginShell: true) },
+                        onRefreshNow: { widgetStore.refreshCodexQuota(force: true) }
+                    )
+
+                    Divider()
+
+                    aiQuotaSettingsSection(
+                        kind: .claudeQuota,
+                        title: "Claude Code 额度查询",
+                        installedSubtitle: "查询 Claude Code 订阅账号 5 小时与每周额度及下一次重置时间。",
+                        missingCommandName: "claude",
+                        installHint: "未检测到 claude 命令，请先安装 Claude Code 后再开启。",
+                        isInstalled: widgetStore.claudeCLIInstalled,
+                        isCheckingCLI: widgetStore.isCheckingClaudeCLI,
+                        refreshInterval: $configStore.config.launchpad.claudeQuotaRefreshInterval,
+                        quota: widgetStore.claudeQuota,
+                        isLoading: widgetStore.isLoadingClaudeQuota,
+                        errorMessage: widgetStore.claudeQuotaErrorMessage,
+                        onRecheckCLI: { widgetStore.refreshAllAICLIAvailability(allowLoginShell: true) },
+                        onRefreshNow: { widgetStore.refreshClaudeQuota(force: true) }
+                    )
+                }
+            }
+            .disabled(!cfg.widgetsEnabled)
+            .opacity(cfg.widgetsEnabled ? 1.0 : 0.6)
+
+            settingsCard {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("已启用小组件、顺序与点击动作")
                         .font(.system(size: 13, weight: .semibold))
@@ -1194,6 +1252,17 @@ private struct LaunchpadSettingsTabContent: View {
                                                 .padding(.vertical, 1.5)
                                                 .background(
                                                     Capsule().fill(Color.accentColor.opacity(0.12))
+                                                )
+                                        }
+
+                                        if !widgetStore.isAICLIInstalled(for: kind) {
+                                            Text(missingCLIBadgeText(for: kind))
+                                                .font(.system(size: 10, weight: .medium))
+                                                .foregroundStyle(Color.orange)
+                                                .padding(.horizontal, 6)
+                                                .padding(.vertical, 1.5)
+                                                .background(
+                                                    Capsule().fill(Color.orange.opacity(0.14))
                                                 )
                                         }
                                     }
@@ -1248,12 +1317,33 @@ private struct LaunchpadSettingsTabContent: View {
                                 ))
                                 .labelsHidden()
                                 .toggleStyle(.switch)
+                                .disabled(!widgetStore.isAICLIInstalled(for: kind))
                             }
 
                             HStack(spacing: 8) {
+                                Text("样式")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+
+                                Picker("", selection: Binding(
+                                    get: { cfg.widgetStyle(for: kind) },
+                                    set: { newStyle in
+                                        configStore.config.launchpad.setWidgetStyle(newStyle, for: kind)
+                                    }
+                                )) {
+                                    ForEach(LaunchpadWidgetStyle.allCases) { style in
+                                        Text(style.displayName).tag(style)
+                                    }
+                                }
+                                .labelsHidden()
+                                .pickerStyle(.segmented)
+                                .controlSize(.small)
+                                .frame(width: 96)
+
                                 Text("点击打开")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
+                                    .padding(.leading, 4)
 
                                 LaunchpadWidgetClickActionPicker(
                                     kind: kind,
@@ -1295,6 +1385,125 @@ private struct LaunchpadSettingsTabContent: View {
         }
         .onAppear {
             store.ensureStarted()
+            widgetStore.refreshAllAICLIAvailability(allowLoginShell: false)
+        }
+    }
+
+    @ViewBuilder
+    private func aiQuotaSettingsSection(
+        kind: LaunchpadWidgetKind,
+        title: String,
+        installedSubtitle: String,
+        missingCommandName: String,
+        installHint: String,
+        isInstalled: Bool,
+        isCheckingCLI: Bool,
+        refreshInterval: Binding<LaunchpadAgyQuotaRefreshInterval>,
+        quota: LaunchpadAgyQuotaSnapshot?,
+        isLoading: Bool,
+        errorMessage: String?,
+        onRecheckCLI: @escaping () -> Void,
+        onRefreshNow: @escaping () -> Void
+    ) -> some View {
+        let isEnabled = isInstalled && cfg.enabledWidgets.contains(kind)
+        VStack(alignment: .leading, spacing: 8) {
+            settingsRow(
+                title: title,
+                subtitle: isInstalled ? installedSubtitle : installHint
+            ) {
+                HStack(spacing: 8) {
+                    if !isInstalled {
+                        Button {
+                            onRecheckCLI()
+                        } label: {
+                            if isCheckingCLI {
+                                ProgressView()
+                                    .controlSize(.small)
+                                    .frame(width: 56)
+                            } else {
+                                Text("重新检测")
+                                    .frame(width: 56)
+                            }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(isCheckingCLI)
+                    }
+                    Toggle("", isOn: Binding(
+                        get: { isEnabled },
+                        set: { on in
+                            toggleWidget(kind, enabled: on)
+                        }
+                    ))
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                    .disabled(!cfg.widgetsEnabled || !isInstalled)
+                }
+            }
+
+            if isEnabled {
+                HStack(spacing: 10) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("查询频率")
+                            .font(.system(size: 12.5))
+                        Text("可设为定时自动查询，或设为「仅手动点击」按需刷新。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Picker("", selection: refreshInterval) {
+                        ForEach(LaunchpadAgyQuotaRefreshInterval.allCases) { interval in
+                            Text(interval.displayName).tag(interval)
+                        }
+                    }
+                    .labelsHidden()
+                    .frame(width: 130)
+
+                    Button {
+                        onRefreshNow()
+                    } label: {
+                        if isLoading {
+                            ProgressView()
+                                .controlSize(.small)
+                                .frame(width: 60)
+                        } else {
+                            Text("立即查询")
+                                .frame(width: 60)
+                        }
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(isLoading)
+                }
+
+                if let q = quota {
+                    HStack(spacing: 6) {
+                        Image(systemName: kind.symbolName)
+                            .foregroundStyle(Color.accentColor)
+                        Text("最近查询（\(q.updatedTimeText)）：\(q.summaryText)")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(2)
+                    }
+                }
+                if let err = errorMessage {
+                    Text(quota != nil ? "最近刷新失败：\(err)" : err)
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                } else if quota == nil {
+                    Text("尚未查询，点击「立即查询」或在启动台中点击小组件即可获取当前额度。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+    }
+
+    private func missingCLIBadgeText(for kind: LaunchpadWidgetKind) -> String {
+        switch kind {
+        case .agyQuota: return "未安装 agy"
+        case .codexQuota: return "未安装 codex"
+        case .claudeQuota: return "未安装 claude"
+        default: return "未安装"
         }
     }
 
@@ -1317,6 +1526,10 @@ private struct LaunchpadSettingsTabContent: View {
     }
 
     private func toggleWidget(_ kind: LaunchpadWidgetKind, enabled: Bool) {
+        if enabled && !widgetStore.isAICLIInstalled(for: kind) {
+            showError("\(missingCLIBadgeText(for: kind))，请先安装对应 CLI 后再开启。")
+            return
+        }
         var list = configStore.config.launchpad.enabledWidgets
         if enabled {
             if !list.contains(kind) {
@@ -1328,8 +1541,28 @@ private struct LaunchpadSettingsTabContent: View {
         configStore.config.launchpad.enabledWidgets = list
         if enabled && module.windowController.isVisible {
             widgetStore.refreshLocalMetricsNow()
-            if kind == .weather {
+            switch kind {
+            case .weather:
                 widgetStore.refreshWeatherIfStale()
+            case .agyQuota:
+                widgetStore.refreshAgyQuotaIfStale()
+            case .codexQuota:
+                widgetStore.refreshCodexQuotaIfStale()
+            case .claudeQuota:
+                widgetStore.refreshClaudeQuotaIfStale()
+            default:
+                break
+            }
+        } else if enabled {
+            switch kind {
+            case .agyQuota:
+                widgetStore.refreshAgyQuotaIfStale()
+            case .codexQuota:
+                widgetStore.refreshCodexQuotaIfStale()
+            case .claudeQuota:
+                widgetStore.refreshClaudeQuotaIfStale()
+            default:
+                break
             }
         }
     }

@@ -1075,7 +1075,7 @@ public final class LaunchpadWindowController: NSObject, NSMenuDelegate {
             menu.addItem(runDefault)
         }
 
-        // Preserve convenient built-in actions for Weather & Network even when click action is customized
+        // Preserve convenient built-in actions for Weather, Network & Agy Quota even when click action is customized
         if kind == .weather && clickCfg.mode != .defaultAction {
             let refreshWeather = NSMenuItem(title: "立即刷新天气", action: #selector(handleMenuTriggerWidgetDefault(_:)), keyEquivalent: "")
             refreshWeather.target = self
@@ -1088,11 +1088,35 @@ public final class LaunchpadWindowController: NSObject, NSMenuDelegate {
             copyIP.representedObject = kind
             copyIP.isEnabled = (ip != "--")
             menu.addItem(copyIP)
+        } else if kind == .agyQuota && clickCfg.mode != .defaultAction {
+            let refreshAgy = NSMenuItem(title: "立即刷新 Agy 额度", action: #selector(handleMenuTriggerWidgetDefault(_:)), keyEquivalent: "")
+            refreshAgy.target = self
+            refreshAgy.representedObject = kind
+            menu.addItem(refreshAgy)
+        } else if kind == .codexQuota && clickCfg.mode != .defaultAction {
+            let refreshCodex = NSMenuItem(title: "立即刷新 Codex 额度", action: #selector(handleMenuTriggerWidgetDefault(_:)), keyEquivalent: "")
+            refreshCodex.target = self
+            refreshCodex.representedObject = kind
+            menu.addItem(refreshCodex)
+        } else if kind == .claudeQuota && clickCfg.mode != .defaultAction {
+            let refreshClaude = NSMenuItem(title: "立即刷新 Claude 额度", action: #selector(handleMenuTriggerWidgetDefault(_:)), keyEquivalent: "")
+            refreshClaude.target = self
+            refreshClaude.representedObject = kind
+            menu.addItem(refreshClaude)
         }
 
         if !menu.items.isEmpty {
             menu.addItem(.separator())
         }
+
+        // 1b. Widget card style toggle (Compact Pill vs. iPhone-style Square)
+        let currentStyle = cfg.widgetStyle(for: kind)
+        let nextStyle: LaunchpadWidgetStyle = (currentStyle == .compact) ? .square : .compact
+        let styleTitle = (nextStyle == .square) ? "切换为方块样式" : "切换为长条样式"
+        let toggleStyleItem = NSMenuItem(title: styleTitle, action: #selector(handleMenuSetWidgetStyle(_:)), keyEquivalent: "")
+        toggleStyleItem.target = self
+        toggleStyleItem.representedObject = (kind, nextStyle)
+        menu.addItem(toggleStyleItem)
 
         // 2. Click Action Configuration Submenu
         let actionSubmenu = NSMenu()
@@ -1256,6 +1280,8 @@ public final class LaunchpadWindowController: NSObject, NSMenuDelegate {
             LaunchpadWidgetStore.shared.refreshWeather(force: true)
         case .disk:
             viewModel.onWidgetAction?(.openURL("x-apple.systempreferences:com.apple.settings.Storage"))
+        case .ssdHealth:
+            viewModel.onWidgetAction?(.openApp("/System/Applications/Utilities/Disk Utility.app"))
         case .battery:
             viewModel.onWidgetAction?(.openBatterySettings)
         case .system:
@@ -1265,6 +1291,12 @@ public final class LaunchpadWindowController: NSObject, NSMenuDelegate {
             guard ip != "--" else { return }
             NSPasteboard.general.clearContents()
             NSPasteboard.general.setString(ip, forType: .string)
+        case .agyQuota:
+            LaunchpadWidgetStore.shared.refreshAgyQuota(force: true)
+        case .codexQuota:
+            LaunchpadWidgetStore.shared.refreshCodexQuota(force: true)
+        case .claudeQuota:
+            LaunchpadWidgetStore.shared.refreshClaudeQuota(force: true)
         }
     }
 
@@ -1274,6 +1306,11 @@ public final class LaunchpadWindowController: NSObject, NSMenuDelegate {
         DispatchQueue.main.async { [weak self] in
             self?.pickAppForWidget(kind)
         }
+    }
+
+    @objc private func handleMenuSetWidgetStyle(_ sender: NSMenuItem) {
+        guard let (kind, style) = sender.representedObject as? (LaunchpadWidgetKind, LaunchpadWidgetStyle) else { return }
+        ConfigStore.shared.config.launchpad.setWidgetStyle(style, for: kind)
     }
 
     @objc private func handleMenuSetWidgetClickMode(_ sender: NSMenuItem) {

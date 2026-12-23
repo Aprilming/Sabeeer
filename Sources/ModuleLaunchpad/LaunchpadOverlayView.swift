@@ -39,7 +39,11 @@ public struct LaunchpadGridMetrics: Equatable {
         let searchToGridSpacing: CGFloat = 14
         let hasWidgets = cfg.widgetsEnabled && !cfg.enabledWidgets.isEmpty
         let reservesBarSpace = hasWidgets && cfg.widgetPosition != .floating
-        let widgetBarHeight: CGFloat = reservesBarSpace ? LaunchpadWidgetLayoutEngine.cardHeight + 6 : 0
+        let hasSquareInBar = reservesBarSpace && cfg.enabledWidgets.contains { kind in
+            cfg.widgetStyle(for: kind) == .square && cfg.customWidgetPosition(for: kind) == nil
+        }
+        let barBaseHeight = hasSquareInBar ? LaunchpadWidgetLayoutEngine.squareSize : LaunchpadWidgetLayoutEngine.cardHeight
+        let widgetBarHeight: CGFloat = reservesBarSpace ? barBaseHeight + 6 : 0
         let widgetBarSpacing: CGFloat = reservesBarSpace ? 12 : 0
         let gridToDotsSpacing: CGFloat = 8
         let dotsHeight: CGFloat = 24

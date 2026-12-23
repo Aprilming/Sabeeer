@@ -19,6 +19,8 @@ let package = Package(
         .library(name: "ModuleBattery", targets: ["ModuleBattery"]),
         .library(name: "ModuleFanControl", targets: ["ModuleFanControl"]),
         .library(name: "ModuleLaunchpad", targets: ["ModuleLaunchpad"]),
+        .library(name: "ModuleMenuBarCalendar", targets: ["ModuleMenuBarCalendar"]),
+        .library(name: "ModuleAIQuota", targets: ["ModuleAIQuota"]),
     ],
     targets: [
         .target(
@@ -68,8 +70,18 @@ let package = Package(
         ),
         .target(
             name: "ModuleLaunchpad",
-            dependencies: ["MacSaberShared", "MacSaberCore"],
+            dependencies: ["MacSaberShared", "MacSaberCore", "ModuleAIQuota"],
             path: "Sources/ModuleLaunchpad"
+        ),
+        .target(
+            name: "ModuleMenuBarCalendar",
+            dependencies: ["MacSaberShared", "MacSaberCore"],
+            path: "Sources/ModuleMenuBarCalendar"
+        ),
+        .target(
+            name: "ModuleAIQuota",
+            dependencies: ["MacSaberShared", "MacSaberCore"],
+            path: "Sources/ModuleAIQuota"
         ),
         .executableTarget(
             name: "SabeeerBatteryHelper",
@@ -89,8 +101,15 @@ let package = Package(
                 "ModuleBattery",
                 "ModuleFanControl",
                 "ModuleLaunchpad",
+                "ModuleMenuBarCalendar",
+                "ModuleAIQuota",
             ],
             path: "Sources/MacSaberApp"
+        ),
+        .testTarget(
+            name: "ModuleMenuBarCalendarTests",
+            dependencies: ["ModuleMenuBarCalendar", "MacSaberShared", "MacSaberCore"],
+            path: "Tests/ModuleMenuBarCalendarTests"
         ),
     ]
 )

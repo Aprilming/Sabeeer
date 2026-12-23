@@ -4,8 +4,10 @@ import Darwin
 import Foundation
 import IOKit
 import IOKit.ps
+import IOKit.storage
 import MacSaberCore
 import MacSaberShared
+import ModuleAIQuota
 
 // MARK: - Telemetry Snapshots
 
@@ -48,6 +50,87 @@ public struct LaunchpadDiskSnapshot: Equatable, Sendable {
         }
         return String(format: "%.1f GB", gb)
     }
+}
+
+public struct LaunchpadSSDHealthSnapshot: Equatable, Sendable {
+    public var isAvailable: Bool
+    public var percentageUsed: Int
+    public var availableSparePercent: Int
+    public var temperatureCelsius: Int?
+    public var dataWrittenTB: Double
+    public var dataReadTB: Double
+    public var powerOnHours: UInt64
+    public var powerCycles: UInt64
+
+    public var healthPercent: Int {
+        min(max(100 - percentageUsed, 0), 100)
+    }
+
+    public var healthFraction: Double {
+        Double(healthPercent) / 100.0
+    }
+
+    public var writtenText: String {
+        if dataWrittenTB >= 100 {
+            return String(format: "%.0f TB", dataWrittenTB)
+        }
+        if dataWrittenTB >= 1 {
+            return String(format: "%.1f TB", dataWrittenTB)
+        }
+        return String(format: "%.0f GB", dataWrittenTB * 1000.0)
+    }
+
+    public var readText: String {
+        if dataReadTB >= 100 {
+            return String(format: "%.0f TB", dataReadTB)
+        }
+        if dataReadTB >= 1 {
+            return String(format: "%.1f TB", dataReadTB)
+        }
+        return String(format: "%.0f GB", dataReadTB * 1000.0)
+    }
+
+    public var subtitleText: String {
+        guard isAvailable else { return "未检测到 NVMe SMART" }
+        var parts = ["写入 \(writtenText)"]
+        if let t = temperatureCelsius {
+            parts.append("\(t)°C")
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    public var tooltipText: String {
+        guard isAvailable else { return "当前设备不支持或未读取到 NVMe SMART 信息" }
+        var lines: [String] = [
+            "SSD 损耗 \(percentageUsed)%（健康度 \(healthPercent)%）· 备用块 \(availableSparePercent)%",
+            String(format: "累计写入 %.2f TB · 累计读取 %.2f TB", dataWrittenTB, dataReadTB),
+        ]
+        var extra: [String] = []
+        if let t = temperatureCelsius {
+            extra.append("温度 \(t)°C")
+        }
+        if powerOnHours > 0 {
+            extra.append("通电 \(powerOnHours) 小时")
+        }
+        if powerCycles > 0 {
+            extra.append("通电 \(powerCycles) 次")
+        }
+        if !extra.isEmpty {
+            lines.append(extra.joined(separator: " · "))
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    public static let empty = LaunchpadSSDHealthSnapshot(
+        isAvailable: false,
+        percentageUsed: 0,
+        availableSparePercent: 100,
+        temperatureCelsius: nil,
+        dataWrittenTB: 0,
+        dataReadTB: 0,
+        powerOnHours: 0,
+        powerCycles: 0
+    )
 }
 
 public struct LaunchpadBatterySnapshot: Equatable, Sendable {
@@ -180,6 +263,9 @@ public struct LaunchpadWeatherSnapshot: Codable, Equatable, Sendable {
     }
 }
 
+public typealias LaunchpadAgyQuotaGroup = AIQuotaGroup
+public typealias LaunchpadAgyQuotaSnapshot = AIQuotaSnapshot
+
 // MARK: - Widget Telemetry Store (Zero-Idle, Background-Sampled)
 
 @MainActor
@@ -188,6 +274,7 @@ public final class LaunchpadWidgetStore: ObservableObject {
 
     @Published public private(set) var clock: LaunchpadClockSnapshot = .placeholder
     @Published public private(set) var disk: LaunchpadDiskSnapshot = .empty
+    @Published public private(set) var ssdHealth: LaunchpadSSDHealthSnapshot = .empty
     @Published public private(set) var battery: LaunchpadBatterySnapshot = .empty
     @Published public private(set) var system: LaunchpadSystemSnapshot = .empty
     @Published public private(set) var network: LaunchpadNetworkSnapshot = .empty
@@ -195,17 +282,47 @@ public final class LaunchpadWidgetStore: ObservableObject {
     @Published public private(set) var isLoadingWeather: Bool = false
     @Published public private(set) var weatherErrorMessage: String? = nil
 
+    // Shared AI quota views delegated to AIQuotaStore.shared (no duplicate processes or caches)
+    public var agyQuota: AIQuotaSnapshot? { AIQuotaStore.shared.snapshots["agy"] }
+    public var isLoadingAgyQuota: Bool { AIQuotaStore.shared.loadingIDs.contains("agy") }
+    public var agyQuotaErrorMessage: String? { AIQuotaStore.shared.errors["agy"] }
+    public var agyCLIInstalled: Bool { AIQuotaStore.shared.agyInstalled }
+    public var isCheckingAgyCLI: Bool { AIQuotaStore.shared.isCheckingCLIs }
+
+    public var codexQuota: AIQuotaSnapshot? { AIQuotaStore.shared.snapshots["codex"] }
+    public var isLoadingCodexQuota: Bool { AIQuotaStore.shared.loadingIDs.contains("codex") }
+    public var codexQuotaErrorMessage: String? { AIQuotaStore.shared.errors["codex"] }
+    public var codexCLIInstalled: Bool { AIQuotaStore.shared.codexInstalled }
+    public var isCheckingCodexCLI: Bool { AIQuotaStore.shared.isCheckingCLIs }
+
+    public var claudeQuota: AIQuotaSnapshot? { AIQuotaStore.shared.snapshots["claude"] }
+    public var isLoadingClaudeQuota: Bool { AIQuotaStore.shared.loadingIDs.contains("claude") }
+    public var claudeQuotaErrorMessage: String? { AIQuotaStore.shared.errors["claude"] }
+    public var claudeCLIInstalled: Bool { AIQuotaStore.shared.claudeInstalled }
+    public var isCheckingClaudeCLI: Bool { AIQuotaStore.shared.isCheckingCLIs }
+
     private var timer: Timer?
     private var isLiveActive = false
     private let sampleQueue = DispatchQueue(label: "com.ming.sabeeer.launchpad.widgets", qos: .utility)
     private var prevCPUTicks: (user: UInt64, system: UInt64, idle: UInt64, nice: UInt64)?
     private var prevNetSample: (inBytes: UInt64, outBytes: UInt64, timestamp: TimeInterval)?
+    private var lastSSDHealthSampleAt: Date?
     private var weatherTask: Task<Void, Never>?
     private var configCancellable: AnyCancellable?
+    private var aiQuotaStoreCancellable: AnyCancellable?
+    private var agyConfigCancellable: AnyCancellable?
+    private var codexConfigCancellable: AnyCancellable?
+    private var claudeConfigCancellable: AnyCancellable?
 
     private init() {
         loadWeatherCache()
         observeWeatherCityChange()
+        observeAIQuotaConfigChanges()
+        // Forward shared AIQuotaStore updates so Launchpad widget cards & settings stay in sync
+        aiQuotaStoreCancellable = AIQuotaStore.shared.objectWillChange
+            .sink { [weak self] _ in
+                self?.objectWillChange.send()
+            }
     }
 
     private func observeWeatherCityChange() {
@@ -223,6 +340,32 @@ public final class LaunchpadWidgetStore: ObservableObject {
             }
     }
 
+    private func observeAIQuotaConfigChanges() {
+        agyConfigCancellable = ConfigStore.shared.$config
+            .map(\.launchpad.agyQuotaRefreshInterval)
+            .removeDuplicates()
+            .dropFirst()
+            .sink { [weak self] _ in
+                self?.refreshAgyQuotaIfStale()
+            }
+
+        codexConfigCancellable = ConfigStore.shared.$config
+            .map(\.launchpad.codexQuotaRefreshInterval)
+            .removeDuplicates()
+            .dropFirst()
+            .sink { [weak self] _ in
+                self?.refreshCodexQuotaIfStale()
+            }
+
+        claudeConfigCancellable = ConfigStore.shared.$config
+            .map(\.launchpad.claudeQuotaRefreshInterval)
+            .removeDuplicates()
+            .dropFirst()
+            .sink { [weak self] _ in
+                self?.refreshClaudeQuotaIfStale()
+            }
+    }
+
     // MARK: - Live Lifecycle (Only Polls While Launchpad Is Visible!)
 
     public func startLiveUpdates() {
@@ -234,11 +377,17 @@ public final class LaunchpadWidgetStore: ObservableObject {
         isLiveActive = true
         refreshLocalMetricsNow()
         refreshWeatherIfStale()
+        refreshAgyQuotaIfStale()
+        refreshCodexQuotaIfStale()
+        refreshClaudeQuotaIfStale()
 
         if timer == nil {
             let t = Timer(timeInterval: 1.5, repeats: true) { [weak self] _ in
                 Task { @MainActor [weak self] in
                     self?.refreshLocalMetricsNow()
+                    self?.refreshAgyQuotaIfStale()
+                    self?.refreshCodexQuotaIfStale()
+                    self?.refreshClaudeQuotaIfStale()
                 }
             }
             RunLoop.main.add(t, forMode: .common)
@@ -263,6 +412,13 @@ public final class LaunchpadWidgetStore: ObservableObject {
         }
 
         let needDisk = active.contains(.disk)
+        let now = Date()
+        let needSSDHealth = active.contains(.ssdHealth) && (
+            !ssdHealth.isAvailable || lastSSDHealthSampleAt.map { now.timeIntervalSince($0) >= 60 } ?? true
+        )
+        if needSSDHealth {
+            lastSSDHealthSampleAt = now
+        }
         let needBattery = active.contains(.battery)
         let needSystem = active.contains(.system)
         let needNetwork = active.contains(.network)
@@ -271,6 +427,7 @@ public final class LaunchpadWidgetStore: ObservableObject {
 
         sampleQueue.async { [weak self] in
             let diskVal = needDisk ? Self.sampleDisk() : nil
+            let ssdVal = needSSDHealth ? Self.sampleSSDHealth() : nil
             let batteryVal = needBattery ? Self.sampleBattery() : nil
             let sysRes = needSystem ? Self.sampleSystem(prevCPU: prevCPU) : nil
             let netRes = needNetwork ? Self.sampleNetwork(prevSample: prevNet) : nil
@@ -278,6 +435,7 @@ public final class LaunchpadWidgetStore: ObservableObject {
             DispatchQueue.main.async {
                 guard let self else { return }
                 if let diskVal, self.disk != diskVal { self.disk = diskVal }
+                if let ssdVal, self.ssdHealth != ssdVal { self.ssdHealth = ssdVal }
                 if let batteryVal, self.battery != batteryVal { self.battery = batteryVal }
                 if let (sysVal, newCPU) = sysRes {
                     self.prevCPUTicks = newCPU
@@ -349,17 +507,71 @@ public final class LaunchpadWidgetStore: ObservableObject {
         }
     }
 
+    // MARK: - AI Quota Delegation (Shared with AIQuotaStore.shared)
+
+    public func refreshAllAICLIAvailability(allowLoginShell: Bool = false) {
+        AIQuotaStore.shared.refreshCLIAvailability(allowLoginShell: allowLoginShell, forceRefresh: allowLoginShell)
+    }
+
+    public func isAICLIInstalled(for kind: LaunchpadWidgetKind) -> Bool {
+        switch kind {
+        case .agyQuota: return AIQuotaStore.shared.agyInstalled
+        case .codexQuota: return AIQuotaStore.shared.codexInstalled
+        case .claudeQuota: return AIQuotaStore.shared.claudeInstalled
+        default: return true
+        }
+    }
+
+    public func refreshAgyQuotaIfStale() {
+        let cfg = ConfigStore.shared.config.launchpad
+        guard cfg.widgetsEnabled && cfg.enabledWidgets.contains(.agyQuota) else { return }
+        AIQuotaStore.shared.refreshIfStale(providerID: "agy", interval: cfg.agyQuotaRefreshInterval)
+    }
+
+    public func refreshAgyQuota(force: Bool = true) {
+        AIQuotaStore.shared.refresh(providerID: "agy", force: force)
+    }
+
+    public func refreshCodexQuotaIfStale() {
+        let cfg = ConfigStore.shared.config.launchpad
+        guard cfg.widgetsEnabled && cfg.enabledWidgets.contains(.codexQuota) else { return }
+        AIQuotaStore.shared.refreshIfStale(providerID: "codex", interval: cfg.codexQuotaRefreshInterval)
+    }
+
+    public func refreshCodexQuota(force: Bool = true) {
+        AIQuotaStore.shared.refresh(providerID: "codex", force: force)
+    }
+
+    public func refreshClaudeQuotaIfStale() {
+        let cfg = ConfigStore.shared.config.launchpad
+        guard cfg.widgetsEnabled && cfg.enabledWidgets.contains(.claudeQuota) else { return }
+        AIQuotaStore.shared.refreshIfStale(providerID: "claude", interval: cfg.claudeQuotaRefreshInterval)
+    }
+
+    public func refreshClaudeQuota(force: Bool = true) {
+        AIQuotaStore.shared.refresh(providerID: "claude", force: force)
+    }
+
     // MARK: - Native Collectors
 
-    nonisolated public static func sampleClock(date: Date = Date()) -> LaunchpadClockSnapshot {
-        let timeFmt = DateFormatter()
-        timeFmt.dateFormat = "HH:mm"
-        let timeStr = timeFmt.string(from: date)
+    nonisolated private static let clockFormatterLock = NSLock()
+    nonisolated private static let clockTimeFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "HH:mm"
+        return f
+    }()
+    nonisolated private static let clockDateFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "zh_CN")
+        f.dateFormat = "M月d日 EEE"
+        return f
+    }()
 
-        let dateFmt = DateFormatter()
-        dateFmt.locale = Locale(identifier: "zh_CN")
-        dateFmt.dateFormat = "M月d日 EEE"
-        let dateStr = dateFmt.string(from: date)
+    nonisolated public static func sampleClock(date: Date = Date()) -> LaunchpadClockSnapshot {
+        clockFormatterLock.lock()
+        let timeStr = clockTimeFormatter.string(from: date)
+        let dateStr = clockDateFormatter.string(from: date)
+        clockFormatterLock.unlock()
 
         let lunarStr = formatChineseLunarDate(date)
         return LaunchpadClockSnapshot(timeText: timeStr, dateText: dateStr, lunarText: lunarStr)
@@ -396,6 +608,116 @@ public final class LaunchpadWidgetStore: ObservableObject {
         let used = max(0, total - avail)
         let name = values.volumeName ?? "Macintosh HD"
         return LaunchpadDiskSnapshot(volumeName: name, totalBytes: total, availableBytes: avail, usedBytes: used)
+    }
+
+    nonisolated public static func sampleSSDHealth() -> LaunchpadSSDHealthSnapshot {
+        // Official Apple IOKit NVMe SMART UUIDs (NVMeSMARTLibExternal.h)
+        let userClientTypeUUID = CFUUIDGetConstantUUIDWithBytes(
+            nil,
+            0xAA, 0x0F, 0xA6, 0xF9, 0xC2, 0xD6, 0x45, 0x7F,
+            0xB1, 0x0B, 0x59, 0xA1, 0x32, 0x53, 0x29, 0x2F
+        )
+        let plugInInterfaceUUID = CFUUIDGetConstantUUIDWithBytes(
+            nil,
+            0xC2, 0x44, 0xE8, 0x58, 0x10, 0x9C, 0x11, 0xD4,
+            0x91, 0xD4, 0x00, 0x50, 0xE4, 0xC6, 0x42, 0x6F
+        )
+        let smartInterfaceUUID = CFUUIDGetConstantUUIDWithBytes(
+            nil,
+            0xCC, 0xD1, 0xDB, 0x19, 0xFD, 0x9A, 0x4D, 0xAF,
+            0xBF, 0x95, 0x12, 0x45, 0x4B, 0x23, 0x0A, 0xB6
+        )
+
+        typealias SMARTReadDataFunc = @convention(c) (UnsafeMutableRawPointer?, UnsafeMutableRawPointer?) -> IOReturn
+        typealias ReleaseFunc = @convention(c) (UnsafeMutableRawPointer?) -> UInt32
+
+        struct NVMeSMARTVTable {
+            var _reserved: UnsafeMutableRawPointer?
+            var QueryInterface: UnsafeMutableRawPointer?
+            var AddRef: UnsafeMutableRawPointer?
+            var Release: ReleaseFunc?
+            var version: UInt16
+            var revision: UInt16
+            var SMARTReadData: SMARTReadDataFunc?
+        }
+
+        var iter: io_iterator_t = 0
+        guard IOServiceGetMatchingServices(
+            kIOMainPortDefault,
+            IOServiceMatching("IONVMeBlockStorageDevice"),
+            &iter
+        ) == KERN_SUCCESS else {
+            return .empty
+        }
+        defer { IOObjectRelease(iter) }
+
+        var service = IOIteratorNext(iter)
+        while service != 0 {
+            defer {
+                IOObjectRelease(service)
+                service = IOIteratorNext(iter)
+            }
+
+            var plugInPtr: UnsafeMutablePointer<UnsafeMutablePointer<IOCFPlugInInterface>?>?
+            var score: Int32 = 0
+            let kr = IOCreatePlugInInterfaceForService(
+                service,
+                userClientTypeUUID,
+                plugInInterfaceUUID,
+                &plugInPtr,
+                &score
+            )
+            guard kr == KERN_SUCCESS, let plugIn = plugInPtr, let vtable = plugIn.pointee?.pointee else {
+                continue
+            }
+            defer { _ = vtable.Release(plugIn) }
+
+            var smartRaw: LPVOID?
+            let hr = vtable.QueryInterface(plugIn, CFUUIDGetUUIDBytes(smartInterfaceUUID), &smartRaw)
+            guard hr == S_OK, let smartPtr = smartRaw else { continue }
+
+            let smartVTable = smartPtr
+                .assumingMemoryBound(to: UnsafeMutablePointer<NVMeSMARTVTable>.self)
+                .pointee
+                .pointee
+            defer { _ = smartVTable.Release?(smartPtr) }
+
+            var buf = [UInt8](repeating: 0, count: 512)
+            let rr = smartVTable.SMARTReadData?(smartPtr, &buf) ?? kIOReturnError
+            guard rr == KERN_SUCCESS else { continue }
+
+            let tempK = UInt16(buf[1]) | (UInt16(buf[2]) << 8)
+            let tempC: Int? = (tempK > 200 && tempK < 450) ? (Int(tempK) - 273) : nil
+            let availSpare = Int(buf[3])
+            let pctUsed = Int(buf[5])
+
+            func readU64LE(_ offset: Int) -> UInt64 {
+                var v: UInt64 = 0
+                for i in 0..<8 {
+                    v |= UInt64(buf[offset + i]) << (i * 8)
+                }
+                return v
+            }
+
+            let unitsRead = readU64LE(32)
+            let unitsWritten = readU64LE(48)
+            let powerCycles = readU64LE(112)
+            let powerOnHours = readU64LE(128)
+            let tbRead = Double(unitsRead) * 512_000.0 / 1_000_000_000_000.0
+            let tbWritten = Double(unitsWritten) * 512_000.0 / 1_000_000_000_000.0
+
+            return LaunchpadSSDHealthSnapshot(
+                isAvailable: true,
+                percentageUsed: pctUsed,
+                availableSparePercent: availSpare,
+                temperatureCelsius: tempC,
+                dataWrittenTB: tbWritten,
+                dataReadTB: tbRead,
+                powerOnHours: powerOnHours,
+                powerCycles: powerCycles
+            )
+        }
+        return .empty
     }
 
     nonisolated public static func sampleBattery() -> LaunchpadBatterySnapshot {
@@ -927,3 +1249,4 @@ private enum LaunchpadWeatherFetcher {
         return "cloud.sun.fill"
     }
 }
+

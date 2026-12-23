@@ -1,0 +1,1076 @@
+import Darwin
+import Foundation
+import JavaScriptCore
+
+// MARK: - Safe Non-Deadlocking Subprocess Runner (Concurrent Pipe Draining + Timeout + Task Cancellation)
+
+private final class LockedDataBuffer: @unchecked Sendable {
+    private let lock = NSLock()
+    private var data = Data()
+
+    func append(_ chunk: Data) {
+        guard !chunk.isEmpty else { return }
+        lock.lock()
+        data.append(chunk)
+        lock.unlock()
+    }
+
+    func snapshot() -> Data {
+        lock.lock()
+        defer { lock.unlock() }
+        return data
+    }
+}
+
+final class ProcessHandleBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var process: Process?
+    private var isCancelled = false
+
+    func attach(_ proc: Process) {
+        lock.lock()
+        process = proc
+        let shouldCancel = isCancelled
+        lock.unlock()
+        if shouldCancel {
+            terminate(proc)
+        }
+    }
+
+    func cancel() {
+        lock.lock()
+        isCancelled = true
+        let proc = process
+        lock.unlock()
+        if let proc {
+            terminate(proc)
+        }
+    }
+
+    private func terminate(_ proc: Process) {
+        guard proc.isRunning else { return }
+        proc.terminate()
+        let pid = proc.processIdentifier
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.35) {
+            if proc.isRunning && pid > 0 {
+                kill(pid, SIGKILL)
+            }
+        }
+    }
+}
+
+struct AIQuotaProcessResult: Sendable {
+    let stdout: Data
+    let stderr: Data
+    let terminationStatus: Int32
+    let timedOut: Bool
+    let launchError: Error?
+}
+
+enum AIQuotaProcessRunner {
+    static func run(
+        executablePath: String,
+        arguments: [String],
+        environment: [String: String]? = nil,
+        timeout: TimeInterval
+    ) async -> AIQuotaProcessResult {
+        let box = ProcessHandleBox()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                DispatchQueue.global(qos: .utility).async {
+                    let result = runSync(
+                        executablePath: executablePath,
+                        arguments: arguments,
+                        environment: environment,
+                        timeout: timeout,
+                        box: box
+                    )
+                    continuation.resume(returning: result)
+                }
+            }
+        } onCancel: {
+            box.cancel()
+        }
+    }
+
+    static func runSync(
+        executablePath: String,
+        arguments: [String],
+        environment: [String: String]? = nil,
+        timeout: TimeInterval,
+        box: ProcessHandleBox? = nil
+    ) -> AIQuotaProcessResult {
+        let proc = Process()
+        let outPipe = Pipe()
+        let errPipe = Pipe()
+        proc.executableURL = URL(fileURLWithPath: executablePath)
+        proc.arguments = arguments
+        proc.standardOutput = outPipe
+        proc.standardError = errPipe
+        if let environment {
+            proc.environment = environment
+        }
+
+        let outBuf = LockedDataBuffer()
+        let errBuf = LockedDataBuffer()
+        let sem = DispatchSemaphore(value: 0)
+
+        // Set handlers BEFORE proc.run() to avoid race conditions and 64KB pipe deadlocks
+        outPipe.fileHandleForReading.readabilityHandler = { handle in
+            let chunk = handle.availableData
+            if chunk.isEmpty {
+                handle.readabilityHandler = nil
+            } else {
+                outBuf.append(chunk)
+            }
+        }
+        errPipe.fileHandleForReading.readabilityHandler = { handle in
+            let chunk = handle.availableData
+            if chunk.isEmpty {
+                handle.readabilityHandler = nil
+            } else {
+                errBuf.append(chunk)
+            }
+        }
+        proc.terminationHandler = { _ in
+            sem.signal()
+        }
+
+        do {
+            try proc.run()
+        } catch {
+            outPipe.fileHandleForReading.readabilityHandler = nil
+            errPipe.fileHandleForReading.readabilityHandler = nil
+            return AIQuotaProcessResult(
+                stdout: Data(),
+                stderr: Data(),
+                terminationStatus: -1,
+                timedOut: false,
+                launchError: error
+            )
+        }
+
+        box?.attach(proc)
+
+        let timedOut = (sem.wait(timeout: .now() + timeout) == .timedOut)
+        if timedOut && proc.isRunning {
+            let pid = proc.processIdentifier
+            proc.terminate()
+            if sem.wait(timeout: .now() + 0.4) == .timedOut && proc.isRunning && pid > 0 {
+                kill(pid, SIGKILL)
+                _ = sem.wait(timeout: .now() + 0.3)
+            }
+        }
+
+        outPipe.fileHandleForReading.readabilityHandler = nil
+        errPipe.fileHandleForReading.readabilityHandler = nil
+        if !timedOut {
+            outBuf.append(outPipe.fileHandleForReading.readDataToEndOfFile())
+            errBuf.append(errPipe.fileHandleForReading.readDataToEndOfFile())
+        }
+
+        return AIQuotaProcessResult(
+            stdout: outBuf.snapshot(),
+            stderr: errBuf.snapshot(),
+            terminationStatus: timedOut ? -1 : proc.terminationStatus,
+            timedOut: timedOut,
+            launchError: nil
+        )
+    }
+}
+
+// MARK: - Shared CLI Locator (Cached + Fast Path + Timeout-Protected Login Shell Fallback)
+
+public enum AIQuotaCLILocator {
+    private struct CacheEntry {
+        let path: String?
+        let resolvedViaShell: Bool
+        let timestamp: Date
+    }
+
+    private static let cacheLock = NSLock()
+    private static var pathCache: [String: CacheEntry] = [:]
+    private static let cacheTTL: TimeInterval = 300 // 5 minutes
+
+    public static func invalidateCache(for command: String? = nil) {
+        cacheLock.lock()
+        defer { cacheLock.unlock() }
+        if let command {
+            pathCache.removeValue(forKey: command)
+        } else {
+            pathCache.removeAll()
+        }
+    }
+
+    public static func quickCandidatePaths(for command: String) -> [String] {
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        var paths = [
+            "\(home)/.local/bin/\(command)",
+            "/opt/homebrew/bin/\(command)",
+            "/usr/local/bin/\(command)",
+            "/usr/bin/\(command)",
+            "\(home)/bin/\(command)",
+            "\(home)/.volta/bin/\(command)",
+            "\(home)/.fnm/current/bin/\(command)",
+            "\(home)/.asdf/shims/\(command)",
+        ]
+
+        let nvmVersionsDir = "\(home)/.nvm/versions/node"
+        if let versions = try? FileManager.default.contentsOfDirectory(atPath: nvmVersionsDir) {
+            for ver in versions.sorted(by: { $0.localizedStandardCompare($1) == .orderedDescending }) {
+                paths.append("\(nvmVersionsDir)/\(ver)/bin/\(command)")
+            }
+        }
+        return paths
+    }
+
+    public static func quickLocalBinaryPath(named command: String) -> String? {
+        for path in quickCandidatePaths(for: command) where FileManager.default.isExecutableFile(atPath: path) {
+            return path
+        }
+        return nil
+    }
+
+    public static func hasQuickLocalBinary(named command: String) -> Bool {
+        quickLocalBinaryPath(named: command) != nil
+    }
+
+    public static func resolveExecutablePath(
+        named command: String,
+        allowLoginShell: Bool = true,
+        forceRefresh: Bool = false
+    ) -> String? {
+        if !forceRefresh {
+            cacheLock.lock()
+            let cached = pathCache[command]
+            cacheLock.unlock()
+            if let cached, Date().timeIntervalSince(cached.timestamp) < cacheTTL {
+                if let p = cached.path, FileManager.default.isExecutableFile(atPath: p) {
+                    return p
+                }
+                if cached.path == nil && (cached.resolvedViaShell || !allowLoginShell) {
+                    return nil
+                }
+            }
+        }
+
+        if let quick = quickLocalBinaryPath(named: command) {
+            storeCache(command: command, path: quick, viaShell: false)
+            return quick
+        }
+
+        guard allowLoginShell else {
+            storeCache(command: command, path: nil, viaShell: false)
+            return nil
+        }
+
+        // Timeout-protected login zsh fallback (5s)
+        let res = AIQuotaProcessRunner.runSync(
+            executablePath: "/bin/zsh",
+            arguments: ["-lc", "command -v \(command)"],
+            timeout: 5.0
+        )
+        if !res.timedOut && res.launchError == nil && res.terminationStatus == 0 {
+            let resolved = String(data: res.stdout, encoding: .utf8)?
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if !resolved.isEmpty && FileManager.default.isExecutableFile(atPath: resolved) {
+                storeCache(command: command, path: resolved, viaShell: true)
+                return resolved
+            }
+        }
+
+        storeCache(command: command, path: nil, viaShell: true)
+        return nil
+    }
+
+    private static func storeCache(command: String, path: String?, viaShell: Bool) {
+        cacheLock.lock()
+        pathCache[command] = CacheEntry(path: path, resolvedViaShell: viaShell, timestamp: Date())
+        cacheLock.unlock()
+    }
+
+    public static func isInstalled(
+        named command: String,
+        allowLoginShell: Bool = false,
+        forceRefresh: Bool = false
+    ) async -> Bool {
+        if !forceRefresh && hasQuickLocalBinary(named: command) {
+            return true
+        }
+        return await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .utility).async {
+                let found = resolveExecutablePath(
+                    named: command,
+                    allowLoginShell: allowLoginShell,
+                    forceRefresh: forceRefresh
+                ) != nil
+                continuation.resume(returning: found)
+            }
+        }
+    }
+
+    public static func enrichedEnvironment(forExecutablePath executablePath: String) -> [String: String] {
+        var env = ProcessInfo.processInfo.environment
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        env["HOME"] = home
+        let execDir = URL(fileURLWithPath: executablePath).deletingLastPathComponent().path
+        var extraPaths = [
+            execDir,
+            "\(home)/.local/bin",
+            "/opt/homebrew/bin",
+            "/usr/local/bin",
+            "/usr/bin",
+            "/bin",
+        ]
+        if let existing = env["PATH"], !existing.isEmpty {
+            extraPaths.append(existing)
+        }
+        env["PATH"] = extraPaths.joined(separator: ":")
+        return env
+    }
+}
+
+// MARK: - 1. Agy CLI Quota Fetcher
+
+enum AIQuotaAgyFetcher {
+    private static func makeError(_ message: String) -> NSError {
+        NSError(domain: "AIQuotaAgy", code: -1, userInfo: [NSLocalizedDescriptionKey: message])
+    }
+
+    static func fetch() async -> Result<AIQuotaSnapshot, Error> {
+        let agyPath = await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .utility).async {
+                continuation.resume(returning: AIQuotaCLILocator.resolveExecutablePath(named: "agy", allowLoginShell: true))
+            }
+        }
+        guard let agyPath else {
+            return .failure(makeError("未找到 agy 命令（请确认已安装 Antigravity CLI）"))
+        }
+
+        let res = await AIQuotaProcessRunner.run(
+            executablePath: agyPath,
+            arguments: ["usage", "--json"],
+            environment: AIQuotaCLILocator.enrichedEnvironment(forExecutablePath: agyPath),
+            timeout: 20.0
+        )
+
+        if let launchErr = res.launchError {
+            return .failure(makeError("无法启动 agy：\(launchErr.localizedDescription)"))
+        }
+        if res.timedOut {
+            return .failure(makeError("查询 Agy 额度超时，请稍后重试"))
+        }
+        guard res.terminationStatus == 0 else {
+            let errText = String(data: res.stderr, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if errText.localizedCaseInsensitiveContains("login") || errText.localizedCaseInsensitiveContains("auth") {
+                return .failure(makeError("Agy 尚未登录，请先在终端运行 agy login"))
+            }
+            let detail = errText.isEmpty ? "退出码 \(res.terminationStatus)" : String(errText.prefix(100))
+            return .failure(makeError("查询 Agy 额度失败：\(detail)"))
+        }
+
+        guard var rawString = String(data: res.stdout, encoding: .utf8) else {
+            return .failure(makeError("无法读取 Agy 输出"))
+        }
+        if let firstBrace = rawString.firstIndex(of: "{") {
+            rawString = String(rawString[firstBrace...])
+        }
+        guard let cleanData = rawString.data(using: .utf8),
+              let root = try? JSONSerialization.jsonObject(with: cleanData) as? [String: Any]
+        else {
+            return .failure(makeError("解析 Agy 额度 JSON 失败"))
+        }
+
+        if let status = root["status"] as? String, status.uppercased() != "SUCCESS" {
+            let msg = (root["error"] as? String) ?? (root["response"] as? String) ?? status
+            return .failure(makeError("Agy 返回错误：\(String(msg.prefix(80)))"))
+        }
+
+        guard let command = root["command"] as? [String: Any],
+              let cmdData = command["data"] as? [String: Any],
+              let rawGroups = cmdData["groups"] as? [[String: Any]]
+        else {
+            return .failure(makeError("Agy 额度数据结构异常"))
+        }
+
+        var groups: [AIQuotaGroup] = []
+        for g in rawGroups {
+            let name = (g["name"] as? String) ?? "Models"
+            let buckets = (g["buckets"] as? [[String: Any]]) ?? []
+            var fiveH: Double?
+            var fiveHReset: String?
+            var weekly: Double?
+            var weeklyReset: String?
+
+            for bucket in buckets {
+                let window = ((bucket["window"] as? String) ?? "").lowercased()
+                let id = ((bucket["id"] as? String) ?? "").lowercased()
+                let fraction: Double? = (bucket["remaining_fraction"] as? Double)
+                    ?? (bucket["remaining_fraction"] as? NSNumber)?.doubleValue
+                let reset = bucket["reset_time"] as? String
+
+                if window == "5h" || id.contains("5h") {
+                    fiveH = fraction
+                    fiveHReset = reset
+                } else if window == "weekly" || id.contains("weekly") {
+                    weekly = fraction
+                    weeklyReset = reset
+                }
+            }
+
+            if fiveH != nil || weekly != nil {
+                groups.append(AIQuotaGroup(
+                    name: name,
+                    fiveHourRemaining: fiveH,
+                    fiveHourResetTime: fiveHReset,
+                    weeklyRemaining: weekly,
+                    weeklyResetTime: weeklyReset
+                ))
+            }
+        }
+
+        guard !groups.isEmpty else {
+            return .failure(makeError("未获取到有效的 Agy 额度分组"))
+        }
+        return .success(AIQuotaSnapshot(groups: groups, updatedAt: Date()))
+    }
+}
+
+// MARK: - 2. Codex / ChatGPT Quota Fetcher (With Concurrent Stderr Drain + Exit Distinction + Cancellation)
+
+enum AIQuotaCodexFetcher {
+    private static func makeError(_ message: String) -> NSError {
+        NSError(domain: "AIQuotaCodex", code: -1, userInfo: [NSLocalizedDescriptionKey: message])
+    }
+
+    static func fetch() async -> Result<AIQuotaSnapshot, Error> {
+        let box = ProcessHandleBox()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                DispatchQueue.global(qos: .utility).async {
+                    continuation.resume(returning: fetchSync(box: box))
+                }
+            }
+        } onCancel: {
+            box.cancel()
+        }
+    }
+
+    private static func fetchSync(box: ProcessHandleBox) -> Result<AIQuotaSnapshot, Error> {
+        guard let codexPath = AIQuotaCLILocator.resolveExecutablePath(named: "codex", allowLoginShell: true) else {
+            return .failure(makeError("未找到 codex 命令（请先安装 Codex CLI）"))
+        }
+
+        let proc = Process()
+        let inPipe = Pipe()
+        let outPipe = Pipe()
+        let errPipe = Pipe()
+        proc.executableURL = URL(fileURLWithPath: codexPath)
+        proc.arguments = ["app-server"]
+        proc.standardInput = inPipe
+        proc.standardOutput = outPipe
+        proc.standardError = errPipe
+        proc.environment = AIQuotaCLILocator.enrichedEnvironment(forExecutablePath: codexPath)
+
+        let errBuf = LockedDataBuffer()
+        errPipe.fileHandleForReading.readabilityHandler = { handle in
+            let chunk = handle.availableData
+            if chunk.isEmpty {
+                handle.readabilityHandler = nil
+            } else {
+                errBuf.append(chunk)
+            }
+        }
+
+        do {
+            try proc.run()
+        } catch {
+            errPipe.fileHandleForReading.readabilityHandler = nil
+            return .failure(makeError("无法启动 codex：\(error.localizedDescription)"))
+        }
+
+        box.attach(proc)
+        defer {
+            errPipe.fileHandleForReading.readabilityHandler = nil
+            try? inPipe.fileHandleForWriting.close()
+            if proc.isRunning {
+                let pid = proc.processIdentifier
+                proc.terminate()
+                DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.35) {
+                    if proc.isRunning && pid > 0 { kill(pid, SIGKILL) }
+                }
+            }
+        }
+
+        let payload = [
+            #"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"sabeeer","version":"1.0"},"capabilities":{}}}"#,
+            #"{"jsonrpc":"2.0","method":"initialized","params":{}}"#,
+            #"{"jsonrpc":"2.0","id":2,"method":"account/rateLimits/read","params":{"excludeResetCreditDetails":true}}"#,
+        ].joined(separator: "\n") + "\n"
+
+        if let data = payload.data(using: .utf8) {
+            inPipe.fileHandleForWriting.write(data)
+        }
+
+        let outFD = outPipe.fileHandleForReading.fileDescriptor
+        let deadline = Date().addingTimeInterval(15)
+        var buffer = Data()
+        var responseObject: [String: Any]? = nil
+        var processExitedEarly = false
+
+        while Date() < deadline {
+            var pfd = pollfd(fd: outFD, events: Int16(POLLIN), revents: 0)
+            let remainingMs = max(50, Int32(deadline.timeIntervalSinceNow * 1000))
+            let rc = poll(&pfd, 1, min(remainingMs, 250))
+            if rc > 0 && (pfd.revents & Int16(POLLIN)) != 0 {
+                var chunk = [UInt8](repeating: 0, count: 4096)
+                let n = read(outFD, &chunk, chunk.count)
+                if n > 0 {
+                    buffer.append(contentsOf: chunk[0..<n])
+                    while let nlIdx = buffer.firstIndex(of: UInt8(ascii: "\n")) {
+                        let lineData = buffer[..<nlIdx]
+                        buffer.removeSubrange(...nlIdx)
+                        if let obj = try? JSONSerialization.jsonObject(with: lineData) as? [String: Any] {
+                            let idVal = (obj["id"] as? Int) ?? (obj["id"] as? NSNumber)?.intValue
+                            if idVal == 2 {
+                                responseObject = obj
+                                break
+                            }
+                        }
+                    }
+                    if responseObject != nil { break }
+                } else if n == 0 {
+                    processExitedEarly = true
+                    break
+                }
+            } else if !proc.isRunning {
+                processExitedEarly = true
+                break
+            }
+        }
+
+        guard let resp = responseObject else {
+            if processExitedEarly {
+                let errText = String(data: errBuf.snapshot(), encoding: .utf8)?
+                    .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let detail = errText.isEmpty ? "退出码 \(proc.terminationStatus)" : String(errText.prefix(100))
+                return .failure(makeError("Codex 进程异常退出：\(detail)"))
+            }
+            return .failure(makeError("查询 Codex / ChatGPT 额度超时，请稍后重试"))
+        }
+
+        if let errObj = resp["error"] as? [String: Any] {
+            let msg = (errObj["message"] as? String) ?? "未知错误"
+            if msg.localizedCaseInsensitiveContains("auth") || msg.localizedCaseInsensitiveContains("login") {
+                return .failure(makeError("Codex / ChatGPT 尚未登录，请先在终端运行 codex login"))
+            }
+            return .failure(makeError("Codex 返回错误：\(String(msg.prefix(80)))"))
+        }
+
+        guard let result = resp["result"] as? [String: Any] else {
+            return .failure(makeError("Codex 额度数据结构异常"))
+        }
+
+        var groups: [AIQuotaGroup] = []
+        if let byID = result["rateLimitsByLimitId"] as? [String: [String: Any]], !byID.isEmpty {
+            let sortedKeys = byID.keys.sorted { a, b in
+                if a.lowercased() == "codex" { return true }
+                if b.lowercased() == "codex" { return false }
+                return a.localizedStandardCompare(b) == .orderedAscending
+            }
+            for key in sortedKeys {
+                if let snap = byID[key], let g = parseSnapshot(snap, fallbackName: key) {
+                    groups.append(g)
+                }
+            }
+        }
+        if groups.isEmpty, let primary = result["rateLimits"] as? [String: Any],
+           let g = parseSnapshot(primary, fallbackName: "Codex") {
+            groups.append(g)
+        }
+
+        guard !groups.isEmpty else {
+            return .failure(makeError("未获取到有效的 Codex / ChatGPT 额度信息"))
+        }
+        return .success(AIQuotaSnapshot(groups: groups, updatedAt: Date()))
+    }
+
+    private static func parseSnapshot(_ dict: [String: Any], fallbackName: String) -> AIQuotaGroup? {
+        func parseWindow(_ raw: Any?) -> (remaining: Double, durationMins: Int?, resetISO: String?)? {
+            guard let w = raw as? [String: Any] else { return nil }
+            guard let used = (w["usedPercent"] as? Double) ?? (w["usedPercent"] as? NSNumber)?.doubleValue else { return nil }
+            let remaining = min(max((100.0 - used) / 100.0, 0.0), 1.0)
+            let duration = (w["windowDurationMins"] as? Int) ?? (w["windowDurationMins"] as? NSNumber)?.intValue
+            let resetsAtSec: Double? = (w["resetsAt"] as? Int64).map(Double.init)
+                ?? (w["resetsAt"] as? Int).map(Double.init)
+                ?? (w["resetsAt"] as? NSNumber)?.doubleValue
+            let resetISO = resetsAtSec.map { AIQuotaDateFormatters.formatISO8601(Date(timeIntervalSince1970: $0)) }
+            return (remaining, duration, resetISO)
+        }
+
+        var fiveH: Double?
+        var fiveHReset: String?
+        var weekly: Double?
+        var weeklyReset: String?
+
+        if let p = parseWindow(dict["primary"]) {
+            if let dur = p.durationMins, dur > 480 {
+                weekly = p.remaining
+                weeklyReset = p.resetISO
+            } else {
+                fiveH = p.remaining
+                fiveHReset = p.resetISO
+            }
+        }
+        if let s = parseWindow(dict["secondary"]) {
+            if let dur = s.durationMins, dur <= 480, fiveH == nil {
+                fiveH = s.remaining
+                fiveHReset = s.resetISO
+            } else {
+                weekly = s.remaining
+                weeklyReset = s.resetISO
+            }
+        }
+
+        guard fiveH != nil || weekly != nil else { return nil }
+
+        let limitName = (dict["limitName"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let planType = (dict["planType"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let displayName: String = {
+            if !limitName.isEmpty { return limitName }
+            if fallbackName.lowercased() == "codex" && !planType.isEmpty && planType.lowercased() != "unknown" {
+                return "ChatGPT (\(planType.capitalized))"
+            }
+            return fallbackName.capitalized
+        }()
+
+        return AIQuotaGroup(
+            name: displayName,
+            fiveHourRemaining: fiveH,
+            fiveHourResetTime: fiveHReset,
+            weeklyRemaining: weekly,
+            weeklyResetTime: weeklyReset
+        )
+    }
+}
+
+// MARK: - 3. Claude Code Quota Fetcher (Timeout-Protected Keychain Lookup)
+
+enum AIQuotaClaudeFetcher {
+    private static let session: URLSession = {
+        let cfg = URLSessionConfiguration.default
+        cfg.timeoutIntervalForRequest = 12
+        cfg.timeoutIntervalForResource = 16
+        cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+        return URLSession(configuration: cfg)
+    }()
+
+    private static func makeError(_ message: String) -> NSError {
+        NSError(domain: "AIQuotaClaude", code: -1, userInfo: [NSLocalizedDescriptionKey: message])
+    }
+
+    static func fetch() async -> Result<AIQuotaSnapshot, Error> {
+        guard await AIQuotaCLILocator.isInstalled(named: "claude", allowLoginShell: true) else {
+            return .failure(makeError("未找到 claude 命令（请先安装 Claude Code）"))
+        }
+
+        let tokenResult = await readOAuthAccessToken()
+        let accessToken: String
+        switch tokenResult {
+        case .success(let token): accessToken = token
+        case .failure(let err): return .failure(err)
+        }
+
+        guard let url = URL(string: "https://api.anthropic.com/api/oauth/usage") else {
+            return .failure(makeError("无效的 Claude 额度接口地址"))
+        }
+
+        var req = URLRequest(url: url)
+        req.httpMethod = "GET"
+        req.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
+        req.setValue("oauth-2025-04-20", forHTTPHeaderField: "anthropic-beta")
+        req.setValue("claude-code/2.0", forHTTPHeaderField: "User-Agent")
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+
+        do {
+            let (data, response) = try await session.data(for: req)
+            if let http = response as? HTTPURLResponse {
+                if http.statusCode == 401 || http.statusCode == 403 {
+                    return .failure(makeError("Claude 登录凭据已过期，请先运行 claude auth login"))
+                }
+                if http.statusCode == 429 {
+                    return .failure(makeError("Claude 额度接口请求频繁，请稍后重试"))
+                }
+                if http.statusCode < 200 || http.statusCode >= 300 {
+                    return .failure(makeError("查询 Claude 额度失败（HTTP \(http.statusCode)）"))
+                }
+            }
+            return parseUsageJSON(data)
+        } catch {
+            return .failure(makeError("查询 Claude 额度网络失败：\(error.localizedDescription)"))
+        }
+    }
+
+    private static func readOAuthAccessToken() async -> Result<String, Error> {
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+
+        let credFile = "\(home)/.claude/.credentials.json"
+        if let data = try? Data(contentsOf: URL(fileURLWithPath: credFile)),
+           let token = extractAccessToken(fromJSONData: data) {
+            return .success(token)
+        }
+
+        let username = NSUserName()
+        let attempts: [[String]] = [
+            ["find-generic-password", "-s", "Claude Code-credentials", "-a", username, "-w"],
+            ["find-generic-password", "-s", "Claude Code-credentials", "-w"],
+        ]
+        for args in attempts {
+            let res = await AIQuotaProcessRunner.run(
+                executablePath: "/usr/bin/security",
+                arguments: args,
+                timeout: 5.0
+            )
+            if !res.timedOut && res.launchError == nil && res.terminationStatus == 0 {
+                if let token = extractAccessToken(fromJSONData: res.stdout) {
+                    return .success(token)
+                }
+                if let str = String(data: res.stdout, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   str.hasPrefix("sk-ant-oat") {
+                    return .success(str)
+                }
+            }
+        }
+
+        let settingsFile = "\(home)/.claude/settings.json"
+        if let data = try? Data(contentsOf: URL(fileURLWithPath: settingsFile)),
+           let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let env = root["env"] as? [String: Any],
+           (env["ANTHROPIC_BASE_URL"] != nil || env["ANTHROPIC_AUTH_TOKEN"] != nil) {
+            return .failure(makeError("当前为自定义 API 模式，仅 Claude 订阅 OAuth 登录支持额度查询"))
+        }
+
+        return .failure(makeError("Claude Code 尚未登录，请先在终端运行 claude auth login"))
+    }
+
+    private static func extractAccessToken(fromJSONData data: Data) -> String? {
+        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+        if let oauth = root["claudeAiOauth"] as? [String: Any],
+           let token = oauth["accessToken"] as? String, !token.isEmpty {
+            return token
+        }
+        if let token = root["accessToken"] as? String, !token.isEmpty {
+            return token
+        }
+        return nil
+    }
+
+    private static func parseUsageJSON(_ data: Data) -> Result<AIQuotaSnapshot, Error> {
+        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return .failure(makeError("解析 Claude 额度 JSON 失败"))
+        }
+
+        func parseBucket(_ key: String) -> (remaining: Double, resetISO: String?)? {
+            guard let obj = root[key] as? [String: Any] else { return nil }
+            guard let u = (obj["utilization"] as? Double) ?? (obj["utilization"] as? NSNumber)?.doubleValue else { return nil }
+            let remaining = min(max((100.0 - u) / 100.0, 0.0), 1.0)
+            return (remaining, obj["resets_at"] as? String)
+        }
+
+        var groups: [AIQuotaGroup] = []
+        let fiveH = parseBucket("five_hour")
+        let sevenD = parseBucket("seven_day")
+        if fiveH != nil || sevenD != nil {
+            groups.append(AIQuotaGroup(
+                name: "Claude",
+                fiveHourRemaining: fiveH?.remaining,
+                fiveHourResetTime: fiveH?.resetISO,
+                weeklyRemaining: sevenD?.remaining,
+                weeklyResetTime: sevenD?.resetISO
+            ))
+        }
+        if let sonnet = parseBucket("seven_day_sonnet") {
+            groups.append(AIQuotaGroup(name: "Sonnet", weeklyRemaining: sonnet.remaining, weeklyResetTime: sonnet.resetISO))
+        } else if let opus = parseBucket("seven_day_opus") {
+            groups.append(AIQuotaGroup(name: "Opus", weeklyRemaining: opus.remaining, weeklyResetTime: opus.resetISO))
+        }
+
+        guard !groups.isEmpty else {
+            return .failure(makeError("未获取到有效的 Claude 额度信息"))
+        }
+        return .success(AIQuotaSnapshot(groups: groups, updatedAt: Date()))
+    }
+}
+
+// MARK: - 4. Custom JavaScript Quota Script Runner (Node.js + Timeout-Protected JavaScriptCore Fallback)
+
+private final class LockedStringBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: String = ""
+
+    func set(_ str: String) {
+        lock.lock()
+        value = str
+        lock.unlock()
+    }
+
+    func get() -> String {
+        lock.lock()
+        defer { lock.unlock() }
+        return value
+    }
+}
+
+public enum AIQuotaJSScriptRunner {
+    private static let resultMarker = "__SABEEER_AI_QUOTA_RESULT__:"
+
+    private static func makeError(_ message: String) -> NSError {
+        NSError(domain: "AIQuotaJS", code: -1, userInfo: [NSLocalizedDescriptionKey: message])
+    }
+
+    public static func run(script: String, defaultLabel: String) async -> Result<AIQuotaSnapshot, Error> {
+        let trimmed = script.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            return .failure(makeError("JS 代码不能为空"))
+        }
+
+        let nodePath = await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .utility).async {
+                continuation.resume(returning: AIQuotaCLILocator.resolveExecutablePath(named: "node", allowLoginShell: true))
+            }
+        }
+
+        if let nodePath {
+            return await runWithNode(nodePath: nodePath, script: trimmed, defaultLabel: defaultLabel)
+        }
+        return await runWithJavaScriptCore(script: trimmed, defaultLabel: defaultLabel)
+    }
+
+    private static func runWithNode(nodePath: String, script: String, defaultLabel: String) async -> Result<AIQuotaSnapshot, Error> {
+        let wrapped = """
+        (async () => {
+          const __userFn = async () => {
+        \(script)
+          };
+          const __res = await __userFn();
+          if (__res !== undefined) {
+            process.stdout.write("\\n\(resultMarker)" + JSON.stringify(__res) + "\\n");
+          }
+        })().catch((err) => {
+          console.error(err && err.stack ? err.stack : String(err));
+          process.exit(1);
+        });
+        """
+
+        let res = await AIQuotaProcessRunner.run(
+            executablePath: nodePath,
+            arguments: ["-e", wrapped],
+            environment: AIQuotaCLILocator.enrichedEnvironment(forExecutablePath: nodePath),
+            timeout: 20.0
+        )
+
+        if let launchErr = res.launchError {
+            return .failure(makeError("无法启动 Node.js：\(launchErr.localizedDescription)"))
+        }
+        if res.timedOut {
+            return .failure(makeError("JS 脚本执行超时（超过 20 秒）"))
+        }
+
+        let outText = String(data: res.stdout, encoding: .utf8) ?? ""
+        let errText = String(data: res.stderr, encoding: .utf8)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+
+        guard res.terminationStatus == 0 else {
+            let msg = errText.isEmpty ? "脚本退出码 \(res.terminationStatus)" : String(errText.prefix(200))
+            return .failure(makeError("JS 执行出错：\(msg)"))
+        }
+
+        let lines = outText.components(separatedBy: .newlines).map { $0.trimmingCharacters(in: .whitespaces) }
+        if let markerLine = lines.last(where: { $0.hasPrefix(resultMarker) }) {
+            let jsonPart = String(markerLine.dropFirst(resultMarker.count))
+            return parseScriptResultJSON(jsonPart, defaultLabel: defaultLabel)
+        }
+        if let lastLine = lines.last(where: { !$0.isEmpty }) {
+            return parseScriptResultJSON(lastLine, defaultLabel: defaultLabel)
+        }
+        return .failure(makeError("JS 脚本未返回任何数据（请 return 一个 JSON 对象）"))
+    }
+
+    private static func runWithJavaScriptCore(script: String, defaultLabel: String) async -> Result<AIQuotaSnapshot, Error> {
+        await withCheckedContinuation { continuation in
+            let doneLock = NSLock()
+            var finished = false
+
+            func finishOnce(_ result: Result<AIQuotaSnapshot, Error>) {
+                doneLock.lock()
+                let shouldResume = !finished
+                finished = true
+                doneLock.unlock()
+                if shouldResume {
+                    continuation.resume(returning: result)
+                }
+            }
+
+            // Timeout guard (15s) so infinite loops cannot permanently hang the UI
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 15.0) {
+                finishOnce(.failure(makeError("JS 脚本执行超时（超过 15 秒）")))
+            }
+
+            DispatchQueue.global(qos: .utility).async {
+                let result = evaluateJSC(script: script, defaultLabel: defaultLabel)
+                finishOnce(result)
+            }
+        }
+    }
+
+    private static func evaluateJSC(script: String, defaultLabel: String) -> Result<AIQuotaSnapshot, Error> {
+        guard let ctx = JSContext() else {
+            return .failure(makeError("无法初始化内置 JSContext"))
+        }
+
+        var jsExceptionMessage: String?
+        ctx.exceptionHandler = { _, exception in
+            jsExceptionMessage = exception?.toString() ?? "JS 运行异常"
+        }
+
+        let httpRequestBlock: @convention(block) (String, String, [String: String]?, String?) -> String = { method, urlStr, headers, body in
+            guard let url = URL(string: urlStr) else { return "" }
+            var req = URLRequest(url: url)
+            req.httpMethod = method
+            req.timeoutInterval = 10
+            if let headers {
+                for (k, v) in headers {
+                    req.setValue(v, forHTTPHeaderField: k)
+                }
+            }
+            if let body, !body.isEmpty {
+                req.httpBody = body.data(using: .utf8)
+            }
+            let sem = DispatchSemaphore(value: 0)
+            let box = LockedStringBox()
+            let task = URLSession.shared.dataTask(with: req) { data, _, _ in
+                if let data, let str = String(data: data, encoding: .utf8) {
+                    box.set(str)
+                }
+                sem.signal()
+            }
+            task.resume()
+            if sem.wait(timeout: .now() + 12) == .timedOut {
+                task.cancel()
+            }
+            return box.get()
+        }
+        ctx.setObject(httpRequestBlock, forKeyedSubscript: "__nativeHttp" as NSString)
+        ctx.evaluateScript("""
+        function httpGet(url, headers) { return __nativeHttp("GET", url, headers || {}, ""); }
+        function httpPost(url, body, headers) {
+          var b = (typeof body === "string") ? body : JSON.stringify(body || {});
+          return __nativeHttp("POST", url, headers || {}, b);
+        }
+        """)
+
+        let wrapped = """
+        (function() {
+          var __res = (function() {
+        \(script)
+          })();
+          return (__res === undefined) ? "" : JSON.stringify(__res);
+        })()
+        """
+
+        let value = ctx.evaluateScript(wrapped)
+        if let ex = jsExceptionMessage {
+            return .failure(makeError("JS 执行出错：\(ex)"))
+        }
+        let raw = value?.toString() ?? ""
+        guard !raw.isEmpty && raw != "undefined" else {
+            return .failure(makeError("JS 脚本未返回数据（未安装 Node.js 时请使用同步 return + httpGet/httpPost）"))
+        }
+        return parseScriptResultJSON(raw, defaultLabel: defaultLabel)
+    }
+
+    static func parseScriptResultJSON(_ jsonText: String, defaultLabel: String) -> Result<AIQuotaSnapshot, Error> {
+        let trimmed = jsonText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let directNum = Double(trimmed) {
+            let frac = normalizeFraction(directNum)
+            return .success(AIQuotaSnapshot(
+                groups: [AIQuotaGroup(name: defaultLabel, fiveHourRemaining: frac)],
+                updatedAt: Date()
+            ))
+        }
+
+        guard let data = trimmed.data(using: .utf8),
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        else {
+            return .failure(makeError("JS 返回值不是有效的 JSON 对象：\(String(trimmed.prefix(80)))"))
+        }
+
+        let subtitle = (root["subtitle"] as? String) ?? (root["note"] as? String)
+
+        if let rawGroups = root["groups"] as? [[String: Any]], !rawGroups.isEmpty {
+            var groups: [AIQuotaGroup] = []
+            for g in rawGroups {
+                let name = (g["name"] as? String) ?? (g["label"] as? String) ?? defaultLabel
+                let fiveH = extractFraction(g, keys: ["fiveHourPercent", "five_hour_percent", "remainingPercent", "remaining_percent", "percent", "fiveHourRemaining", "remaining_fraction"])
+                let weekly = extractFraction(g, keys: ["weeklyPercent", "weekly_percent", "weeklyRemaining", "weekly_remaining"])
+                let fiveHReset = (g["fiveHourResetTime"] as? String) ?? (g["resetAt"] as? String) ?? (g["reset_time"] as? String)
+                let weeklyReset = (g["weeklyResetTime"] as? String) ?? (g["weekly_reset_time"] as? String)
+                if fiveH != nil || weekly != nil {
+                    groups.append(AIQuotaGroup(
+                        name: name,
+                        fiveHourRemaining: fiveH,
+                        fiveHourResetTime: fiveHReset,
+                        weeklyRemaining: weekly,
+                        weeklyResetTime: weeklyReset
+                    ))
+                }
+            }
+            if !groups.isEmpty {
+                return .success(AIQuotaSnapshot(groups: groups, subtitle: subtitle, updatedAt: Date()))
+            }
+        }
+
+        let label = (root["label"] as? String) ?? (root["name"] as? String) ?? defaultLabel
+        let primary = extractFraction(root, keys: ["remainingPercent", "remaining_percent", "fiveHourPercent", "percent", "remaining", "remaining_fraction"])
+        let weekly = extractFraction(root, keys: ["weeklyPercent", "weekly_percent", "weeklyRemaining"])
+        let resetAt = (root["resetAt"] as? String) ?? (root["resetTime"] as? String) ?? (root["reset_time"] as? String)
+        let weeklyReset = (root["weeklyResetTime"] as? String) ?? (root["weekly_reset_time"] as? String)
+
+        if primary != nil || weekly != nil {
+            let group = AIQuotaGroup(
+                name: label,
+                fiveHourRemaining: primary,
+                fiveHourResetTime: resetAt,
+                weeklyRemaining: weekly,
+                weeklyResetTime: weeklyReset
+            )
+            return .success(AIQuotaSnapshot(groups: [group], subtitle: subtitle, updatedAt: Date()))
+        }
+
+        if let sub = subtitle, !sub.isEmpty {
+            return .success(AIQuotaSnapshot(
+                groups: [AIQuotaGroup(name: label, fiveHourRemaining: nil, fiveHourResetTime: resetAt)],
+                subtitle: sub,
+                updatedAt: Date()
+            ))
+        }
+
+        return .failure(makeError("JSON 缺少 remainingPercent 或 groups 字段"))
+    }
+
+    private static func extractFraction(_ dict: [String: Any], keys: [String]) -> Double? {
+        for key in keys {
+            if let d = dict[key] as? Double { return normalizeFraction(d) }
+            if let i = dict[key] as? Int { return normalizeFraction(Double(i)) }
+            if let n = dict[key] as? NSNumber { return normalizeFraction(n.doubleValue) }
+        }
+        return nil
+    }
+
+    private static func normalizeFraction(_ raw: Double) -> Double {
+        if raw > 1.0 {
+            return min(max(raw / 100.0, 0.0), 1.0)
+        }
+        return min(max(raw, 0.0), 1.0)
+    }
+}

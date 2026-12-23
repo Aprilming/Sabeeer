@@ -24,6 +24,8 @@ public struct HotkeyConfig: Codable, Equatable, Hashable {
     public static let defaultLaunchpadPrevPage = HotkeyConfig(keyCode: 123, modifiers: 256)
     /// Default: Command + Right Arrow (keyCode 124, cmdKey 256)
     public static let defaultLaunchpadNextPage = HotkeyConfig(keyCode: 124, modifiers: 256)
+    /// Default: Option + Command + C (keyCode 8, optionKey 2048 | cmdKey 256)
+    public static let defaultMenuBarCalendar = HotkeyConfig(keyCode: 8, modifiers: 2048 | 256)
 
     public var displayString: String {
         var parts: [String] = []
@@ -1142,9 +1144,13 @@ public enum LaunchpadWidgetKind: String, Codable, Identifiable, Equatable, Hasha
     case digitalClock
     case weather
     case disk
+    case ssdHealth
     case battery
     case system
     case network
+    case agyQuota
+    case codexQuota
+    case claudeQuota
 
     public var id: String { rawValue }
 
@@ -1155,9 +1161,13 @@ public enum LaunchpadWidgetKind: String, Codable, Identifiable, Equatable, Hasha
         case .digitalClock: return "数字时钟"
         case .weather: return "实时天气"
         case .disk: return "磁盘使用量"
+        case .ssdHealth: return "SSD 磁盘损耗"
         case .battery: return "电池信息"
         case .system: return "CPU 与内存"
         case .network: return "实时网速"
+        case .agyQuota: return "Agy 额度"
+        case .codexQuota: return "Codex / ChatGPT 额度"
+        case .claudeQuota: return "Claude Code 额度"
         }
     }
 
@@ -1168,9 +1178,13 @@ public enum LaunchpadWidgetKind: String, Codable, Identifiable, Equatable, Hasha
         case .digitalClock: return "大号数字显示当前时、分、秒，每秒刷新"
         case .weather: return "显示当前城市温度、天气状况与高低温"
         case .disk: return "显示系统磁盘已用/可用容量与占比"
+        case .ssdHealth: return "原生读取 NVMe SMART 显示 SSD 损耗、健康度、写入量与温度"
         case .battery: return "显示电量百分比、充电功率与温度"
         case .system: return "显示实时 CPU 占用与内存使用量"
         case .network: return "显示当前下载/上传速率与本机 IP"
+        case .agyQuota: return "查询 Antigravity 账号模型额度（支持定时或手动刷新）"
+        case .codexQuota: return "查询 Codex / ChatGPT 订阅账号共享额度与重置时间"
+        case .claudeQuota: return "查询 Claude Code 订阅账号 5 小时与每周额度及重置时间"
         }
     }
 
@@ -1181,9 +1195,13 @@ public enum LaunchpadWidgetKind: String, Codable, Identifiable, Equatable, Hasha
         case .digitalClock: return "timer"
         case .weather: return "cloud.sun.fill"
         case .disk: return "internaldrive.fill"
+        case .ssdHealth: return "externaldrive.badge.checkmark"
         case .battery: return "battery.75"
         case .system: return "cpu.fill"
         case .network: return "network"
+        case .agyQuota: return "sparkles"
+        case .codexQuota: return "bolt.circle.fill"
+        case .claudeQuota: return "sun.max.fill"
         }
     }
 
@@ -1194,15 +1212,60 @@ public enum LaunchpadWidgetKind: String, Codable, Identifiable, Equatable, Hasha
         case .digitalClock: return "打开时钟"
         case .weather: return "刷新天气"
         case .disk: return "打开存储空间设置"
+        case .ssdHealth: return "打开磁盘工具"
         case .battery: return "打开电池设置"
         case .system: return "打开活动监视器"
         case .network: return "复制本机 IP"
+        case .agyQuota: return "刷新 Agy 额度"
+        case .codexQuota: return "刷新 Codex 额度"
+        case .claudeQuota: return "刷新 Claude 额度"
         }
     }
 
     public static let defaultEnabled: [LaunchpadWidgetKind] = [
         .clock, .analogClock, .digitalClock, .weather, .disk, .battery, .system,
     ]
+}
+
+public enum LaunchpadAgyQuotaRefreshInterval: Int, Codable, Equatable, Hashable, CaseIterable, Identifiable {
+    case manual = 0
+    case minutes5 = 5
+    case minutes15 = 15
+    case minutes30 = 30
+    case minutes60 = 60
+    case minutes120 = 120
+
+    public var id: Int { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .manual: return "仅手动点击"
+        case .minutes5: return "每 5 分钟"
+        case .minutes15: return "每 15 分钟"
+        case .minutes30: return "每 30 分钟"
+        case .minutes60: return "每 1 小时"
+        case .minutes120: return "每 2 小时"
+        }
+    }
+
+    public var intervalSeconds: TimeInterval? {
+        guard rawValue > 0 else { return nil }
+        return TimeInterval(rawValue * 60)
+    }
+}
+
+public enum LaunchpadWidgetStyle: String, Codable, Equatable, Hashable, CaseIterable, Identifiable {
+    case compact
+    case square
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .compact: return "长条"
+        case .square: return "方块"
+        }
+    }
 }
 
 public enum LaunchpadWidgetPosition: String, Codable, Equatable, Hashable, CaseIterable {
@@ -1303,10 +1366,18 @@ public struct LaunchpadConfig: Codable, Equatable {
     public var enabledWidgets: [LaunchpadWidgetKind]
     public var weatherCity: String
     public var showLunarDate: Bool
+    /// Refresh interval for Agy quota widget (manual or periodic).
+    public var agyQuotaRefreshInterval: LaunchpadAgyQuotaRefreshInterval
+    /// Refresh interval for Codex / ChatGPT quota widget (manual or periodic).
+    public var codexQuotaRefreshInterval: LaunchpadAgyQuotaRefreshInterval
+    /// Refresh interval for Claude Code quota widget (manual or periodic).
+    public var claudeQuotaRefreshInterval: LaunchpadAgyQuotaRefreshInterval
     /// Custom normalized widget center positions keyed by `LaunchpadWidgetKind.rawValue`.
     public var widgetPositions: [String: LaunchpadWidgetPoint]
     /// Custom widget click actions keyed by `LaunchpadWidgetKind.rawValue`.
     public var widgetClickConfigs: [String: LaunchpadWidgetClickConfig]
+    /// Per-widget visual card style (compact pill vs. iPhone-style square) keyed by `LaunchpadWidgetKind.rawValue`.
+    public var widgetStyles: [String: LaunchpadWidgetStyle]
     /// Catalog version used to enable newly introduced widgets once.
     private var widgetCatalogVersion: Int = LaunchpadConfig.currentWidgetCatalogVersion
 
@@ -1345,8 +1416,12 @@ public struct LaunchpadConfig: Codable, Equatable {
         enabledWidgets: [LaunchpadWidgetKind] = LaunchpadWidgetKind.defaultEnabled,
         weatherCity: String = "",
         showLunarDate: Bool = true,
+        agyQuotaRefreshInterval: LaunchpadAgyQuotaRefreshInterval = .minutes15,
+        codexQuotaRefreshInterval: LaunchpadAgyQuotaRefreshInterval = .minutes15,
+        claudeQuotaRefreshInterval: LaunchpadAgyQuotaRefreshInterval = .minutes15,
         widgetPositions: [String: LaunchpadWidgetPoint] = [:],
-        widgetClickConfigs: [String: LaunchpadWidgetClickConfig] = [:]
+        widgetClickConfigs: [String: LaunchpadWidgetClickConfig] = [:],
+        widgetStyles: [String: LaunchpadWidgetStyle] = [:]
     ) {
         self.enabled = enabled
         self.showInMenuBar = showInMenuBar
@@ -1380,8 +1455,12 @@ public struct LaunchpadConfig: Codable, Equatable {
         self.enabledWidgets = enabledWidgets
         self.weatherCity = weatherCity
         self.showLunarDate = showLunarDate
+        self.agyQuotaRefreshInterval = agyQuotaRefreshInterval
+        self.codexQuotaRefreshInterval = codexQuotaRefreshInterval
+        self.claudeQuotaRefreshInterval = claudeQuotaRefreshInterval
         self.widgetPositions = widgetPositions
         self.widgetClickConfigs = widgetClickConfigs
+        self.widgetStyles = widgetStyles
     }
 
     enum CodingKeys: String, CodingKey {
@@ -1395,7 +1474,8 @@ public struct LaunchpadConfig: Codable, Equatable {
         case rows, columns, iconSizeScale, gridMarginScale, folderWidthRatio, freeLayout
         case customAppLocations, hiddenApps
         case widgetsEnabled, widgetPosition, enabledWidgets, weatherCity, showLunarDate
-        case widgetPositions, widgetClickConfigs, widgetCatalogVersion
+        case agyQuotaRefreshInterval, codexQuotaRefreshInterval, claudeQuotaRefreshInterval
+        case widgetPositions, widgetClickConfigs, widgetStyles, widgetCatalogVersion
     }
 
     public init(from decoder: Decoder) throws {
@@ -1461,8 +1541,12 @@ public struct LaunchpadConfig: Codable, Equatable {
         self.enabledWidgets = decodedWidgets
         self.weatherCity = try c.decodeIfPresent(String.self, forKey: .weatherCity) ?? ""
         self.showLunarDate = try c.decodeIfPresent(Bool.self, forKey: .showLunarDate) ?? true
+        self.agyQuotaRefreshInterval = try c.decodeIfPresent(LaunchpadAgyQuotaRefreshInterval.self, forKey: .agyQuotaRefreshInterval) ?? .minutes15
+        self.codexQuotaRefreshInterval = try c.decodeIfPresent(LaunchpadAgyQuotaRefreshInterval.self, forKey: .codexQuotaRefreshInterval) ?? .minutes15
+        self.claudeQuotaRefreshInterval = try c.decodeIfPresent(LaunchpadAgyQuotaRefreshInterval.self, forKey: .claudeQuotaRefreshInterval) ?? .minutes15
         self.widgetPositions = try c.decodeIfPresent([String: LaunchpadWidgetPoint].self, forKey: .widgetPositions) ?? [:]
         self.widgetClickConfigs = try c.decodeIfPresent([String: LaunchpadWidgetClickConfig].self, forKey: .widgetClickConfigs) ?? [:]
+        self.widgetStyles = try c.decodeIfPresent([String: LaunchpadWidgetStyle].self, forKey: .widgetStyles) ?? [:]
     }
 
     public func customWidgetPosition(for kind: LaunchpadWidgetKind) -> LaunchpadWidgetPoint? {
@@ -1490,6 +1574,18 @@ public struct LaunchpadConfig: Codable, Equatable {
             widgetClickConfigs.removeValue(forKey: kind.rawValue)
         } else {
             widgetClickConfigs[kind.rawValue] = config
+        }
+    }
+
+    public func widgetStyle(for kind: LaunchpadWidgetKind) -> LaunchpadWidgetStyle {
+        widgetStyles[kind.rawValue] ?? .compact
+    }
+
+    public mutating func setWidgetStyle(_ style: LaunchpadWidgetStyle, for kind: LaunchpadWidgetKind) {
+        if style == .compact {
+            widgetStyles.removeValue(forKey: kind.rawValue)
+        } else {
+            widgetStyles[kind.rawValue] = style
         }
     }
 }
@@ -1788,6 +1884,436 @@ public struct FanControlConfig: Codable, Equatable {
     }
 }
 
+public enum CalendarMenuBarIconStyle: String, Codable, Equatable, Hashable, CaseIterable {
+    case filledDate
+    case outlinedDate
+    case grid
+    case minimal
+
+    public var displayName: String {
+        switch self {
+        case .filledDate: return "实心日期"
+        case .outlinedDate: return "描边日期"
+        case .grid: return "日历网格"
+        case .minimal: return "简约日历"
+        }
+    }
+}
+
+public enum CalendarWeekday: Int, Codable, Equatable, Hashable, CaseIterable {
+    case sunday = 0
+    case monday = 1
+    case tuesday = 2
+    case wednesday = 3
+    case thursday = 4
+    case friday = 5
+    case saturday = 6
+
+    public var shortName: String {
+        switch self {
+        case .sunday: return "日"
+        case .monday: return "一"
+        case .tuesday: return "二"
+        case .wednesday: return "三"
+        case .thursday: return "四"
+        case .friday: return "五"
+        case .saturday: return "六"
+        }
+    }
+
+    public var fullName: String {
+        switch self {
+        case .sunday: return "周日"
+        case .monday: return "周一"
+        case .tuesday: return "周二"
+        case .wednesday: return "周三"
+        case .thursday: return "周四"
+        case .friday: return "周五"
+        case .saturday: return "周六"
+        }
+    }
+}
+
+public enum CalendarWeekStart: Int, Codable, Equatable, Hashable, CaseIterable {
+    case sunday = 0
+    case monday = 1
+    case saturday = 6
+
+    public var weekday: CalendarWeekday {
+        CalendarWeekday(rawValue: rawValue) ?? .sunday
+    }
+
+    public var displayName: String {
+        switch self {
+        case .sunday: return "星期天"
+        case .monday: return "星期一"
+        case .saturday: return "星期六"
+        }
+    }
+
+    public var orderedWeekdays: [CalendarWeekday] {
+        (0..<7).compactMap { offset in
+            CalendarWeekday(rawValue: (weekday.rawValue + offset) % 7)
+        }
+    }
+}
+
+public enum CalendarThemeMode: String, Codable, Equatable, Hashable, CaseIterable {
+    case system
+    case light
+    case dark
+
+    public var displayName: String {
+        switch self {
+        case .system: return "跟随系统"
+        case .light: return "浅色"
+        case .dark: return "深色"
+        }
+    }
+}
+
+public enum CalendarFontSize: String, Codable, Equatable, Hashable, CaseIterable {
+    case small
+    case medium
+    case large
+
+    public var displayName: String {
+        switch self {
+        case .small: return "小"
+        case .medium: return "中"
+        case .large: return "大"
+        }
+    }
+}
+
+public struct CalendarConfig: Codable, Equatable {
+    public var enabled: Bool
+    /// Global hotkey used to toggle the calendar popover.
+    public var hotkey: HotkeyConfig?
+    /// Play a short sound on every hour while the module is running.
+    public var hourlyChimeEnabled: Bool
+    /// Whether the event list under the month grid is visible.
+    public var showEventList: Bool
+    /// How many days the event list covers (0 = do not show events, max 31).
+    public var eventListDays: Int
+    public var showEventLocation: Bool
+    public var showDaysWithoutEvents: Bool
+    public var showCompletedReminders: Bool
+    public var showOverdueRemindersAtTop: Bool
+    /// Prefixed calendar entry identifiers that are hidden from the popover ("event:..." / "reminder:...").
+    public var disabledCalendarIDs: [String]
+    public var theme: CalendarThemeMode
+    public var fontSize: CalendarFontSize
+    public var menuBarIconStyle: CalendarMenuBarIconStyle
+    public var menuBarDateFormat: String
+    /// Hide the icon and only show the formatted date text in the menu bar.
+    public var hideMenuBarIcon: Bool
+    public var showMonthInIcon: Bool
+    public var showWeekdayInIcon: Bool
+    public var weekStart: CalendarWeekStart
+    public var highlightedWeekdays: [CalendarWeekday]
+    public var showMonthOutline: Bool
+    public var showEventDots: Bool
+    public var coloredEventDots: Bool
+    public var showWeekNumbers: Bool
+
+    public static let defaultDateFormat = "M/d E"
+    public static let allowedEventListDays: [Int] = [0, 1, 2, 3, 5, 7, 14, 31]
+    public static let maxEventListDays = 31
+
+    public init(
+        enabled: Bool = true,
+        hotkey: HotkeyConfig? = .defaultMenuBarCalendar,
+        hourlyChimeEnabled: Bool = false,
+        showEventList: Bool = true,
+        eventListDays: Int = 1,
+        showEventLocation: Bool = true,
+        showDaysWithoutEvents: Bool = false,
+        showCompletedReminders: Bool = false,
+        showOverdueRemindersAtTop: Bool = true,
+        disabledCalendarIDs: [String] = [],
+        theme: CalendarThemeMode = .system,
+        fontSize: CalendarFontSize = .medium,
+        menuBarIconStyle: CalendarMenuBarIconStyle = .filledDate,
+        menuBarDateFormat: String = CalendarConfig.defaultDateFormat,
+        hideMenuBarIcon: Bool = false,
+        showMonthInIcon: Bool = false,
+        showWeekdayInIcon: Bool = false,
+        weekStart: CalendarWeekStart = .sunday,
+        highlightedWeekdays: [CalendarWeekday] = [.sunday],
+        showMonthOutline: Bool = true,
+        showEventDots: Bool = true,
+        coloredEventDots: Bool = true,
+        showWeekNumbers: Bool = false
+    ) {
+        self.enabled = enabled
+        self.hotkey = hotkey
+        self.hourlyChimeEnabled = hourlyChimeEnabled
+        self.showEventList = showEventList
+        self.eventListDays = Self.normalizedEventListDays(eventListDays)
+        self.showEventLocation = showEventLocation
+        self.showDaysWithoutEvents = showDaysWithoutEvents
+        self.showCompletedReminders = showCompletedReminders
+        self.showOverdueRemindersAtTop = showOverdueRemindersAtTop
+        self.disabledCalendarIDs = Self.normalizedCalendarIDs(disabledCalendarIDs)
+        self.theme = theme
+        self.fontSize = fontSize
+        self.menuBarIconStyle = menuBarIconStyle
+        self.menuBarDateFormat = menuBarDateFormat
+        self.hideMenuBarIcon = hideMenuBarIcon
+        self.showMonthInIcon = showMonthInIcon
+        self.showWeekdayInIcon = showWeekdayInIcon
+        self.weekStart = weekStart
+        self.highlightedWeekdays = Self.normalizedHighlightedWeekdays(highlightedWeekdays)
+        self.showMonthOutline = showMonthOutline
+        self.showEventDots = showEventDots
+        self.coloredEventDots = coloredEventDots
+        self.showWeekNumbers = showWeekNumbers
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case enabled, hotkey, hourlyChimeEnabled, showEventList, eventListDays
+        case showEventLocation, showDaysWithoutEvents, showCompletedReminders
+        case showOverdueRemindersAtTop, disabledCalendarIDs, theme, fontSize
+        case menuBarIconStyle, menuBarDateFormat, hideMenuBarIcon
+        case showMonthInIcon, showWeekdayInIcon, weekStart, highlightedWeekdays
+        case showMonthOutline, showEventDots, coloredEventDots, showWeekNumbers
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
+        if c.contains(.hotkey) {
+            self.hotkey = try c.decodeIfPresent(HotkeyConfig.self, forKey: .hotkey)
+        } else {
+            self.hotkey = .defaultMenuBarCalendar
+        }
+        self.hourlyChimeEnabled = try c.decodeIfPresent(Bool.self, forKey: .hourlyChimeEnabled) ?? false
+        self.showEventList = try c.decodeIfPresent(Bool.self, forKey: .showEventList) ?? true
+        let rawDays = try c.decodeIfPresent(Int.self, forKey: .eventListDays) ?? 1
+        self.eventListDays = Self.normalizedEventListDays(rawDays)
+        self.showEventLocation = try c.decodeIfPresent(Bool.self, forKey: .showEventLocation) ?? true
+        self.showDaysWithoutEvents = try c.decodeIfPresent(Bool.self, forKey: .showDaysWithoutEvents) ?? false
+        self.showCompletedReminders = try c.decodeIfPresent(Bool.self, forKey: .showCompletedReminders) ?? false
+        self.showOverdueRemindersAtTop = try c.decodeIfPresent(Bool.self, forKey: .showOverdueRemindersAtTop) ?? true
+        let rawDisabled = try c.decodeIfPresent([String].self, forKey: .disabledCalendarIDs) ?? []
+        self.disabledCalendarIDs = Self.normalizedCalendarIDs(rawDisabled)
+        self.theme = (try? c.decodeIfPresent(CalendarThemeMode.self, forKey: .theme)) ?? .system
+        self.fontSize = (try? c.decodeIfPresent(CalendarFontSize.self, forKey: .fontSize)) ?? .medium
+        self.menuBarIconStyle = (try? c.decodeIfPresent(CalendarMenuBarIconStyle.self, forKey: .menuBarIconStyle)) ?? .filledDate
+        self.menuBarDateFormat = try c.decodeIfPresent(String.self, forKey: .menuBarDateFormat) ?? Self.defaultDateFormat
+        self.hideMenuBarIcon = try c.decodeIfPresent(Bool.self, forKey: .hideMenuBarIcon) ?? false
+        self.showMonthInIcon = try c.decodeIfPresent(Bool.self, forKey: .showMonthInIcon) ?? false
+        self.showWeekdayInIcon = try c.decodeIfPresent(Bool.self, forKey: .showWeekdayInIcon) ?? false
+        self.weekStart = (try? c.decodeIfPresent(CalendarWeekStart.self, forKey: .weekStart)) ?? .sunday
+        let rawHighlighted = (try? c.decodeIfPresent([CalendarWeekday].self, forKey: .highlightedWeekdays)) ?? [.sunday]
+        self.highlightedWeekdays = Self.normalizedHighlightedWeekdays(rawHighlighted)
+        self.showMonthOutline = try c.decodeIfPresent(Bool.self, forKey: .showMonthOutline) ?? true
+        self.showEventDots = try c.decodeIfPresent(Bool.self, forKey: .showEventDots) ?? true
+        self.coloredEventDots = try c.decodeIfPresent(Bool.self, forKey: .coloredEventDots) ?? true
+        self.showWeekNumbers = try c.decodeIfPresent(Bool.self, forKey: .showWeekNumbers) ?? false
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(enabled, forKey: .enabled)
+        // Encode the optional explicitly so a cleared hotkey persists as `null`
+        // instead of being omitted (which would revive the default on next launch).
+        try c.encode(hotkey, forKey: .hotkey)
+        try c.encode(hourlyChimeEnabled, forKey: .hourlyChimeEnabled)
+        try c.encode(showEventList, forKey: .showEventList)
+        try c.encode(eventListDays, forKey: .eventListDays)
+        try c.encode(showEventLocation, forKey: .showEventLocation)
+        try c.encode(showDaysWithoutEvents, forKey: .showDaysWithoutEvents)
+        try c.encode(showCompletedReminders, forKey: .showCompletedReminders)
+        try c.encode(showOverdueRemindersAtTop, forKey: .showOverdueRemindersAtTop)
+        try c.encode(disabledCalendarIDs, forKey: .disabledCalendarIDs)
+        try c.encode(theme, forKey: .theme)
+        try c.encode(fontSize, forKey: .fontSize)
+        try c.encode(menuBarIconStyle, forKey: .menuBarIconStyle)
+        try c.encode(menuBarDateFormat, forKey: .menuBarDateFormat)
+        try c.encode(hideMenuBarIcon, forKey: .hideMenuBarIcon)
+        try c.encode(showMonthInIcon, forKey: .showMonthInIcon)
+        try c.encode(showWeekdayInIcon, forKey: .showWeekdayInIcon)
+        try c.encode(weekStart, forKey: .weekStart)
+        try c.encode(highlightedWeekdays, forKey: .highlightedWeekdays)
+        try c.encode(showMonthOutline, forKey: .showMonthOutline)
+        try c.encode(showEventDots, forKey: .showEventDots)
+        try c.encode(coloredEventDots, forKey: .coloredEventDots)
+        try c.encode(showWeekNumbers, forKey: .showWeekNumbers)
+    }
+
+    public var effectiveDateFormat: String {
+        let trimmed = menuBarDateFormat.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? Self.defaultDateFormat : trimmed
+    }
+
+    public func isCalendarVisible(entryID: String) -> Bool {
+        !disabledCalendarIDs.contains(entryID)
+    }
+
+    public mutating func setCalendarVisible(_ visible: Bool, entryID: String) {
+        if visible {
+            disabledCalendarIDs.removeAll { $0 == entryID }
+        } else if !disabledCalendarIDs.contains(entryID) {
+            disabledCalendarIDs.append(entryID)
+            disabledCalendarIDs.sort()
+        }
+    }
+
+    public mutating func toggleWeekdayHighlight(_ weekday: CalendarWeekday) {
+        if let idx = highlightedWeekdays.firstIndex(of: weekday) {
+            highlightedWeekdays.remove(at: idx)
+        } else {
+            highlightedWeekdays = Self.normalizedHighlightedWeekdays(highlightedWeekdays + [weekday])
+        }
+    }
+
+    public static func normalizedEventListDays(_ raw: Int) -> Int {
+        if raw <= 0 { return 0 }
+        let allowed = allowedEventListDays
+        if allowed.contains(raw) { return raw }
+        return allowed.last(where: { $0 <= raw }) ?? 1
+    }
+
+    public static func normalizedHighlightedWeekdays(_ days: [CalendarWeekday]) -> [CalendarWeekday] {
+        let unique = Set(days)
+        return CalendarWeekday.allCases.filter { unique.contains($0) }
+    }
+
+    public static func normalizedCalendarIDs(_ ids: [String]) -> [String] {
+        Array(Set(ids.filter { !$0.isEmpty })).sorted()
+    }
+}
+
+public struct AIQuotaCustomScript: Codable, Identifiable, Equatable, Hashable {
+    public var id: UUID
+    public var name: String
+    public var enabled: Bool
+    public var script: String
+    public var refreshInterval: LaunchpadAgyQuotaRefreshInterval
+
+    public init(
+        id: UUID = UUID(),
+        name: String = "自定义查询",
+        enabled: Bool = true,
+        script: String = AIQuotaCustomScript.defaultTemplate,
+        refreshInterval: LaunchpadAgyQuotaRefreshInterval = .minutes15
+    ) {
+        self.id = id
+        self.name = name
+        self.enabled = enabled
+        self.script = script
+        self.refreshInterval = refreshInterval
+    }
+
+    public var providerID: String {
+        "js:\(id.uuidString)"
+    }
+
+    public static let defaultTemplate = """
+// 支持 async/await 与 fetch()（本机已安装 Node.js）
+// 返回 JSON 对象，支持以下两种格式：
+// 格式 1（简洁）：{ label: "我的 AI", remainingPercent: 82, weeklyPercent: 60, resetAt: "2026-12-24T12:00:00Z", subtitle: "余额 ¥42.5" }
+// 格式 2（多组）：{ groups: [{ name: "GPT-5", fiveHourPercent: 80, weeklyPercent: 55, fiveHourResetTime: "2026-12-23T22:00:00Z" }] }
+
+const res = await fetch("https://api.example.com/v1/quota", {
+  headers: {
+    "Authorization": "Bearer YOUR_API_KEY"
+  }
+});
+const data = await res.json();
+
+return {
+  label: "示例 API",
+  remainingPercent: data.remaining_percent ?? 100,
+  weeklyPercent: data.weekly_percent,
+  resetAt: data.reset_at,
+  subtitle: data.balance ? `余额 ${data.balance}` : undefined
+};
+"""
+
+    public static let jscSyncTemplate = """
+// 内置 JavaScriptCore 模式（同步执行，不支持顶层 await/fetch，请使用内置 httpGet / httpPost）
+// 返回 JSON 对象，支持以下两种格式：
+// 格式 1（简洁）：{ label: "我的 AI", remainingPercent: 82, weeklyPercent: 60, resetAt: "2026-12-24T12:00:00Z", subtitle: "余额 ¥42.5" }
+// 格式 2（多组）：{ groups: [{ name: "GPT-5", fiveHourPercent: 80, weeklyPercent: 55, fiveHourResetTime: "2026-12-23T22:00:00Z" }] }
+
+var text = httpGet("https://api.example.com/v1/quota", {
+  "Authorization": "Bearer YOUR_API_KEY"
+});
+var data = JSON.parse(text || "{}");
+
+return {
+  label: "示例 API",
+  remainingPercent: data.remaining_percent != null ? data.remaining_percent : 100,
+  weeklyPercent: data.weekly_percent,
+  resetAt: data.reset_at,
+  subtitle: data.balance ? ("余额 " + data.balance) : undefined
+};
+"""
+}
+
+public struct AIQuotaConfig: Codable, Equatable {
+    public var enabled: Bool
+    public var showInMenuBar: Bool
+    /// Provider ID shown in the menu bar: "agy", "codex", "claude", or "js:<UUID>".
+    public var defaultProviderID: String
+    public var agyEnabled: Bool
+    public var agyRefreshInterval: LaunchpadAgyQuotaRefreshInterval
+    public var codexEnabled: Bool
+    public var codexRefreshInterval: LaunchpadAgyQuotaRefreshInterval
+    public var claudeEnabled: Bool
+    public var claudeRefreshInterval: LaunchpadAgyQuotaRefreshInterval
+    public var customScripts: [AIQuotaCustomScript]
+
+    public init(
+        enabled: Bool = false,
+        showInMenuBar: Bool = true,
+        defaultProviderID: String = "agy",
+        agyEnabled: Bool = false,
+        agyRefreshInterval: LaunchpadAgyQuotaRefreshInterval = .minutes15,
+        codexEnabled: Bool = false,
+        codexRefreshInterval: LaunchpadAgyQuotaRefreshInterval = .minutes15,
+        claudeEnabled: Bool = false,
+        claudeRefreshInterval: LaunchpadAgyQuotaRefreshInterval = .minutes15,
+        customScripts: [AIQuotaCustomScript] = []
+    ) {
+        self.enabled = enabled
+        self.showInMenuBar = showInMenuBar
+        self.defaultProviderID = defaultProviderID
+        self.agyEnabled = agyEnabled
+        self.agyRefreshInterval = agyRefreshInterval
+        self.codexEnabled = codexEnabled
+        self.codexRefreshInterval = codexRefreshInterval
+        self.claudeEnabled = claudeEnabled
+        self.claudeRefreshInterval = claudeRefreshInterval
+        self.customScripts = customScripts
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case enabled, showInMenuBar, defaultProviderID
+        case agyEnabled, agyRefreshInterval
+        case codexEnabled, codexRefreshInterval
+        case claudeEnabled, claudeRefreshInterval
+        case customScripts
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? false
+        self.showInMenuBar = try c.decodeIfPresent(Bool.self, forKey: .showInMenuBar) ?? true
+        self.defaultProviderID = try c.decodeIfPresent(String.self, forKey: .defaultProviderID) ?? "agy"
+        self.agyEnabled = try c.decodeIfPresent(Bool.self, forKey: .agyEnabled) ?? false
+        self.agyRefreshInterval = try c.decodeIfPresent(LaunchpadAgyQuotaRefreshInterval.self, forKey: .agyRefreshInterval) ?? .minutes15
+        self.codexEnabled = try c.decodeIfPresent(Bool.self, forKey: .codexEnabled) ?? false
+        self.codexRefreshInterval = try c.decodeIfPresent(LaunchpadAgyQuotaRefreshInterval.self, forKey: .codexRefreshInterval) ?? .minutes15
+        self.claudeEnabled = try c.decodeIfPresent(Bool.self, forKey: .claudeEnabled) ?? false
+        self.claudeRefreshInterval = try c.decodeIfPresent(LaunchpadAgyQuotaRefreshInterval.self, forKey: .claudeRefreshInterval) ?? .minutes15
+        self.customScripts = try c.decodeIfPresent([AIQuotaCustomScript].self, forKey: .customScripts) ?? []
+    }
+}
+
 public struct AppConfig: Codable, Equatable {
     public var launchAtLogin: Bool
     public var showMenuBarIcon: Bool
@@ -1800,6 +2326,8 @@ public struct AppConfig: Codable, Equatable {
     public var battery: BatteryConfig
     public var fanControl: FanControlConfig
     public var launchpad: LaunchpadConfig
+    public var menuBarCalendar: CalendarConfig
+    public var aiQuota: AIQuotaConfig
 
     public init(
         launchAtLogin: Bool = false,
@@ -1812,7 +2340,9 @@ public struct AppConfig: Codable, Equatable {
         screenshot: ScreenshotConfig = ScreenshotConfig(),
         battery: BatteryConfig = BatteryConfig(),
         fanControl: FanControlConfig = FanControlConfig(),
-        launchpad: LaunchpadConfig = LaunchpadConfig()
+        launchpad: LaunchpadConfig = LaunchpadConfig(),
+        menuBarCalendar: CalendarConfig = CalendarConfig(),
+        aiQuota: AIQuotaConfig = AIQuotaConfig()
     ) {
         self.launchAtLogin = launchAtLogin
         self.showMenuBarIcon = showMenuBarIcon
@@ -1825,10 +2355,12 @@ public struct AppConfig: Codable, Equatable {
         self.battery = battery
         self.fanControl = fanControl
         self.launchpad = launchpad
+        self.menuBarCalendar = menuBarCalendar
+        self.aiQuota = aiQuota
     }
 
     enum CodingKeys: String, CodingKey {
-        case launchAtLogin, showMenuBarIcon, confirmBeforeQuit, superRightClick, quickShelf, clipboard, menuBar, screenshot, battery, fanControl, launchpad
+        case launchAtLogin, showMenuBarIcon, confirmBeforeQuit, superRightClick, quickShelf, clipboard, menuBar, screenshot, battery, fanControl, launchpad, menuBarCalendar, aiQuota
     }
 
     public init(from decoder: Decoder) throws {
@@ -1844,5 +2376,7 @@ public struct AppConfig: Codable, Equatable {
         self.battery = try c.decodeIfPresent(BatteryConfig.self, forKey: .battery) ?? BatteryConfig()
         self.fanControl = try c.decodeIfPresent(FanControlConfig.self, forKey: .fanControl) ?? FanControlConfig()
         self.launchpad = try c.decodeIfPresent(LaunchpadConfig.self, forKey: .launchpad) ?? LaunchpadConfig()
+        self.menuBarCalendar = try c.decodeIfPresent(CalendarConfig.self, forKey: .menuBarCalendar) ?? CalendarConfig()
+        self.aiQuota = try c.decodeIfPresent(AIQuotaConfig.self, forKey: .aiQuota) ?? AIQuotaConfig()
     }
 }
