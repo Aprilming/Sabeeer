@@ -20,6 +20,7 @@ public final class LaunchpadStatusBarController: NSObject {
     private func installIfNeeded() {
         guard statusItem == nil else { return }
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        item.autosaveName = "com.ming.sabeeer.launchpad.statusitem"
         if let button = item.button {
             let img = NSImage(systemSymbolName: "square.grid.3x3.fill", accessibilityDescription: "经典启动台")
             img?.isTemplate = true

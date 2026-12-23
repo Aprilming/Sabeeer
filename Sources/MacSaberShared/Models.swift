@@ -1494,6 +1494,300 @@ public struct LaunchpadConfig: Codable, Equatable {
     }
 }
 
+public enum FanControlMode: String, Codable, Equatable, Hashable, CaseIterable {
+    case auto
+    case constantRPM
+    case sensorBased
+
+    public var displayName: String {
+        switch self {
+        case .auto: return "自动"
+        case .constantRPM: return "恒定转速"
+        case .sensorBased: return "基于传感器"
+        }
+    }
+}
+
+public enum FanTemperatureUnit: String, Codable, Equatable, Hashable, CaseIterable {
+    case celsius
+    case fahrenheit
+
+    public var displayName: String {
+        switch self {
+        case .celsius: return "摄氏度 (°C)"
+        case .fahrenheit: return "华氏度 (°F)"
+        }
+    }
+
+    public var symbol: String {
+        switch self {
+        case .celsius: return "°C"
+        case .fahrenheit: return "°F"
+        }
+    }
+
+    public func convert(_ celsius: Double) -> Double {
+        switch self {
+        case .celsius: return celsius
+        case .fahrenheit: return celsius * 9.0 / 5.0 + 32.0
+        }
+    }
+
+    public func format(_ celsius: Double, decimals: Int = 0) -> String {
+        let v = convert(celsius)
+        if decimals <= 0 {
+            return "\(Int(v.rounded()))\(symbol)"
+        }
+        return String(format: "%.\(decimals)f%@", v, symbol)
+    }
+}
+
+public enum FanMenuBarDisplayStyle: String, Codable, Equatable, Hashable, CaseIterable {
+    case iconRPMAndTemp
+    case rpmAndTemp
+    case stackedRPMAndTemp
+    case iconAndRPM
+    case iconAndTemp
+    case iconOnly
+
+    public var displayName: String {
+        switch self {
+        case .iconRPMAndTemp: return "图标 + 转速 + 温度"
+        case .rpmAndTemp: return "转速 / 温度（简洁）"
+        case .stackedRPMAndTemp: return "图标 + 双行紧凑"
+        case .iconAndRPM: return "图标 + 转速"
+        case .iconAndTemp: return "图标 + 温度"
+        case .iconOnly: return "仅图标"
+        }
+    }
+}
+
+public struct FanRuleConfig: Codable, Equatable, Hashable {
+    public var fanIndex: Int
+    public var mode: FanControlMode
+    public var constantRPM: Int
+    public var sensorID: String
+    public var startTempCelsius: Double
+    public var maxTempCelsius: Double
+
+    public static let defaultSensorID = "virtual:cpu_avg"
+
+    public init(
+        fanIndex: Int,
+        mode: FanControlMode = .auto,
+        constantRPM: Int = 2000,
+        sensorID: String = FanRuleConfig.defaultSensorID,
+        startTempCelsius: Double = 50.0,
+        maxTempCelsius: Double = 80.0
+    ) {
+        self.fanIndex = max(0, fanIndex)
+        self.mode = mode
+        self.constantRPM = max(0, constantRPM)
+        self.sensorID = sensorID.isEmpty ? Self.defaultSensorID : sensorID
+        let clampedStart = min(max(startTempCelsius, 20.0), 95.0)
+        self.startTempCelsius = clampedStart
+        self.maxTempCelsius = min(max(maxTempCelsius, clampedStart + 5.0), 105.0)
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case fanIndex, mode, constantRPM, sensorID, startTempCelsius, maxTempCelsius
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.fanIndex = max(0, try c.decodeIfPresent(Int.self, forKey: .fanIndex) ?? 0)
+        self.mode = try c.decodeIfPresent(FanControlMode.self, forKey: .mode) ?? .auto
+        self.constantRPM = max(0, try c.decodeIfPresent(Int.self, forKey: .constantRPM) ?? 2000)
+        let rawSensor = try c.decodeIfPresent(String.self, forKey: .sensorID) ?? Self.defaultSensorID
+        self.sensorID = rawSensor.isEmpty ? Self.defaultSensorID : rawSensor
+        let rawStart = try c.decodeIfPresent(Double.self, forKey: .startTempCelsius) ?? 50.0
+        let clampedStart = min(max(rawStart, 20.0), 95.0)
+        self.startTempCelsius = clampedStart
+        let rawMax = try c.decodeIfPresent(Double.self, forKey: .maxTempCelsius) ?? 80.0
+        self.maxTempCelsius = min(max(rawMax, clampedStart + 5.0), 105.0)
+    }
+}
+
+public struct FanPreset: Codable, Identifiable, Equatable, Hashable {
+    public var id: UUID
+    public var name: String
+    public var rules: [FanRuleConfig]
+
+    public init(id: UUID = UUID(), name: String, rules: [FanRuleConfig]) {
+        self.id = id
+        self.name = name
+        self.rules = rules
+    }
+
+    public static let builtinAutoID = "builtin:auto"
+    public static let builtinFullBlastID = "builtin:full_blast"
+    public static let customActiveID = "custom"
+
+    public static var defaultPresets: [FanPreset] {
+        [
+            FanPreset(
+                id: UUID(uuidString: "A1000001-0000-4000-8000-000000000001")!,
+                name: "均衡温控",
+                rules: [
+                    FanRuleConfig(
+                        fanIndex: 0,
+                        mode: .sensorBased,
+                        constantRPM: 2000,
+                        sensorID: FanRuleConfig.defaultSensorID,
+                        startTempCelsius: 50,
+                        maxTempCelsius: 80
+                    ),
+                    FanRuleConfig(
+                        fanIndex: 1,
+                        mode: .sensorBased,
+                        constantRPM: 2000,
+                        sensorID: FanRuleConfig.defaultSensorID,
+                        startTempCelsius: 50,
+                        maxTempCelsius: 80
+                    ),
+                ]
+            ),
+            FanPreset(
+                id: UUID(uuidString: "A1000001-0000-4000-8000-000000000002")!,
+                name: "静音优先",
+                rules: [
+                    FanRuleConfig(
+                        fanIndex: 0,
+                        mode: .sensorBased,
+                        constantRPM: 1500,
+                        sensorID: FanRuleConfig.defaultSensorID,
+                        startTempCelsius: 60,
+                        maxTempCelsius: 88
+                    ),
+                    FanRuleConfig(
+                        fanIndex: 1,
+                        mode: .sensorBased,
+                        constantRPM: 1500,
+                        sensorID: FanRuleConfig.defaultSensorID,
+                        startTempCelsius: 60,
+                        maxTempCelsius: 88
+                    ),
+                ]
+            ),
+            FanPreset(
+                id: UUID(uuidString: "A1000001-0000-4000-8000-000000000003")!,
+                name: "强效散热",
+                rules: [
+                    FanRuleConfig(
+                        fanIndex: 0,
+                        mode: .sensorBased,
+                        constantRPM: 3000,
+                        sensorID: FanRuleConfig.defaultSensorID,
+                        startTempCelsius: 42,
+                        maxTempCelsius: 70
+                    ),
+                    FanRuleConfig(
+                        fanIndex: 1,
+                        mode: .sensorBased,
+                        constantRPM: 3000,
+                        sensorID: FanRuleConfig.defaultSensorID,
+                        startTempCelsius: 42,
+                        maxTempCelsius: 70
+                    ),
+                ]
+            ),
+        ]
+    }
+}
+
+public struct FanControlConfig: Codable, Equatable {
+    public var enabled: Bool
+    public var showInMenuBar: Bool
+    public var menuBarStyle: FanMenuBarDisplayStyle
+    public var coloredMenuBarIcon: Bool
+    public var menuBarFanIndex: Int
+    public var menuBarSensorID: String
+    public var temperatureUnit: FanTemperatureUnit
+    public var pollIntervalSeconds: Double
+    public var restoreAutoOnQuit: Bool
+    public var overheatFailsafeCelsius: Int
+    public var activePresetID: String
+    public var fanRules: [FanRuleConfig]
+    public var presets: [FanPreset]
+
+    public init(
+        enabled: Bool = true,
+        showInMenuBar: Bool = true,
+        menuBarStyle: FanMenuBarDisplayStyle = .iconRPMAndTemp,
+        coloredMenuBarIcon: Bool = true,
+        menuBarFanIndex: Int = 0,
+        menuBarSensorID: String = FanRuleConfig.defaultSensorID,
+        temperatureUnit: FanTemperatureUnit = .celsius,
+        pollIntervalSeconds: Double = 2.0,
+        restoreAutoOnQuit: Bool = true,
+        overheatFailsafeCelsius: Int = 95,
+        activePresetID: String = FanPreset.builtinAutoID,
+        fanRules: [FanRuleConfig] = [],
+        presets: [FanPreset] = FanPreset.defaultPresets
+    ) {
+        self.enabled = enabled
+        self.showInMenuBar = showInMenuBar
+        self.menuBarStyle = menuBarStyle
+        self.coloredMenuBarIcon = coloredMenuBarIcon
+        self.menuBarFanIndex = max(0, menuBarFanIndex)
+        self.menuBarSensorID = menuBarSensorID.isEmpty ? FanRuleConfig.defaultSensorID : menuBarSensorID
+        self.temperatureUnit = temperatureUnit
+        self.pollIntervalSeconds = min(max(pollIntervalSeconds, 1.0), 10.0)
+        self.restoreAutoOnQuit = restoreAutoOnQuit
+        self.overheatFailsafeCelsius = min(max(overheatFailsafeCelsius, 80), 105)
+        self.activePresetID = activePresetID
+        self.fanRules = fanRules
+        self.presets = presets
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case enabled, showInMenuBar, menuBarStyle, coloredMenuBarIcon
+        case menuBarFanIndex, menuBarSensorID, temperatureUnit
+        case pollIntervalSeconds, restoreAutoOnQuit, overheatFailsafeCelsius
+        case activePresetID, fanRules, presets
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
+        self.showInMenuBar = try c.decodeIfPresent(Bool.self, forKey: .showInMenuBar) ?? true
+        self.menuBarStyle = try c.decodeIfPresent(FanMenuBarDisplayStyle.self, forKey: .menuBarStyle) ?? .iconRPMAndTemp
+        self.coloredMenuBarIcon = try c.decodeIfPresent(Bool.self, forKey: .coloredMenuBarIcon) ?? true
+        self.menuBarFanIndex = max(0, try c.decodeIfPresent(Int.self, forKey: .menuBarFanIndex) ?? 0)
+        let rawSensor = try c.decodeIfPresent(String.self, forKey: .menuBarSensorID) ?? FanRuleConfig.defaultSensorID
+        self.menuBarSensorID = rawSensor.isEmpty ? FanRuleConfig.defaultSensorID : rawSensor
+        self.temperatureUnit = try c.decodeIfPresent(FanTemperatureUnit.self, forKey: .temperatureUnit) ?? .celsius
+        let rawPoll = try c.decodeIfPresent(Double.self, forKey: .pollIntervalSeconds) ?? 2.0
+        self.pollIntervalSeconds = min(max(rawPoll, 1.0), 10.0)
+        self.restoreAutoOnQuit = try c.decodeIfPresent(Bool.self, forKey: .restoreAutoOnQuit) ?? true
+        let rawFailsafe = try c.decodeIfPresent(Int.self, forKey: .overheatFailsafeCelsius) ?? 95
+        self.overheatFailsafeCelsius = min(max(rawFailsafe, 80), 105)
+        self.activePresetID = try c.decodeIfPresent(String.self, forKey: .activePresetID) ?? FanPreset.builtinAutoID
+        self.fanRules = try c.decodeIfPresent([FanRuleConfig].self, forKey: .fanRules) ?? []
+        self.presets = try c.decodeIfPresent([FanPreset].self, forKey: .presets) ?? FanPreset.defaultPresets
+    }
+
+    public func rule(for fanIndex: Int) -> FanRuleConfig {
+        fanRules.first(where: { $0.fanIndex == fanIndex }) ?? FanRuleConfig(fanIndex: fanIndex, mode: .auto)
+    }
+
+    public mutating func setRule(_ rule: FanRuleConfig) {
+        if let idx = fanRules.firstIndex(where: { $0.fanIndex == rule.fanIndex }) {
+            fanRules[idx] = rule
+        } else {
+            fanRules.append(rule)
+            fanRules.sort { $0.fanIndex < $1.fanIndex }
+        }
+    }
+
+    public var hasManualControlActive: Bool {
+        if activePresetID == FanPreset.builtinFullBlastID {
+            return true
+        }
+        return fanRules.contains { $0.mode != .auto }
+    }
+}
+
 public struct AppConfig: Codable, Equatable {
     public var launchAtLogin: Bool
     public var showMenuBarIcon: Bool
@@ -1504,6 +1798,7 @@ public struct AppConfig: Codable, Equatable {
     public var menuBar: MenuBarConfig
     public var screenshot: ScreenshotConfig
     public var battery: BatteryConfig
+    public var fanControl: FanControlConfig
     public var launchpad: LaunchpadConfig
 
     public init(
@@ -1516,6 +1811,7 @@ public struct AppConfig: Codable, Equatable {
         menuBar: MenuBarConfig = MenuBarConfig(),
         screenshot: ScreenshotConfig = ScreenshotConfig(),
         battery: BatteryConfig = BatteryConfig(),
+        fanControl: FanControlConfig = FanControlConfig(),
         launchpad: LaunchpadConfig = LaunchpadConfig()
     ) {
         self.launchAtLogin = launchAtLogin
@@ -1527,11 +1823,12 @@ public struct AppConfig: Codable, Equatable {
         self.menuBar = menuBar
         self.screenshot = screenshot
         self.battery = battery
+        self.fanControl = fanControl
         self.launchpad = launchpad
     }
 
     enum CodingKeys: String, CodingKey {
-        case launchAtLogin, showMenuBarIcon, confirmBeforeQuit, superRightClick, quickShelf, clipboard, menuBar, screenshot, battery, launchpad
+        case launchAtLogin, showMenuBarIcon, confirmBeforeQuit, superRightClick, quickShelf, clipboard, menuBar, screenshot, battery, fanControl, launchpad
     }
 
     public init(from decoder: Decoder) throws {
@@ -1545,6 +1842,7 @@ public struct AppConfig: Codable, Equatable {
         self.menuBar = try c.decodeIfPresent(MenuBarConfig.self, forKey: .menuBar) ?? MenuBarConfig()
         self.screenshot = try c.decodeIfPresent(ScreenshotConfig.self, forKey: .screenshot) ?? ScreenshotConfig()
         self.battery = try c.decodeIfPresent(BatteryConfig.self, forKey: .battery) ?? BatteryConfig()
+        self.fanControl = try c.decodeIfPresent(FanControlConfig.self, forKey: .fanControl) ?? FanControlConfig()
         self.launchpad = try c.decodeIfPresent(LaunchpadConfig.self, forKey: .launchpad) ?? LaunchpadConfig()
     }
 }

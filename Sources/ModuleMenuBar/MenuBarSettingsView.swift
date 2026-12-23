@@ -72,11 +72,16 @@ public struct MenuBarSettingsView: View {
                 .pickerStyle(.segmented)
                 .frame(width: 180)
 
+                if controller.isReorganizing {
+                    ProgressView()
+                        .controlSize(.small)
+                }
+
                 Button(controller.isExpanded ? "收起图标" : "展开预览") {
                     controller.toggleExpand()
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(!configStore.config.menuBar.enabled)
+                .disabled(!configStore.config.menuBar.enabled || controller.isReorganizing)
             }
             .padding(.horizontal, 20)
             .padding(.vertical, 14)
@@ -120,7 +125,9 @@ public struct MenuBarSettingsView: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             isAccessibilityTrusted = MenuBarWindowService.isAccessibilityTrusted
-            controller.refreshItems()
+            if !controller.isReorganizing {
+                controller.refreshItems()
+            }
         }
     }
 
@@ -134,13 +141,13 @@ public struct MenuBarSettingsView: View {
                 Text(
                     controller.usesNativeVisibilityControl
                         ? "需要「辅助功能」权限以从下方面板点击隐藏图标"
-                        : "需要「辅助功能」权限以拖动分组图标及从下方面板点击隐藏图标"
+                        : "需要「辅助功能」权限以在设置中拖动图标并从下方面板点击"
                 )
                     .font(.subheadline.weight(.medium))
                 Text(
                     controller.usesNativeVisibilityControl
                         ? "未授权时仍可正常隐藏与本行展开菜单栏图标。"
-                        : "未授权时仍可展开分隔线后在菜单栏按住 ⌘ 手动拖动分组。"
+                        : "未授权时仍可点击「展开分隔线」后在菜单栏按住 ⌘ 手动拖动图标。"
                 )
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -175,9 +182,9 @@ public struct MenuBarSettingsView: View {
             Image(systemName: "menubar.arrow.up.rectangle")
                 .foregroundStyle(Color.accentColor)
             VStack(alignment: .leading, spacing: 2) {
-                Text("支持直接拖动或右键分组，也可在菜单栏按住 ⌘ 调整")
+                Text("支持直接拖动图标分组，或在菜单栏按住 ⌘ 调整")
                     .font(.subheadline.weight(.medium))
-                Text("在下方拖动或右键图标即可自动移入「常显 / 隐藏」；也可点击「展开分隔线」后在菜单栏按住 ⌘ 手动拖动到分隔线「|」左右。")
+                Text("拖动下方图标或右键切换分组会自动同步菜单栏位置；若收纳图标不可见，可点击「重置位置」。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -187,13 +194,21 @@ public struct MenuBarSettingsView: View {
             }
             .buttonStyle(.borderedProminent)
             .controlSize(.small)
-            .disabled(!configStore.config.menuBar.enabled)
+            .disabled(!configStore.config.menuBar.enabled || controller.isReorganizing)
+
+            Button("重置位置") {
+                controller.resetOrganizerPositions()
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .disabled(!configStore.config.menuBar.enabled || controller.isReorganizing)
 
             Button("刷新列表") {
                 controller.refreshItems()
             }
             .buttonStyle(.bordered)
             .controlSize(.small)
+            .disabled(controller.isReorganizing)
         }
         .padding(12)
         .background(
@@ -207,9 +222,7 @@ public struct MenuBarSettingsView: View {
     }
 
     private var visibleSections: [MenuBarItemSection] {
-        controller.usesNativeVisibilityControl
-            ? MenuBarItemSection.allCases
-            : [.alwaysShow, .hidden]
+        MenuBarItemSection.allCases
     }
 
     // MARK: - Tab 1: Icons (Matching Image 1)
@@ -325,20 +338,20 @@ public struct MenuBarSettingsView: View {
                     .padding(14)
                 }
             }
-            .background(
-                GeometryReader { geo in
-                    Color.clear.preference(
-                        key: SectionFramePreferenceKey.self,
-                        value: [section: geo.frame(in: .named("menuBarBuckets"))]
-                    )
-                }
-            )
         }
+        .background(
+            GeometryReader { geo in
+                Color.clear.preference(
+                    key: SectionFramePreferenceKey.self,
+                    value: [section: geo.frame(in: .named("menuBarBuckets"))]
+                )
+            }
+        )
     }
 
     private func section(at point: CGPoint) -> MenuBarItemSection? {
         for (sec, rect) in sectionFrames {
-            if rect.contains(point) {
+            if rect.insetBy(dx: -8, dy: -8).contains(point) {
                 return sec
             }
         }
@@ -427,7 +440,6 @@ public struct MenuBarSettingsView: View {
             .gesture(
                 DragGesture(minimumDistance: 4, coordinateSpace: .named("menuBarBuckets"))
                     .onChanged { value in
-                        guard !controller.isReorganizing else { return }
                         if draggingItem == nil {
                             draggingItem = item
                         }
@@ -438,12 +450,6 @@ public struct MenuBarSettingsView: View {
                         targetedSection = target?.section
                     }
                     .onEnded { value in
-                        guard !controller.isReorganizing else {
-                            draggingItem = nil
-                            targetedSection = nil
-                            currentDropTarget = nil
-                            return
-                        }
                         let dragged = draggingItem ?? item
                         let target = computeDropTarget(at: value.location, dragging: dragged)
                         draggingItem = nil
@@ -457,7 +463,7 @@ public struct MenuBarSettingsView: View {
                     }
             )
             .contextMenu {
-                ForEach(visibleSections, id: \.self) { target in
+                ForEach(MenuBarItemSection.allCases, id: \.self) { target in
                     Button {
                         controller.moveItem(item, to: target)
                     } label: {
@@ -467,7 +473,7 @@ public struct MenuBarSettingsView: View {
                             Text("移至「\(target.displayName)」")
                         }
                     }
-                    .disabled(item.section == target || controller.isReorganizing)
+                    .disabled(item.section == target)
                 }
             }
             .help("\(item.displayName) — 拖动或右键切换分组")

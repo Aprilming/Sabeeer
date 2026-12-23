@@ -39,7 +39,7 @@ public enum MenuBarWindowService {
     /// Returns the rightmost X coordinate (in Quartz screen coordinates) of the frontmost app's
     /// left-side menu bar items, plus MacBook notch right edge if present.
     public static func menuBarLeftBoundaryX() -> CGFloat {
-        var leftBoundary: CGFloat = 340
+        var leftBoundary: CGFloat = 120
 
         // Account for MacBook notch right edge if available
         if let mainScreen = NSScreen.main,
@@ -64,13 +64,48 @@ public enum MenuBarWindowService {
                         }
                     }
                     if maxX > 0 {
-                        leftBoundary = max(leftBoundary, maxX + 8)
+                        leftBoundary = max(leftBoundary, maxX + 6)
                     }
                 }
             }
         }
 
         return leftBoundary
+    }
+
+    public static func onScreenWindowIDs() -> Set<CGWindowID> {
+        let onScreenList = (CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]]) ?? []
+        var ids = Set<CGWindowID>()
+        for dict in onScreenList {
+            if let num = (dict[kCGWindowNumber as String] as? NSNumber)?.int64Value,
+               let wid = CGWindowID(exactly: num) {
+                ids.insert(wid)
+            }
+        }
+        return ids
+    }
+
+    public static func isWindowOnScreen(_ windowID: CGWindowID) -> Bool {
+        guard windowID > 0 else { return false }
+        return onScreenWindowIDs().contains(windowID)
+    }
+
+    /// Returns the leftmost X coordinate (in Quartz screen coordinates) of fixed right-edge
+    /// system menu bar items (Clock, Control Center, Siri, etc.), falling back near screen right edge.
+    public static func fixedRightSystemBoundaryX(excludingWindowNumbers: Set<CGWindowID> = []) -> CGFloat {
+        let screenWidth = NSScreen.screens.first?.frame.width ?? NSScreen.main?.frame.width ?? 1440
+        let items = scanMenuBarItems(
+            excludingWindowNumbers: excludingWindowNumbers,
+            captureSnapshots: false
+        )
+        let fixedRightMinX = items
+            .filter { $0.isSystemFixed && $0.isOnScreen && $0.frame.minX > screenWidth * 0.5 }
+            .map(\.frame.minX)
+            .min()
+        if let fixedRightMinX, fixedRightMinX > screenWidth * 0.5 {
+            return fixedRightMinX
+        }
+        return max(screenWidth * 0.65, screenWidth - 160)
     }
 
     /// Converts an AppKit window frame (origin bottom-left of primary screen) to Quartz screen coordinates (origin top-left).
@@ -103,6 +138,59 @@ public enum MenuBarWindowService {
         return scanMenuBarItemsViaAccessibility(excludingFrames: excludingFrames)
     }
 
+    private struct AXExtraMetadata {
+        let frame: CGRect
+        let identifier: String
+        let description: String
+        let title: String
+
+        var combinedName: String {
+            [identifier, description, title]
+                .filter { !$0.isEmpty }
+                .joined(separator: " ")
+        }
+    }
+
+    /// Queries Accessibility metadata only for fast system menu bar hosts (`ControlCenter`,
+    /// `SystemUIServer`) so we can accurately identify Clock / Control Center / Siri / Wi-Fi
+    /// and filter disabled ControlCenter ghost windows even when Screen Recording isn't granted.
+    private static func systemAXExtrasByPID() -> [pid_t: [AXExtraMetadata]] {
+        guard isAccessibilityTrusted else { return [:] }
+        let targetBundleIDs: Set<String> = [
+            "com.apple.controlcenter",
+            "com.apple.systemuiserver"
+        ]
+        var map: [pid_t: [AXExtraMetadata]] = [:]
+        for app in NSWorkspace.shared.runningApplications {
+            guard let bid = app.bundleIdentifier, targetBundleIDs.contains(bid) else { continue }
+            let pid = app.processIdentifier
+            let axApp = AXUIElementCreateApplication(pid)
+            var extrasRef: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(axApp, kAXExtrasMenuBarAttribute as CFString, &extrasRef) == .success,
+                  let extras = extrasRef
+            else { continue }
+            var childrenRef: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(extras as! AXUIElement, kAXChildrenAttribute as CFString, &childrenRef) == .success,
+                  let children = childrenRef as? [AXUIElement]
+            else { continue }
+            var entries: [AXExtraMetadata] = []
+            for child in children {
+                let frame = axFrame(of: child)
+                guard frame.width >= 4, frame.width <= 320, frame.height >= 10, frame.height <= 48 else { continue }
+                entries.append(AXExtraMetadata(
+                    frame: frame,
+                    identifier: axString(child, kAXIdentifierAttribute) ?? "",
+                    description: axString(child, kAXDescriptionAttribute) ?? "",
+                    title: axString(child, kAXTitleAttribute) ?? ""
+                ))
+            }
+            if !entries.isEmpty {
+                map[pid] = entries
+            }
+        }
+        return map
+    }
+
     private static func scanMenuBarItemsViaCGWindowList(
         excludingWindowNumbers: Set<CGWindowID>,
         captureSnapshots: Bool
@@ -113,14 +201,9 @@ public enum MenuBarWindowService {
             return []
         }
 
-        let onScreenList = (CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]]) ?? []
-        var onScreenIDs = Set<CGWindowID>()
-        for dict in onScreenList {
-            if let num = (dict[kCGWindowNumber as String] as? NSNumber)?.int64Value,
-               let wid = CGWindowID(exactly: num) {
-                onScreenIDs.insert(wid)
-            }
-        }
+        let onScreenIDs = onScreenWindowIDs()
+        let systemAXMap = systemAXExtrasByPID()
+        let screenWidth = NSScreen.screens.first?.frame.width ?? NSScreen.main?.frame.width ?? 1440
 
         let canCapture = captureSnapshots && isScreenRecordingGranted
         var results: [MenuBarStatusItemInfo] = []
@@ -146,7 +229,7 @@ public enum MenuBarWindowService {
 
             let ownerPID = (dict[kCGWindowOwnerPID as String] as? pid_t) ?? 0
             let ownerName = (dict[kCGWindowOwnerName as String] as? String) ?? ""
-            let windowName = (dict[kCGWindowName as String] as? String) ?? ""
+            var windowName = (dict[kCGWindowName as String] as? String) ?? ""
 
             // Skip internal WindowServer / empty system overlays
             if ownerName == "Window Server" || ownerName == "WindowServer" { continue }
@@ -154,9 +237,39 @@ public enum MenuBarWindowService {
 
             let app = NSRunningApplication(processIdentifier: ownerPID)
             let bundleID = app?.bundleIdentifier
+            let isOnScreen = onScreenIDs.contains(windowNum) && bounds.maxX > 0
+
+            // Skip hidden/disabled NSStatusItems (isVisible == false) that AppKit parks off-screen at (0, 0).
+            if !isOnScreen && abs(bounds.minX) < 1 && abs(bounds.minY) < 1 {
+                continue
+            }
+
+            // Enrich ControlCenter / SystemUIServer items via Accessibility when kCGWindowName is redacted
+            if let axEntries = systemAXMap[ownerPID] {
+                let matchedAX = axEntries.min { lhs, rhs in
+                    abs(lhs.frame.midX - bounds.midX) < abs(rhs.frame.midX - bounds.midX)
+                }.flatMap { candidate -> AXExtraMetadata? in
+                    let tolerance = max(14, (bounds.width + candidate.frame.width) * 0.55)
+                    return abs(candidate.frame.midX - bounds.midX) <= tolerance ? candidate : nil
+                }
+
+                if let matchedAX {
+                    let enriched = matchedAX.combinedName
+                    if !enriched.isEmpty {
+                        windowName = windowName.isEmpty ? enriched : "\(windowName) \(enriched)"
+                    }
+                } else if bundleID == "com.apple.controlcenter" && !isOnScreen {
+                    // Disabled ControlCenter modules stay as offscreen CGWindows absent from AXExtrasMenuBar
+                    continue
+                }
+            }
 
             // Check if this is a system-fixed (non-movable) status item
-            let isSystemFixed = isFixedSystemItem(bundleID: bundleID, ownerName: ownerName, windowName: windowName)
+            var isSystemFixed = isFixedSystemItem(bundleID: bundleID, ownerName: ownerName, windowName: windowName)
+            // Fallback when AX & Screen Recording are both unavailable: Clock sits flush at the right edge
+            if !isSystemFixed, bundleID == "com.apple.controlcenter", isOnScreen, bounds.maxX >= screenWidth - 6 {
+                isSystemFixed = true
+            }
 
             let displayName = resolveDisplayName(
                 bundleID: bundleID,
@@ -171,7 +284,6 @@ public enum MenuBarWindowService {
                 app: app
             )
 
-            let isOnScreen = onScreenIDs.contains(windowNum) && bounds.maxX > 0
             var snapshot: NSImage?
             if canCapture && isOnScreen {
                 snapshot = captureWindowSnapshot(windowID: windowNum)
@@ -246,9 +358,15 @@ public enum MenuBarWindowService {
                 let ident = axString(child, kAXIdentifierAttribute) ?? ""
                 let subrole = axString(child, kAXSubroleAttribute) ?? ""
 
-                // Exclude our own organizer control/separator/battery status items
+                // Exclude our own organizer control/separator/battery/fan status items
                 if pid == ownPID {
-                    if desc == "菜单栏收纳" || desc == "SabeeerSpacer" || ident == "SabeeerSpacer" || desc == "Sabeeer 电池电量与充电控制" { continue }
+                    if desc == "菜单栏收纳" ||
+                        desc == "SabeeerSpacer" || ident == "SabeeerSpacer" ||
+                        desc == "SabeeerAlwaysHiddenSpacer" || ident == "SabeeerAlwaysHiddenSpacer" ||
+                        desc == "Sabeeer 电池电量与充电控制" ||
+                        desc == "Sabeeer 风扇与温控" {
+                        continue
+                    }
                     if excludingFrames.contains(where: { abs($0.midX - bounds.midX) < 6 && abs($0.width - bounds.width) < 10 }) {
                         continue
                     }
@@ -329,13 +447,7 @@ public enum MenuBarWindowService {
     }
 
     public static func currentFrame(for windowID: CGWindowID) -> CGRect? {
-        guard windowID > 0,
-              let list = CGWindowListCopyWindowInfo([.optionIncludingWindow], windowID) as? [[String: Any]],
-              let dict = list.first,
-              let boundsDict = dict[kCGWindowBounds as String] as? NSDictionary,
-              let bounds = CGRect(dictionaryRepresentation: boundsDict)
-        else { return nil }
-        return bounds
+        MenuBarItemMover.windowFrame(for: windowID)
     }
 
     public static func currentFrame(for item: MenuBarStatusItemInfo) -> CGRect? {
@@ -402,16 +514,20 @@ public enum MenuBarWindowService {
         windowName: String,
         subrole: String = ""
     ) -> Bool {
+        let lower = windowName.lowercased()
         if bundleID == "com.apple.MenuBarAgent" || subrole == "AXHostingView" {
             return true
         }
         if bundleID == "com.apple.controlcenter" {
-            let lower = windowName.lowercased()
-            if lower.contains("bentobox") || lower.contains("clock") {
+            if lower.contains("bentobox") ||
+                lower.contains("clock") ||
+                lower.contains("menuextra.controlcenter") ||
+                lower.contains("时钟") ||
+                lower.contains("控制中心") {
                 return true
             }
         }
-        if bundleID == "com.apple.Siri" || ownerName == "Siri" {
+        if bundleID == "com.apple.Siri" || ownerName == "Siri" || lower.contains("siri") {
             return true
         }
         if bundleID == "com.apple.Spotlight" || ownerName == "Spotlight" {
@@ -420,7 +536,7 @@ public enum MenuBarWindowService {
         if bundleID == "com.apple.notificationcenterui" {
             return true
         }
-        if bundleID == "com.apple.systemuiserver" && windowName.lowercased().contains("timemachine") {
+        if bundleID == "com.apple.systemuiserver" && lower.contains("timemachine") {
             return true
         }
         return false
@@ -434,16 +550,16 @@ public enum MenuBarWindowService {
     ) -> String {
         if bundleID == "com.apple.controlcenter" {
             let lower = windowName.lowercased()
-            if lower.contains("wifi") { return "Wi-Fi" }
-            if lower.contains("bluetooth") { return "蓝牙" }
-            if lower.contains("battery") { return "电池" }
-            if lower.contains("sound") || lower.contains("audio") { return "声音" }
-            if lower.contains("focus") { return "专注模式" }
-            if lower.contains("nowplaying") { return "播放中" }
-            if lower.contains("screenmirroring") { return "屏幕镜像" }
-            if lower.contains("airdrop") { return "隔空投送" }
-            if lower.contains("clock") { return "时钟" }
-            if lower.contains("bentobox") { return "控制中心" }
+            if lower.contains("wifi") || lower.contains("wi-fi") || lower.contains("wi‑fi") { return "Wi-Fi" }
+            if lower.contains("bluetooth") || lower.contains("蓝牙") { return "蓝牙" }
+            if lower.contains("battery") || lower.contains("电池") { return "电池" }
+            if lower.contains("sound") || lower.contains("audio") || lower.contains("声音") { return "声音" }
+            if lower.contains("focus") || lower.contains("专注") { return "专注模式" }
+            if lower.contains("nowplaying") || lower.contains("播放") { return "播放中" }
+            if lower.contains("screenmirroring") || lower.contains("镜像") { return "屏幕镜像" }
+            if lower.contains("airdrop") || lower.contains("隔空投送") { return "隔空投送" }
+            if lower.contains("clock") || lower.contains("时钟") { return "时钟" }
+            if lower.contains("bentobox") || lower.contains("menuextra.controlcenter") { return "控制中心" }
             if !windowName.isEmpty { return windowName }
         }
         if bundleID == "com.apple.TextInputMenuAgent" || ownerName == "TextInputMenuAgent" {
@@ -466,25 +582,25 @@ public enum MenuBarWindowService {
     ) -> NSImage {
         if bundleID == "com.apple.controlcenter" {
             let lower = windowName.lowercased()
-            if lower.contains("wifi") {
+            if lower.contains("wifi") || lower.contains("wi-fi") || lower.contains("wi‑fi") {
                 return makeBadgeIcon(symbol: "wifi", background: .systemBlue)
             }
-            if lower.contains("bluetooth") {
+            if lower.contains("bluetooth") || lower.contains("蓝牙") {
                 return makeBadgeIcon(symbol: "wave.3.right", background: .systemBlue)
             }
-            if lower.contains("battery") {
+            if lower.contains("battery") || lower.contains("电池") {
                 return makeBadgeIcon(symbol: "battery.100.bolt", background: .systemGreen)
             }
-            if lower.contains("sound") || lower.contains("audio") {
+            if lower.contains("sound") || lower.contains("audio") || lower.contains("声音") {
                 return makeBadgeIcon(symbol: "speaker.wave.2.fill", background: .systemPink)
             }
-            if lower.contains("focus") {
+            if lower.contains("focus") || lower.contains("专注") {
                 return makeBadgeIcon(symbol: "moon.fill", background: .systemIndigo)
             }
-            if lower.contains("nowplaying") {
+            if lower.contains("nowplaying") || lower.contains("播放") {
                 return makeBadgeIcon(symbol: "play.fill", background: .systemRed)
             }
-            if lower.contains("screenmirroring") {
+            if lower.contains("screenmirroring") || lower.contains("镜像") {
                 return makeBadgeIcon(symbol: "rectangle.on.rectangle", background: .systemBlue)
             }
         }
@@ -530,96 +646,42 @@ public enum MenuBarWindowService {
         return image
     }
 
-    /// Performs a macOS native Command + Drag in Quartz screen coordinates (origin top-left)
-    /// to move a menu bar status item to a new horizontal position.
-    public static func performCommandDrag(from start: CGPoint, to end: CGPoint) async -> Bool {
-        guard isAccessibilityTrusted else { return false }
-        let originalCursor = CGEvent(source: nil)?.location
-
-        guard let source = CGEventSource(stateID: .hidSystemState) else { return false }
-        source.localEventsSuppressionInterval = 0
-
-        // Move cursor to the item's center
-        if let move = CGEvent(mouseEventSource: source, mouseType: .mouseMoved, mouseCursorPosition: start, mouseButton: .left) {
-            move.post(tap: .cghidEventTap)
-        }
-        try? await Task.sleep(nanoseconds: 40_000_000)
-
-        // Command + Left Mouse Down
-        if let down = CGEvent(mouseEventSource: source, mouseType: .leftMouseDown, mouseCursorPosition: start, mouseButton: .left) {
-            down.flags = .maskCommand
-            down.setIntegerValueField(.mouseEventClickState, value: 1)
-            down.post(tap: .cghidEventTap)
-        }
-        try? await Task.sleep(nanoseconds: 60_000_000)
-
-        // Smooth drag steps across the menu bar
-        let distance = hypot(end.x - start.x, end.y - start.y)
-        let steps = max(12, min(40, Int(distance / 18)))
-        for i in 1...steps {
-            let t = CGFloat(i) / CGFloat(steps)
-            let pt = CGPoint(
-                x: start.x + (end.x - start.x) * t,
-                y: start.y + (end.y - start.y) * t
-            )
-            if let drag = CGEvent(mouseEventSource: source, mouseType: .leftMouseDragged, mouseCursorPosition: pt, mouseButton: .left) {
-                drag.flags = .maskCommand
-                drag.post(tap: .cghidEventTap)
-            }
-            try? await Task.sleep(nanoseconds: 10_000_000)
-        }
-
-        try? await Task.sleep(nanoseconds: 50_000_000)
-
-        // Left Mouse Up
-        if let up = CGEvent(mouseEventSource: source, mouseType: .leftMouseUp, mouseCursorPosition: end, mouseButton: .left) {
-            up.flags = .maskCommand
-            up.setIntegerValueField(.mouseEventClickState, value: 1)
-            up.post(tap: .cghidEventTap)
-        }
-        try? await Task.sleep(nanoseconds: 40_000_000)
-
-        // Restore cursor with cleared modifier flags
-        if let originalCursor {
-            CGWarpMouseCursorPosition(originalCursor)
-            CGAssociateMouseAndMouseCursorPosition(1)
-            if let resetMove = CGEvent(mouseEventSource: source, mouseType: .mouseMoved, mouseCursorPosition: originalCursor, mouseButton: .left) {
-                resetMove.flags = []
-                resetMove.post(tap: .cghidEventTap)
-            }
-        }
-
-        return true
-    }
-
     /// Synthesizes a left or right click at a Quartz screen coordinate (origin top-left).
-    /// The cursor is warped to `point` for the click and returned to its original position afterwards.
+    /// The cursor is hidden and decoupled during the brief click and restored immediately afterwards.
     public static func synthesizeClick(at point: CGPoint, rightClick: Bool = false) async -> Bool {
         guard isAccessibilityTrusted else { return false }
         guard let source = CGEventSource(stateID: .hidSystemState) else { return false }
+        await MainActor.run { MenuBarItemMover.shared.enableBackgroundCursorControl() }
         let originalCursor = CGEvent(source: nil)?.location
 
         let downType: CGEventType = rightClick ? .rightMouseDown : .leftMouseDown
         let upType: CGEventType = rightClick ? .rightMouseUp : .leftMouseUp
         let button: CGMouseButton = rightClick ? .right : .left
 
+        CGAssociateMouseAndMouseCursorPosition(0)
+        CGDisplayHideCursor(CGMainDisplayID())
+        defer {
+            if let originalCursor {
+                CGWarpMouseCursorPosition(originalCursor)
+            }
+            CGDisplayShowCursor(CGMainDisplayID())
+            CGAssociateMouseAndMouseCursorPosition(1)
+        }
+
         if let move = CGEvent(mouseEventSource: source, mouseType: .mouseMoved, mouseCursorPosition: point, mouseButton: button) {
             move.post(tap: .cghidEventTap)
         }
-        try? await Task.sleep(nanoseconds: 25_000_000)
+        try? await Task.sleep(nanoseconds: 20_000_000)
 
         if let down = CGEvent(mouseEventSource: source, mouseType: downType, mouseCursorPosition: point, mouseButton: button) {
             down.post(tap: .cghidEventTap)
         }
-        try? await Task.sleep(nanoseconds: 35_000_000)
+        try? await Task.sleep(nanoseconds: 30_000_000)
 
         if let up = CGEvent(mouseEventSource: source, mouseType: upType, mouseCursorPosition: point, mouseButton: button) {
             up.post(tap: .cghidEventTap)
         }
 
-        if let originalCursor {
-            CGWarpMouseCursorPosition(originalCursor)
-        }
         return true
     }
 
@@ -638,6 +700,33 @@ public enum MenuBarWindowService {
               let children = childrenRef as? [AXUIElement], !children.isEmpty
         else { return false }
 
+        let wantedAction = rightClick ? "AXShowMenu" : "AXPress"
+        func trigger(_ element: AXUIElement) -> Bool {
+            var namesRef: CFArray?
+            guard AXUIElementCopyActionNames(element, &namesRef) == .success,
+                  let names = namesRef as? [String], names.contains(wantedAction)
+            else { return false }
+            return AXUIElementPerformAction(element, wantedAction as CFString) == .success
+        }
+
+        // First match by live window frame overlap when available (most accurate for multi-item apps like iStat Menus).
+        if item.windowID > 0, let liveFrame = currentFrame(for: item.windowID) {
+            var bestChild: AXUIElement?
+            var bestDist = CGFloat.greatestFiniteMagnitude
+            for child in children {
+                let f = axFrame(of: child)
+                guard f.width >= 4, f.width <= 320, f.height >= 10, f.height <= 48 else { continue }
+                let dist = abs(f.midX - liveFrame.midX)
+                if dist < bestDist {
+                    bestDist = dist
+                    bestChild = child
+                }
+            }
+            if let bestChild, bestDist <= max(16, liveFrame.width * 0.6) {
+                return trigger(bestChild)
+            }
+        }
+
         let prefix = stablePrefix(bundleID: item.bundleIdentifier, ownerName: item.ownerName)
         let orderedChildren = children.sorted { axFrame(of: $0).minX < axFrame(of: $1).minX }
         var counts: [String: Int] = [:]
@@ -647,13 +736,7 @@ public enum MenuBarWindowService {
             let count = counts[prefix, default: 0]
             counts[prefix] = count + 1
             guard "\(prefix)::item\(count)" == item.id else { continue }
-
-            let wantedAction = rightClick ? "AXShowMenu" : "AXPress"
-            var namesRef: CFArray?
-            guard AXUIElementCopyActionNames(child, &namesRef) == .success,
-                  let names = namesRef as? [String], names.contains(wantedAction)
-            else { return false }
-            return AXUIElementPerformAction(child, wantedAction as CFString) == .success
+            return trigger(child)
         }
         return false
     }
