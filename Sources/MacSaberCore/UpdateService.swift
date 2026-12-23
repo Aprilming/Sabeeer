@@ -37,7 +37,8 @@ public final class UpdateService: ObservableObject {
     @Published public private(set) var phase: Phase = .idle
 
     private var hasAttemptedAutoCheck = false
-    private var activeDownload: UpdateDownloadDelegate?
+    private var nextDownloadAttemptID: UInt64 = 0
+    private var activeDownloadAttemptID: UInt64?
 
     private init() {}
 
@@ -95,6 +96,7 @@ public final class UpdateService: ObservableObject {
             try await download(from: release.assetURL, to: dmgURL) { [weak self] progress in
                 self?.phase = .downloading(progress: progress)
             }
+            try Task.checkCancellation()
             phase = .installing
             try installDownloadedUpdate(dmgURL: dmgURL, tempDir: tempDir, release: release)
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
@@ -109,7 +111,13 @@ public final class UpdateService: ObservableObject {
     // MARK: - GitHub Release
 
     private func fetchLatestRelease() async throws -> SabeeerReleaseInfo {
-        var request = URLRequest(url: MacSaberConstants.githubLatestReleaseAPI)
+        try await withGitHubFallback(from: MacSaberConstants.githubLatestReleaseAPI) { url in
+            try await fetchLatestRelease(from: url)
+        }
+    }
+
+    private func fetchLatestRelease(from url: URL) async throws -> SabeeerReleaseInfo {
+        var request = URLRequest(url: url)
         request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
         request.setValue("Sabeeer-\(currentVersion)", forHTTPHeaderField: "User-Agent")
         request.timeoutInterval = 20
@@ -125,6 +133,9 @@ public final class UpdateService: ObservableObject {
         let version = Self.normalizedVersion(release.tagName)
         guard let asset = Self.pickAsset(from: release.assets) else {
             throw UpdateError("该版本没有适用于当前芯片（\(currentArch)）的安装包")
+        }
+        guard GitHubProxy.isGitHubURL(asset.browserDownloadURL) else {
+            throw UpdateError("该版本的安装包下载地址不是有效的 GitHub HTTPS 链接")
         }
         return SabeeerReleaseInfo(
             version: version,
@@ -178,12 +189,78 @@ public final class UpdateService: ObservableObject {
         to destination: URL,
         progress: @escaping @MainActor (Double) -> Void
     ) async throws {
-        let delegate = UpdateDownloadDelegate(destination: destination, onProgress: progress)
-        activeDownload = delegate
-        defer { activeDownload = nil }
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            delegate.start(url: url, continuation: continuation)
+        guard GitHubProxy.isGitHubURL(url) else {
+            throw UpdateError("安装包下载地址不是有效的 GitHub HTTPS 链接")
         }
+        try await withGitHubFallback(
+            from: url,
+            onFallback: { progress(0) }
+        ) { targetURL in
+            try await performDownload(from: targetURL, to: destination, progress: progress)
+        }
+    }
+
+    private func performDownload(
+        from url: URL,
+        to destination: URL,
+        progress: @escaping @MainActor (Double) -> Void
+    ) async throws {
+        try Task.checkCancellation()
+        nextDownloadAttemptID &+= 1
+        let attemptID = nextDownloadAttemptID
+        activeDownloadAttemptID = attemptID
+        defer {
+            if activeDownloadAttemptID == attemptID {
+                activeDownloadAttemptID = nil
+            }
+        }
+        let delegate = UpdateDownloadDelegate(destination: destination) { [weak self] value in
+            guard let self, self.activeDownloadAttemptID == attemptID else { return }
+            progress(value)
+        }
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                delegate.start(url: url, continuation: continuation)
+            }
+        } onCancel: {
+            delegate.cancel()
+        }
+        try Task.checkCancellation()
+    }
+
+    // MARK: - GitHub Direct + HubProxy Fallback
+
+    /// 先请求原始 GitHub URL；失败（非用户取消）时仅回退到 HubProxy 一次，仍失败则抛出原始错误。
+    private func withGitHubFallback<T>(
+        from url: URL,
+        onFallback: () -> Void = {},
+        operation: (URL) async throws -> T
+    ) async throws -> T {
+        do {
+            return try await operation(url)
+        } catch {
+            guard !Self.isCancellation(error),
+                  let fallbackURL = GitHubProxy.acceleratedURL(for: url) else {
+                throw error
+            }
+            onFallback()
+            do {
+                return try await operation(fallbackURL)
+            } catch let fallbackError {
+                if Self.isCancellation(fallbackError) {
+                    throw fallbackError
+                }
+                throw error
+            }
+        }
+    }
+
+    private static func isCancellation(_ error: Error) -> Bool {
+        if Task.isCancelled || error is CancellationError {
+            return true
+        }
+        let nsError = error as NSError
+        return nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorCancelled
     }
 
     // MARK: - Install
@@ -342,12 +419,16 @@ private struct GitHubRelease: Decodable {
 
 // MARK: - Download Delegate
 
-private final class UpdateDownloadDelegate: NSObject, URLSessionDownloadDelegate {
+private final class UpdateDownloadDelegate: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
     private let destination: URL
     private let onProgress: @MainActor (Double) -> Void
+    private let lock = NSLock()
     private var continuation: CheckedContinuation<Void, Error>?
     private var session: URLSession?
+    private var task: URLSessionDownloadTask?
     private var moveError: Error?
+    private var cancelled = false
+    private var finished = false
 
     init(destination: URL, onProgress: @escaping @MainActor (Double) -> Void) {
         self.destination = destination
@@ -355,16 +436,39 @@ private final class UpdateDownloadDelegate: NSObject, URLSessionDownloadDelegate
     }
 
     func start(url: URL, continuation: CheckedContinuation<Void, Error>) {
-        self.continuation = continuation
         let config = URLSessionConfiguration.default
         config.timeoutIntervalForRequest = 30
         config.timeoutIntervalForResource = 600
         let session = URLSession(configuration: config, delegate: self, delegateQueue: nil)
-        self.session = session
         var request = URLRequest(url: url)
         let version = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "0.0.0"
         request.setValue("Sabeeer-\(version)", forHTTPHeaderField: "User-Agent")
-        session.downloadTask(with: request).resume()
+        let task = session.downloadTask(with: request)
+
+        lock.lock()
+        if cancelled {
+            lock.unlock()
+            session.invalidateAndCancel()
+            continuation.resume(throwing: CancellationError())
+            return
+        }
+        self.continuation = continuation
+        self.session = session
+        self.task = task
+        task.resume()
+        lock.unlock()
+    }
+
+    func cancel() {
+        lock.lock()
+        if cancelled || finished {
+            lock.unlock()
+            return
+        }
+        cancelled = true
+        let task = self.task
+        lock.unlock()
+        task?.cancel()
     }
 
     func urlSession(
@@ -375,6 +479,10 @@ private final class UpdateDownloadDelegate: NSObject, URLSessionDownloadDelegate
         totalBytesExpectedToWrite: Int64
     ) {
         guard totalBytesExpectedToWrite > 0 else { return }
+        lock.lock()
+        let canReport = !cancelled && !finished
+        lock.unlock()
+        guard canReport else { return }
         let value = min(1.0, max(0.0, Double(totalBytesWritten) / Double(totalBytesExpectedToWrite)))
         let callback = onProgress
         Task { @MainActor in
@@ -408,10 +516,18 @@ private final class UpdateDownloadDelegate: NSObject, URLSessionDownloadDelegate
     }
 
     private func finish(_ result: Result<Void, Error>) {
-        guard let continuation else { return }
+        lock.lock()
+        guard let continuation else {
+            lock.unlock()
+            return
+        }
+        self.finished = true
         self.continuation = nil
+        let session = self.session
+        self.session = nil
+        self.task = nil
+        lock.unlock()
         session?.finishTasksAndInvalidate()
-        session = nil
         continuation.resume(with: result)
     }
 }
