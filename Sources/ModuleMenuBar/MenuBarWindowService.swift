@@ -358,12 +358,13 @@ public enum MenuBarWindowService {
                 let ident = axString(child, kAXIdentifierAttribute) ?? ""
                 let subrole = axString(child, kAXSubroleAttribute) ?? ""
 
-                // Exclude our own organizer control/separator/battery status items
+                // Exclude our own organizer control/separator/battery/fan status items
                 if pid == ownPID {
                     if desc == "菜单栏收纳" ||
                         desc == "SabeeerSpacer" || ident == "SabeeerSpacer" ||
                         desc == "SabeeerAlwaysHiddenSpacer" || ident == "SabeeerAlwaysHiddenSpacer" ||
-                        desc == "Sabeeer 电池电量与充电控制" {
+                        desc == "Sabeeer 电池电量与充电控制" ||
+                        desc == "Sabeeer 风扇与温控" {
                         continue
                     }
                     if excludingFrames.contains(where: { abs($0.midX - bounds.midX) < 6 && abs($0.width - bounds.width) < 10 }) {

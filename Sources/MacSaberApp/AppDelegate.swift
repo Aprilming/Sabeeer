@@ -4,6 +4,7 @@ import MacSaberCore
 import MacSaberShared
 import ModuleBattery
 import ModuleClipboard
+import ModuleFanControl
 import ModuleLaunchpad
 import ModuleMenuBar
 import ModuleQuickShelf
@@ -51,6 +52,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         registry.register(BatteryModule(
             onOpenSettings: { [weak self] in
                 self?.openSettingsWindow(selectingModuleID: "battery")
+            },
+            onMenuChanged: { [weak self] in
+                self?.rebuildMenu()
+            }
+        ))
+        registry.register(FanControlModule(
+            onOpenSettings: { [weak self] in
+                self?.openSettingsWindow(selectingModuleID: "fan_control")
             },
             onMenuChanged: { [weak self] in
                 self?.rebuildMenu()

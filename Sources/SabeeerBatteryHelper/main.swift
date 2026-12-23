@@ -6,7 +6,7 @@ import IOKit.ps
 
 // MARK: - Constants
 
-private let kHelperVersion = "1.0.0"
+private let kHelperVersion = "1.1.0"
 private let kSocketPath = "/var/run/com.ming.sabeeer.batteryhelper.sock"
 private let kSMCAttrWrite: UInt8 = 0x40
 private let kSMCHandleYPCEvent: UInt32 = 2
@@ -83,12 +83,33 @@ private struct SMCCapabilities: Codable {
     }
 }
 
+private struct FanCapabilities: Codable {
+    var fanCount: Int = 0
+    var hasFanModeKey: Bool = false
+    var hasFSForce: Bool = false
+    var hasFtst: Bool = false
+    var hasTargetRPMKey: Bool = false
+    var minRPMs: [Double] = []
+    var maxRPMs: [Double] = []
+
+    var canControlFans: Bool {
+        fanCount > 0 && hasTargetRPMKey && (hasFanModeKey || hasFSForce)
+    }
+}
+
+private struct FanTargetSpec: Codable {
+    var fanIndex: Int
+    var manual: Bool
+    var targetRPM: Double?
+}
+
 // MARK: - Low-Level AppleSMC Controller
 
 private final class SMCController {
     private var conn: io_connect_t = 0
     private var keyInfoCache: [String: SMCKeyMeta] = [:]
     private(set) var capabilities = SMCCapabilities()
+    private(set) var fanCapabilities = FanCapabilities()
 
     init() {
         _ = ensureConnected()
@@ -126,6 +147,16 @@ private final class SMCController {
             result = (result << 8) | UInt32(b)
         }
         return result
+    }
+
+    private func fromFourCC(_ v: UInt32) -> String {
+        let bytes: [UInt8] = [
+            UInt8((v >> 24) & 0xFF),
+            UInt8((v >> 16) & 0xFF),
+            UInt8((v >> 8) & 0xFF),
+            UInt8(v & 0xFF),
+        ]
+        return String(bytes: bytes, encoding: .ascii) ?? ""
     }
 
     private func smcCall(_ input: inout SMCKeyData) -> (kern_return_t, SMCKeyData) {
@@ -210,6 +241,89 @@ private final class SMCController {
         ))
     }
 
+    func readNumeric(_ key: String) -> Double? {
+        guard let meta = keyInfo(key), let bytes = readKey(key) else { return nil }
+        let type = fromFourCC(meta.dataType)
+        switch type {
+        case "flt ":
+            guard bytes.count >= 4 else { return nil }
+            let bits = UInt32(bytes[0])
+                | (UInt32(bytes[1]) << 8)
+                | (UInt32(bytes[2]) << 16)
+                | (UInt32(bytes[3]) << 24)
+            let v = Double(Float(bitPattern: bits))
+            return v.isFinite ? v : nil
+        case "fpe2":
+            guard bytes.count >= 2 else { return nil }
+            let raw = (UInt16(bytes[0]) << 8) | UInt16(bytes[1])
+            return Double(raw) / 4.0
+        case "sp78":
+            guard bytes.count >= 2 else { return nil }
+            let raw = Int16(bitPattern: (UInt16(bytes[0]) << 8) | UInt16(bytes[1]))
+            return Double(raw) / 256.0
+        case "ui8 ":
+            guard bytes.count >= 1 else { return nil }
+            return Double(bytes[0])
+        case "ui16":
+            guard bytes.count >= 2 else { return nil }
+            return Double((UInt16(bytes[0]) << 8) | UInt16(bytes[1]))
+        case "ui32":
+            guard bytes.count >= 4 else { return nil }
+            let raw = (UInt32(bytes[0]) << 24)
+                | (UInt32(bytes[1]) << 16)
+                | (UInt32(bytes[2]) << 8)
+                | UInt32(bytes[3])
+            return Double(raw)
+        default:
+            return nil
+        }
+    }
+
+    func writeRPM(_ key: String, rpm: Double) -> Result<Void, NSError> {
+        guard let meta = keyInfo(key) else {
+            return .failure(NSError(domain: "SMC", code: -1, userInfo: [NSLocalizedDescriptionKey: "SMC key \(key) not found"]))
+        }
+        let type = fromFourCC(meta.dataType)
+        switch type {
+        case "flt ":
+            let bits = Float(rpm).bitPattern
+            let bytes: [UInt8] = [
+                UInt8(bits & 0xFF),
+                UInt8((bits >> 8) & 0xFF),
+                UInt8((bits >> 16) & 0xFF),
+                UInt8((bits >> 24) & 0xFF),
+            ]
+            return writeKey(key, bytes: bytes)
+        case "fpe2":
+            let clamped = max(0.0, min(rpm, 16383.75))
+            let raw = UInt16((clamped * 4.0).rounded())
+            let bytes: [UInt8] = [
+                UInt8((raw >> 8) & 0xFF),
+                UInt8(raw & 0xFF),
+            ]
+            return writeKey(key, bytes: bytes)
+        default:
+            return .failure(NSError(domain: "SMC", code: -3, userInfo: [NSLocalizedDescriptionKey: "Unsupported fan RPM type '\(type)' for \(key)"]))
+        }
+    }
+
+    func readMaxCriticalTempCelsius() -> Double? {
+        // Fast check across common Apple Silicon & Intel peak CPU/SoC keys
+        let probeKeys = [
+            "TCMz", "TCMb",
+            "Tp0Z", "Tp02", "Tp06", "Tp0W", "Tp01", "Tp05", "Tp09", "Tp0D",
+            "Te06", "Te0A", "Te0V",
+            "TC0D", "TC0P", "TC0E", "TC0F", "TC1C", "TC2C",
+        ]
+        var peak: Double?
+        for k in probeKeys {
+            if let v = readNumeric(k), v > 15.0 && v < 125.0 {
+                peak = max(peak ?? v, v)
+            }
+        }
+        return peak
+    }
+
     func refreshCapabilities() {
         keyInfoCache.removeAll()
         var cap = SMCCapabilities()
@@ -222,6 +336,23 @@ private final class SMCController {
         cap.hasCH0J = keyInfo("CH0J")?.isWritable ?? false
         cap.hasACLC = keyInfo("ACLC")?.isWritable ?? false
         capabilities = cap
+
+        var fcap = FanCapabilities()
+        let rawCount = Int((readNumeric("FNum") ?? 0).rounded())
+        fcap.fanCount = min(max(rawCount, 0), 8)
+        fcap.hasFSForce = keyInfo("FS! ")?.isWritable ?? false
+        fcap.hasFtst = keyInfo("Ftst")?.isWritable ?? false
+        if fcap.fanCount > 0 {
+            fcap.hasFanModeKey = keyInfo("F0Md")?.isWritable ?? false
+            fcap.hasTargetRPMKey = keyInfo("F0Tg")?.isWritable ?? false
+            for idx in 0..<fcap.fanCount {
+                let mn = readNumeric("F\(idx)Mn") ?? 1000.0
+                let mx = readNumeric("F\(idx)Mx") ?? 5000.0
+                fcap.minRPMs.append(max(200.0, mn))
+                fcap.maxRPMs.append(max(mn + 500.0, mx))
+            }
+        }
+        fanCapabilities = fcap
     }
 
     func snapshotValues() -> [String: String] {
@@ -264,6 +395,8 @@ private struct HelperRequest: Codable {
     var sleepBehavior: String?
     var dischargeFloor: Int?
     var clientPID: Int32?
+    var fanTargets: [FanTargetSpec]?
+    var overheatFailsafeCelsius: Int?
 }
 
 private struct HelperResponse: Codable {
@@ -276,6 +409,9 @@ private struct HelperResponse: Codable {
     var smcValues: [String: String]?
     var activeInhibitCharging: Bool?
     var activeInhibitAdapter: Bool?
+    var fanCapabilities: FanCapabilities?
+    var activeFanManualIndices: [Int]?
+    var fanOverheatTriggered: Bool?
 }
 
 // MARK: - Daemon State Manager
@@ -294,6 +430,13 @@ private final class BatteryHelperDaemon {
     private var dischargeFloor: Int = 20
     private var didTouchMagSafeLED = false
     private var lastClientPID: Int32 = 0
+
+    // Fan control state (isolated from battery charge limiting)
+    private var desiredFanTargets: [Int: FanTargetSpec] = [:]
+    private var lastFanClientPID: Int32 = 0
+    private var didEnableFtst = false
+    private var fanOverheatFailsafeCelsius: Int = 95
+    private var fanOverheatTriggered = false
 
     private let kHardBatteryFloor = 15
 
@@ -320,7 +463,10 @@ private final class BatteryHelperDaemon {
                 pid: getpid(),
                 capabilities: smc.capabilities,
                 activeInhibitCharging: desiredInhibitCharging,
-                activeInhibitAdapter: desiredInhibitAdapter
+                activeInhibitAdapter: desiredInhibitAdapter,
+                fanCapabilities: smc.fanCapabilities,
+                activeFanManualIndices: activeFanManualIndicesLocked(),
+                fanOverheatTriggered: fanOverheatTriggered
             )
 
         case "capabilities":
@@ -332,7 +478,10 @@ private final class BatteryHelperDaemon {
                 capabilities: smc.capabilities,
                 smcValues: smc.snapshotValues(),
                 activeInhibitCharging: desiredInhibitCharging,
-                activeInhibitAdapter: desiredInhibitAdapter
+                activeInhibitAdapter: desiredInhibitAdapter,
+                fanCapabilities: smc.fanCapabilities,
+                activeFanManualIndices: activeFanManualIndicesLocked(),
+                fanOverheatTriggered: fanOverheatTriggered
             )
 
         case "status":
@@ -343,7 +492,73 @@ private final class BatteryHelperDaemon {
                 capabilities: smc.capabilities,
                 smcValues: smc.snapshotValues(),
                 activeInhibitCharging: desiredInhibitCharging,
-                activeInhibitAdapter: desiredInhibitAdapter
+                activeInhibitAdapter: desiredInhibitAdapter,
+                fanCapabilities: smc.fanCapabilities,
+                activeFanManualIndices: activeFanManualIndicesLocked(),
+                fanOverheatTriggered: fanOverheatTriggered
+            )
+
+        case "fan_capabilities":
+            smc.refreshCapabilities()
+            return HelperResponse(
+                ok: true,
+                version: kHelperVersion,
+                pid: getpid(),
+                capabilities: smc.capabilities,
+                fanCapabilities: smc.fanCapabilities,
+                activeFanManualIndices: activeFanManualIndicesLocked(),
+                fanOverheatTriggered: fanOverheatTriggered
+            )
+
+        case "fan_apply":
+            if let pid = req.clientPID, pid > 0 {
+                lastFanClientPID = pid
+            }
+            if let failsafe = req.overheatFailsafeCelsius {
+                fanOverheatFailsafeCelsius = min(max(failsafe, 80), 105)
+            }
+            let targets = req.fanTargets ?? []
+            fanOverheatTriggered = false
+
+            // Overheat failsafe check before applying manual RPM targets
+            let anyManual = targets.contains { $0.manual }
+            if anyManual, let peak = smc.readMaxCriticalTempCelsius(), peak >= Double(fanOverheatFailsafeCelsius) {
+                fanOverheatTriggered = true
+                let resetErrs = resetFansLocked()
+                return HelperResponse(
+                    ok: resetErrs.isEmpty,
+                    version: kHelperVersion,
+                    pid: getpid(),
+                    error: "检测到芯片温度达到 \(Int(peak.rounded()))°C，已触发过热保护并恢复系统自动散热",
+                    fanCapabilities: smc.fanCapabilities,
+                    activeFanManualIndices: activeFanManualIndicesLocked(),
+                    fanOverheatTriggered: true
+                )
+            }
+
+            let (written, errors) = applyFansLocked(targets: targets)
+            return HelperResponse(
+                ok: errors.isEmpty,
+                version: kHelperVersion,
+                pid: getpid(),
+                error: errors.isEmpty ? nil : errors.joined(separator: "; "),
+                writtenKeys: written,
+                fanCapabilities: smc.fanCapabilities,
+                activeFanManualIndices: activeFanManualIndicesLocked(),
+                fanOverheatTriggered: fanOverheatTriggered
+            )
+
+        case "fan_reset":
+            fanOverheatTriggered = false
+            let errors = resetFansLocked()
+            return HelperResponse(
+                ok: errors.isEmpty,
+                version: kHelperVersion,
+                pid: getpid(),
+                error: errors.isEmpty ? nil : errors.joined(separator: "; "),
+                fanCapabilities: smc.fanCapabilities,
+                activeFanManualIndices: activeFanManualIndicesLocked(),
+                fanOverheatTriggered: false
             )
 
         case "reset":
@@ -562,11 +777,172 @@ private final class BatteryHelperDaemon {
         return false
     }
 
+    private func isRegisteredFanClientDeadLocked() -> Bool {
+        guard lastFanClientPID > 0 else { return false }
+        if kill(lastFanClientPID, 0) != 0 && errno == ESRCH {
+            return true
+        }
+        return false
+    }
+
+    private func activeFanManualIndicesLocked() -> [Int] {
+        desiredFanTargets.values
+            .filter(\.manual)
+            .map(\.fanIndex)
+            .sorted()
+    }
+
+    private func applyFansLocked(targets: [FanTargetSpec]) -> ([String], [String]) {
+        var written: [String] = []
+        var errors: [String] = []
+        let fcap = smc.fanCapabilities
+
+        guard fcap.fanCount > 0 else {
+            return ([], ["未检测到硬件风扇"])
+        }
+        guard fcap.canControlFans else {
+            return ([], ["当前硬件 SMC 不支持风扇控制写入"])
+        }
+
+        // Update desired map for valid fan indices
+        for spec in targets where spec.fanIndex >= 0 && spec.fanIndex < fcap.fanCount {
+            desiredFanTargets[spec.fanIndex] = spec
+        }
+
+        let anyManual = desiredFanTargets.values.contains { $0.manual }
+
+        if fcap.hasFanModeKey {
+            // Apple Silicon per-fan F{i}Md + F{i}Tg control
+            for idx in 0..<fcap.fanCount {
+                guard let spec = desiredFanTargets[idx] else { continue }
+                let modeKey = "F\(idx)Md"
+                let targetKey = "F\(idx)Tg"
+
+                if !spec.manual {
+                    switch smc.writeKey(modeKey, bytes: [0x00]) {
+                    case .success: written.append("\(modeKey)=0")
+                    case .failure(let err): errors.append(err.localizedDescription)
+                    }
+                    continue
+                }
+
+                // Clamp strictly within live hardware [minRPM, maxRPM]
+                let minRPM = smc.readNumeric("F\(idx)Mn") ?? (idx < fcap.minRPMs.count ? fcap.minRPMs[idx] : 1000.0)
+                let maxRPM = smc.readNumeric("F\(idx)Mx") ?? (idx < fcap.maxRPMs.count ? fcap.maxRPMs[idx] : 5000.0)
+                let clampedRPM = min(max(spec.targetRPM ?? minRPM, minRPM), maxRPM)
+
+                var modeWriteRes = smc.writeKey(modeKey, bytes: [0x01])
+                if case .failure = modeWriteRes, fcap.hasFtst, !didEnableFtst {
+                    if case .success = smc.writeKey("Ftst", bytes: [0x01]) {
+                        didEnableFtst = true
+                        written.append("Ftst=1")
+                        modeWriteRes = smc.writeKey(modeKey, bytes: [0x01])
+                    }
+                }
+                switch modeWriteRes {
+                case .success:
+                    written.append("\(modeKey)=1")
+                case .failure(let err):
+                    errors.append(err.localizedDescription)
+                    continue
+                }
+
+                switch smc.writeRPM(targetKey, rpm: clampedRPM) {
+                case .success:
+                    written.append("\(targetKey)=\(Int(clampedRPM.rounded()))")
+                case .failure(let err):
+                    errors.append(err.localizedDescription)
+                }
+            }
+
+            if !anyManual && didEnableFtst {
+                _ = smc.writeKey("Ftst", bytes: [0x00])
+                didEnableFtst = false
+                written.append("Ftst=0")
+            }
+        } else if fcap.hasFSForce {
+            // Intel FS! bitmask + F{i}Tg control
+            var mask: UInt16 = 0
+            for idx in 0..<fcap.fanCount {
+                if desiredFanTargets[idx]?.manual == true {
+                    mask |= (1 << idx)
+                }
+            }
+            let forceBytes: [UInt8]
+            if let meta = smc.keyInfo("FS! "), meta.dataSize == 1 {
+                forceBytes = [UInt8(mask & 0xFF)]
+            } else {
+                forceBytes = [UInt8((mask >> 8) & 0xFF), UInt8(mask & 0xFF)]
+            }
+            switch smc.writeKey("FS! ", bytes: forceBytes) {
+            case .success:
+                written.append(String(format: "FS!=0x%04x", mask))
+            case .failure(let err):
+                errors.append(err.localizedDescription)
+            }
+
+            for idx in 0..<fcap.fanCount {
+                guard let spec = desiredFanTargets[idx], spec.manual else { continue }
+                let minRPM = smc.readNumeric("F\(idx)Mn") ?? (idx < fcap.minRPMs.count ? fcap.minRPMs[idx] : 1000.0)
+                let maxRPM = smc.readNumeric("F\(idx)Mx") ?? (idx < fcap.maxRPMs.count ? fcap.maxRPMs[idx] : 5000.0)
+                let clampedRPM = min(max(spec.targetRPM ?? minRPM, minRPM), maxRPM)
+                let targetKey = "F\(idx)Tg"
+                switch smc.writeRPM(targetKey, rpm: clampedRPM) {
+                case .success:
+                    written.append("\(targetKey)=\(Int(clampedRPM.rounded()))")
+                case .failure(let err):
+                    errors.append(err.localizedDescription)
+                }
+            }
+        }
+
+        return (written, errors)
+    }
+
+    private func restoreFansToAutoHardwareOnlyLocked() -> [String] {
+        var errors: [String] = []
+        let fcap = smc.fanCapabilities
+        guard fcap.fanCount > 0 else { return errors }
+
+        if fcap.hasFanModeKey {
+            for idx in 0..<fcap.fanCount {
+                let modeKey = "F\(idx)Md"
+                if case .failure(let e) = smc.writeKey(modeKey, bytes: [0x00]) {
+                    errors.append(e.localizedDescription)
+                }
+            }
+            if didEnableFtst {
+                _ = smc.writeKey("Ftst", bytes: [0x00])
+                didEnableFtst = false
+            }
+        } else if fcap.hasFSForce {
+            let zeroBytes: [UInt8] = (smc.keyInfo("FS! ")?.dataSize == 1) ? [0x00] : [0x00, 0x00]
+            if case .failure(let e) = smc.writeKey("FS! ", bytes: zeroBytes) {
+                errors.append(e.localizedDescription)
+            }
+        }
+        return errors
+    }
+
+    private func resetFansLocked() -> [String] {
+        let errors = restoreFansToAutoHardwareOnlyLocked()
+        desiredFanTargets.removeAll()
+        lastFanClientPID = 0
+        return errors
+    }
+
     func handleWillSleep() {
         lock.lock()
         defer { lock.unlock() }
 
-        // If the desktop app crashed / vanished, release all SMC locks before sleeping.
+        // Safety: always return fans to macOS automatic control during sleep
+        if isRegisteredFanClientDeadLocked() {
+            _ = resetFansLocked()
+        } else if !activeFanManualIndicesLocked().isEmpty {
+            _ = restoreFansToAutoHardwareOnlyLocked()
+        }
+
+        // If the desktop app crashed / vanished, release all battery SMC locks before sleeping.
         if isRegisteredClientDeadLocked() {
             _ = resetLocked()
             return
@@ -606,6 +982,14 @@ private final class BatteryHelperDaemon {
         lock.lock()
         defer { lock.unlock() }
 
+        // Restore desired fan targets after wake if client app is still alive
+        if isRegisteredFanClientDeadLocked() {
+            _ = resetFansLocked()
+        } else if !activeFanManualIndicesLocked().isEmpty {
+            let targets = Array(desiredFanTargets.values)
+            _ = applyFansLocked(targets: targets)
+        }
+
         if isRegisteredClientDeadLocked() {
             _ = resetLocked()
             return
@@ -644,6 +1028,17 @@ private final class BatteryHelperDaemon {
     func runSafetyWatchdogTick() {
         lock.lock()
         defer { lock.unlock() }
+
+        // Fan safety watchdog (independent from battery control)
+        if !activeFanManualIndicesLocked().isEmpty {
+            if isRegisteredFanClientDeadLocked() {
+                _ = resetFansLocked()
+            } else if let peak = smc.readMaxCriticalTempCelsius(), peak >= Double(fanOverheatFailsafeCelsius) {
+                fanOverheatTriggered = true
+                _ = resetFansLocked()
+            }
+        }
+
         guard desiredInhibitAdapter || desiredInhibitCharging else { return }
 
         // 1. Dead-client recovery: if Sabeeer.app crashed while SMC restrictions were active, restore everything.
@@ -673,6 +1068,7 @@ private final class BatteryHelperDaemon {
     func shutdownSafely() {
         lock.lock()
         _ = resetLocked()
+        _ = resetFansLocked()
         if listenFD >= 0 {
             close(listenFD)
             listenFD = -1
@@ -851,7 +1247,8 @@ if args.contains("--probe") {
         version: kHelperVersion,
         pid: getpid(),
         capabilities: smc.capabilities,
-        smcValues: smc.snapshotValues()
+        smcValues: smc.snapshotValues(),
+        fanCapabilities: smc.fanCapabilities
     )
     let encoder = JSONEncoder()
     encoder.outputFormatting = [.prettyPrinted, .sortedKeys]

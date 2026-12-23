@@ -17,6 +17,7 @@ let package = Package(
         .library(name: "ModuleMenuBar", targets: ["ModuleMenuBar"]),
         .library(name: "ModuleScreenshot", targets: ["ModuleScreenshot"]),
         .library(name: "ModuleBattery", targets: ["ModuleBattery"]),
+        .library(name: "ModuleFanControl", targets: ["ModuleFanControl"]),
         .library(name: "ModuleLaunchpad", targets: ["ModuleLaunchpad"]),
     ],
     targets: [
@@ -61,6 +62,11 @@ let package = Package(
             path: "Sources/ModuleBattery"
         ),
         .target(
+            name: "ModuleFanControl",
+            dependencies: ["MacSaberShared", "MacSaberCore"],
+            path: "Sources/ModuleFanControl"
+        ),
+        .target(
             name: "ModuleLaunchpad",
             dependencies: ["MacSaberShared", "MacSaberCore"],
             path: "Sources/ModuleLaunchpad"
@@ -81,6 +87,7 @@ let package = Package(
                 "ModuleMenuBar",
                 "ModuleScreenshot",
                 "ModuleBattery",
+                "ModuleFanControl",
                 "ModuleLaunchpad",
             ],
             path: "Sources/MacSaberApp"
