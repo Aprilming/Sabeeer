@@ -27,6 +27,8 @@ public final class FanControlController: ObservableObject {
     private var isPolling = false
     private var applyTask: Task<Void, Never>?
     private var helperProbeTask: Task<Void, Never>?
+    /// 递增的代次：每次 start()/stop() 都会换新，用于丢弃关闭/重开前后的在途异步结果。
+    private var sessionGeneration: UInt64 = 0
 
     /// Tracks the last manual RPM sent per fan to avoid rapid micro-oscillations.
     private var lastAppliedSpecs: [Int: FanHelperTargetSpec] = [:]
@@ -58,6 +60,9 @@ public final class FanControlController: ObservableObject {
     }
 
     public var backendSummary: String {
+        if !config.enabled {
+            return "模块已关闭"
+        }
         if helperRunning {
             if helperNeedsUpgrade {
                 return "SMC 控制插件 v\(helperVersion)（需升级至 v\(FanHelperClient.minimumSupportedVersion) 以支持风扇控速）"
@@ -77,6 +82,7 @@ public final class FanControlController: ObservableObject {
     public func start() {
         guard !isStarted else { return }
         isStarted = true
+        sessionGeneration &+= 1
 
         ConfigStore.shared.$config
             .map(\.fanControl)
@@ -100,6 +106,7 @@ public final class FanControlController: ObservableObject {
     public func stop() {
         guard isStarted else { return }
         isStarted = false
+        sessionGeneration &+= 1
         pollTimer?.invalidate()
         pollTimer = nil
         cancellables.removeAll()
@@ -114,6 +121,24 @@ public final class FanControlController: ObservableObject {
             hasEverAppliedManual = false
             lastAppliedSpecs.removeAll()
         }
+
+        // 模块彻底关闭后清理残留的探测与监控状态，避免设置页再次渲染时误显示活跃状态。
+        isPolling = false
+        snapshot = .empty
+        isBusyWithHelper = false
+        helperInstalled = false
+        helperRunning = false
+        helperVersion = ""
+        helperNeedsUpgrade = false
+        helperCapabilities = FanHelperCapabilities()
+        computedTargetRPMs = [:]
+        overheatProtectionActive = false
+        conflictingApps = []
+        feedbackMessage = nil
+        errorMessage = nil
+        lastHelperProbeTime = .distantPast
+        lastAppliedSpecs.removeAll()
+        hasEverAppliedManual = false
     }
 
     private func rescheduleTimer(interval: Double) {
@@ -132,8 +157,10 @@ public final class FanControlController: ObservableObject {
     // MARK: - Telemetry Polling & Control Evaluation
 
     public func pollOnce(forceApply: Bool = false) {
+        guard config.enabled, isStarted else { return }
         guard !isPolling else { return }
         isPolling = true
+        let generation = sessionGeneration
 
         Task { [weak self] in
             let snap = await Task.detached(priority: .utility) {
@@ -141,6 +168,12 @@ public final class FanControlController: ObservableObject {
             }.value
 
             guard let self else { return }
+            // 代次不匹配说明期间已 stop()/start()，陈旧结果直接丢弃，不能改写新会话状态。
+            guard generation == self.sessionGeneration else { return }
+            guard self.config.enabled, self.isStarted else {
+                self.isPolling = false
+                return
+            }
             self.isPolling = false
             self.snapshot = snap
 
@@ -154,13 +187,20 @@ public final class FanControlController: ObservableObject {
     }
 
     public func refreshHelperStatus(silent: Bool = false) {
+        guard config.enabled, isStarted else { return }
+        let generation = sessionGeneration
         lastHelperProbeTime = Date()
         helperInstalled = FanHelperClient.shared.isInstalledOnDisk
 
         helperProbeTask?.cancel()
         helperProbeTask = Task { [weak self] in
             let pingResp = await FanHelperClient.shared.ping()
-            guard let self, !Task.isCancelled else { return }
+            guard let self,
+                  !Task.isCancelled,
+                  generation == self.sessionGeneration,
+                  self.config.enabled,
+                  self.isStarted
+            else { return }
 
             guard let ping = pingResp, ping.ok else {
                 self.helperRunning = false
@@ -176,9 +216,13 @@ public final class FanControlController: ObservableObject {
             self.helperNeedsUpgrade = !supported
 
             if supported {
-                if let capResp = await FanHelperClient.shared.fetchFanCapabilities(),
-                   capResp.ok,
-                   let caps = capResp.fanCapabilities {
+                let capResp = await FanHelperClient.shared.fetchFanCapabilities()
+                guard !Task.isCancelled,
+                      generation == self.sessionGeneration,
+                      self.config.enabled,
+                      self.isStarted
+                else { return }
+                if let capResp, capResp.ok, let caps = capResp.fanCapabilities {
                     self.helperCapabilities = caps
                     self.overheatProtectionActive = capResp.fanOverheatTriggered ?? false
                 } else if let caps = ping.fanCapabilities {
@@ -197,6 +241,11 @@ public final class FanControlController: ObservableObject {
     /// Evaluates active rules against current sensor temperatures and sends SMC commands if needed.
     public func evaluateAndApplyFans(force: Bool) {
         let cfg = config
+        guard cfg.enabled, isStarted else {
+            computedTargetRPMs = [:]
+            return
+        }
+        let generation = sessionGeneration
         let fans = snapshot.fans
         guard !fans.isEmpty else {
             computedTargetRPMs = [:]
@@ -269,7 +318,11 @@ public final class FanControlController: ObservableObject {
             } else {
                 resp = await FanHelperClient.shared.resetFans()
             }
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled,
+                  generation == self.sessionGeneration,
+                  self.config.enabled,
+                  self.isStarted
+            else { return }
 
             if let resp {
                 if resp.fanOverheatTriggered == true {
@@ -360,6 +413,7 @@ public final class FanControlController: ObservableObject {
     // MARK: - User Actions & Preset Management
 
     public func applyAutoPreset() {
+        guard config.enabled, isStarted else { return }
         var cfg = ConfigStore.shared.config.fanControl
         cfg.activePresetID = FanPreset.builtinAutoID
         for fan in snapshot.fans {
@@ -372,6 +426,7 @@ public final class FanControlController: ObservableObject {
     }
 
     public func applyFullBlastPreset() {
+        guard config.enabled, isStarted else { return }
         guard ensureHelperReadyForManualControl() else { return }
         var cfg = ConfigStore.shared.config.fanControl
         cfg.activePresetID = FanPreset.builtinFullBlastID
@@ -389,6 +444,7 @@ public final class FanControlController: ObservableObject {
     }
 
     public func applyPreset(_ preset: FanPreset) {
+        guard config.enabled, isStarted else { return }
         let needsManual = preset.rules.contains { $0.mode != .auto }
         if needsManual && !ensureHelperReadyForManualControl() {
             return
@@ -415,6 +471,7 @@ public final class FanControlController: ObservableObject {
     }
 
     public func updateRule(_ rule: FanRuleConfig) {
+        guard config.enabled, isStarted else { return }
         if rule.mode != .auto && !ensureHelperReadyForManualControl() {
             return
         }
@@ -434,6 +491,7 @@ public final class FanControlController: ObservableObject {
     }
 
     public func saveCurrentAsPreset(name: String) {
+        guard config.enabled, isStarted else { return }
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
 
@@ -454,6 +512,7 @@ public final class FanControlController: ObservableObject {
     }
 
     public func deletePreset(id: UUID) {
+        guard config.enabled, isStarted else { return }
         var cfg = ConfigStore.shared.config.fanControl
         cfg.presets.removeAll { $0.id == id }
         if cfg.activePresetID == id.uuidString {
@@ -463,6 +522,7 @@ public final class FanControlController: ObservableObject {
     }
 
     public func renamePreset(id: UUID, newName: String) {
+        guard config.enabled, isStarted else { return }
         let trimmed = newName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         var cfg = ConfigStore.shared.config.fanControl
@@ -473,6 +533,7 @@ public final class FanControlController: ObservableObject {
     }
 
     public func overwritePresetWithCurrent(id: UUID) {
+        guard config.enabled, isStarted else { return }
         var cfg = ConfigStore.shared.config.fanControl
         guard let idx = cfg.presets.firstIndex(where: { $0.id == id }) else { return }
         let fanIndices = snapshot.fans.isEmpty ? [0] : snapshot.fans.map(\.index)
@@ -490,6 +551,7 @@ public final class FanControlController: ObservableObject {
     }
 
     private func ensureHelperReadyForManualControl() -> Bool {
+        guard config.enabled, isStarted else { return false }
         if canWriteFanControl { return true }
         if helperNeedsUpgrade {
             errorMessage = "当前 SMC 控制插件为旧版本 (v\(helperVersion))，请点击下方「升级控制插件」至 v\(FanHelperClient.minimumSupportedVersion) 后再调节风扇转速。"
@@ -504,7 +566,9 @@ public final class FanControlController: ObservableObject {
     // MARK: - Helper Installation / Upgrade / Uninstall
 
     public func installOrUpgradeHelper() {
+        guard config.enabled, isStarted else { return }
         guard !isBusyWithHelper else { return }
+        let generation = sessionGeneration
         isBusyWithHelper = true
         errorMessage = nil
         feedbackMessage = nil
@@ -512,10 +576,18 @@ public final class FanControlController: ObservableObject {
         let wasUpgrade = helperNeedsUpgrade || helperInstalled
         Task { [weak self] in
             let result = await FanHelperClient.shared.installOrUpgradeHelper()
-            guard let self else { return }
+            guard let self,
+                  generation == self.sessionGeneration,
+                  self.config.enabled,
+                  self.isStarted
+            else { return }
             switch result {
             case .success:
                 try? await Task.sleep(nanoseconds: 650_000_000)
+                guard generation == self.sessionGeneration,
+                      self.config.enabled,
+                      self.isStarted
+                else { return }
                 self.isBusyWithHelper = false
                 self.refreshHelperStatus()
                 self.feedbackMessage = wasUpgrade
@@ -529,14 +601,20 @@ public final class FanControlController: ObservableObject {
     }
 
     public func uninstallHelper() {
+        guard config.enabled, isStarted else { return }
         guard !isBusyWithHelper else { return }
+        let generation = sessionGeneration
         isBusyWithHelper = true
         errorMessage = nil
         feedbackMessage = nil
 
         Task { [weak self] in
             let result = await FanHelperClient.shared.uninstallHelper()
-            guard let self else { return }
+            guard let self,
+                  generation == self.sessionGeneration,
+                  self.config.enabled,
+                  self.isStarted
+            else { return }
             self.isBusyWithHelper = false
             switch result {
             case .success:
@@ -606,6 +684,7 @@ public final class FanControlController: ObservableObject {
     }
 
     private func refreshConflictingApps() {
+        guard config.enabled, isStarted else { return }
         let detected = Self.detectConflictingFanApps()
         if conflictingApps != detected {
             conflictingApps = detected

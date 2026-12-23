@@ -160,6 +160,7 @@ public struct FanSettingsView: View {
             }
         }
         .onAppear {
+            guard cfg.enabled else { return }
             controller.pollOnce(forceApply: false)
             controller.refreshHelperStatus()
         }
@@ -191,7 +192,22 @@ public struct FanSettingsView: View {
 
     private var fansCard: some View {
         cardContainer {
-            if snap.fans.isEmpty {
+            if !cfg.enabled {
+                HStack(spacing: 12) {
+                    Image(systemName: "power")
+                        .font(.title2)
+                        .foregroundStyle(.secondary)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("模块已关闭")
+                            .font(.headline)
+                        Text("在设置侧边栏重新开启「风扇与温控」后，将恢复实时风扇转速与温度传感器监控。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                }
+                .padding(.vertical, 6)
+            } else if snap.fans.isEmpty {
                 HStack(spacing: 12) {
                     Image(systemName: "leaf.fill")
                         .font(.title2)
@@ -336,7 +352,23 @@ public struct FanSettingsView: View {
 
     private var presetsCard: some View {
         cardContainer {
-            VStack(alignment: .leading, spacing: 12) {
+            if !cfg.enabled {
+                HStack(spacing: 12) {
+                    Image(systemName: "power")
+                        .font(.title2)
+                        .foregroundStyle(.secondary)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("模块已关闭")
+                            .font(.headline)
+                        Text("温控预设已停用，重新开启「风扇与温控」后可切换与管理预设方案。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                }
+                .padding(.vertical, 6)
+            } else {
+                VStack(alignment: .leading, spacing: 12) {
                 HStack {
                     Text("当前生效：\(controller.activePresetDisplayName)")
                         .font(.callout.weight(.medium))
@@ -414,6 +446,7 @@ public struct FanSettingsView: View {
                             }
                         }
                     }
+                }
                 }
             }
         }
@@ -541,7 +574,23 @@ public struct FanSettingsView: View {
 
     private var sensorsCard: some View {
         cardContainer {
-            VStack(alignment: .leading, spacing: 12) {
+            if !cfg.enabled {
+                HStack(spacing: 12) {
+                    Image(systemName: "thermometer.medium")
+                        .font(.title2)
+                        .foregroundStyle(.secondary)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("模块已关闭，已停止读取温度传感器")
+                            .font(.headline)
+                        Text("重新开启「风扇与温控」后将恢复实时温度传感器监控与菜单栏温度显示。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                }
+                .padding(.vertical, 6)
+            } else {
+                VStack(alignment: .leading, spacing: 12) {
                 // Core Summary Tiles
                 if !snap.summarySensors.isEmpty {
                     LazyVGrid(columns: [GridItem(.adaptive(minimum: 135), spacing: 8)], spacing: 8) {
@@ -635,6 +684,7 @@ public struct FanSettingsView: View {
                                     .stroke(Color.secondary.opacity(0.14), lineWidth: 1)
                             )
                     )
+                }
                 }
             }
         }
@@ -873,47 +923,51 @@ public struct FanSettingsView: View {
                     VStack(alignment: .leading, spacing: 4) {
                         Text(helperCardTitle)
                             .font(.headline)
-                        Text("当前引擎：\(controller.backendSummary)")
+                        Text(cfg.enabled
+                            ? "当前引擎：\(controller.backendSummary)"
+                            : "模块关闭期间不会探测或管理 SMC 控制插件，重新开启「风扇与温控」后恢复。")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
 
                     Spacer()
 
-                    Button("刷新") {
-                        controller.pollOnce(forceApply: false)
-                        controller.refreshHelperStatus()
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
+                    if cfg.enabled {
+                        Button("刷新") {
+                            controller.pollOnce(forceApply: false)
+                            controller.refreshHelperStatus()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
 
-                    if controller.isBusyWithHelper {
-                        ProgressView()
+                        if controller.isBusyWithHelper {
+                            ProgressView()
+                                .controlSize(.small)
+                        } else if controller.helperNeedsUpgrade {
+                            Button("升级控制插件") {
+                                controller.installOrUpgradeHelper()
+                            }
+                            .buttonStyle(.borderedProminent)
                             .controlSize(.small)
-                    } else if controller.helperNeedsUpgrade {
-                        Button("升级控制插件") {
-                            controller.installOrUpgradeHelper()
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.small)
-                    } else if controller.helperInstalled {
-                        Button("重新安装") {
-                            controller.installOrUpgradeHelper()
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
+                        } else if controller.helperInstalled {
+                            Button("重新安装") {
+                                controller.installOrUpgradeHelper()
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
 
-                        Button("卸载插件", role: .destructive) {
-                            showUninstallConfirm = true
+                            Button("卸载插件", role: .destructive) {
+                                showUninstallConfirm = true
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                        } else {
+                            Button("安装控制插件") {
+                                controller.installOrUpgradeHelper()
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
                         }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                    } else {
-                        Button("安装控制插件") {
-                            controller.installOrUpgradeHelper()
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.small)
                     }
                 }
 
@@ -932,6 +986,7 @@ public struct FanSettingsView: View {
     }
 
     private var helperCardTitle: String {
+        guard cfg.enabled else { return "SMC 控制插件已停用" }
         if controller.helperRunning && !controller.helperNeedsUpgrade {
             return "SMC 控制插件正在运行（v\(controller.helperVersion)）"
         }
@@ -947,11 +1002,18 @@ public struct FanSettingsView: View {
     // MARK: - Reusable UI Components
 
     private var helperStatusBadge: some View {
-        HStack(spacing: 6) {
+        let enabled = cfg.enabled
+        let dotColor: Color = enabled
+            ? (controller.canWriteFanControl ? Color.green : (controller.helperNeedsUpgrade ? Color.orange : Color.blue))
+            : Color.gray
+        let label: String = enabled
+            ? (controller.canWriteFanControl ? "控速插件就绪" : (controller.helperNeedsUpgrade ? "需升级插件" : "只读监控"))
+            : "已关闭"
+        return HStack(spacing: 6) {
             Circle()
-                .fill(controller.canWriteFanControl ? Color.green : (controller.helperNeedsUpgrade ? Color.orange : Color.blue))
+                .fill(dotColor)
                 .frame(width: 7, height: 7)
-            Text(controller.canWriteFanControl ? "控速插件就绪" : (controller.helperNeedsUpgrade ? "需升级插件" : "只读监控"))
+            Text(label)
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }
