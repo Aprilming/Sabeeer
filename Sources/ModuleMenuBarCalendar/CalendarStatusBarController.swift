@@ -166,13 +166,18 @@ public final class CalendarStatusBarController: NSObject, NSPopoverDelegate {
         pop.behavior = (controller.isPinned || controller.isPresentingEventEditor) ? .applicationDefined : .transient
         pop.animates = true
         pop.delegate = self
-        pop.contentViewController = NSHostingController(rootView: contentView)
+        pop.contentViewController = NSHostingController(rootView: contentView.sabeeerDisableFocusRing())
         popover = pop
         applyTheme(ConfigStore.shared.config.menuBarCalendar.theme, to: pop)
 
         pop.show(relativeTo: anchor.bounds, of: anchor, preferredEdge: .minY)
         pop.contentViewController?.view.window?.makeKey()
+        pop.sabeeerClearInitialFocus()
         installKeyMonitor()
+    }
+
+    public func popoverDidShow(_ notification: Notification) {
+        popover?.sabeeerClearInitialFocus()
     }
 
     private func applyTheme(_ theme: CalendarThemeMode, to targetPopover: NSPopover? = nil) {

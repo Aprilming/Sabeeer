@@ -436,6 +436,7 @@ public struct CalendarSettingsView: View {
                     .buttonStyle(.plain)
                     .popover(isPresented: $showFormatHelp, arrowEdge: .trailing) {
                         formatHelpPopover
+                            .sabeeerDisableFocusRing()
                     }
 
                     Spacer()

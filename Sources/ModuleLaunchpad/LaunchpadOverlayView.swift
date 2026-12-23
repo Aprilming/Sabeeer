@@ -621,6 +621,7 @@ public struct LaunchpadOverlayView: View {
             .animation(.spring(response: 0.32, dampingFraction: 0.86), value: store.openFolderID)
         }
         .ignoresSafeArea()
+        .sabeeerDisableFocusRing()
     }
 
     // MARK: - Main Chrome Layer (Avoids Blur Pass When No Folder Is Open)

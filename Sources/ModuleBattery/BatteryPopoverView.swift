@@ -52,6 +52,7 @@ public struct BatteryPopoverView: View {
                     .buttonStyle(.plain)
                     .popover(isPresented: $showControlInfo, arrowEdge: .trailing) {
                         controlInfoPopover
+                            .sabeeerDisableFocusRing()
                     }
 
                     Spacer()

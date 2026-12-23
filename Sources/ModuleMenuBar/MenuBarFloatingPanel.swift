@@ -398,6 +398,7 @@ private struct MenuBarFloatingPanelContentView: View {
                 .padding(.vertical, iconSize.pointSize <= 20 ? 6 : 8)
             }
         }
+        .sabeeerDisableFocusRing()
     }
 }
 

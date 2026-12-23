@@ -146,16 +146,21 @@ public final class BatteryStatusBarController: NSObject, NSPopoverDelegate {
         pop.behavior = .transient
         pop.animates = true
         pop.delegate = self
-        pop.contentViewController = NSHostingController(rootView: contentView)
+        pop.contentViewController = NSHostingController(rootView: contentView.sabeeerDisableFocusRing())
         popover = pop
 
         pop.show(relativeTo: anchor.bounds, of: anchor, preferredEdge: .minY)
         pop.contentViewController?.view.window?.makeKey()
+        pop.sabeeerClearInitialFocus()
     }
 
     public func closePopover() {
         popover?.performClose(nil)
         popover = nil
+    }
+
+    public func popoverDidShow(_ notification: Notification) {
+        popover?.sabeeerClearInitialFocus()
     }
 
     public func popoverDidClose(_ notification: Notification) {

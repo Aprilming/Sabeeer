@@ -250,6 +250,7 @@ public final class QuickShelfPanelController: NSObject, QuickShelfColumnDelegate
         addWorkspaceButton.toolTip = "新建或编辑工作空间"
         addWorkspaceButton.target = self
         addWorkspaceButton.action = #selector(handleAddWorkspace)
+        addWorkspaceButton.sabeeerDisableFocusRing()
 
         headerBar.addSubview(workspaceScrollView)
         headerBar.addSubview(filterPill)
@@ -277,12 +278,14 @@ public final class QuickShelfPanelController: NSObject, QuickShelfColumnDelegate
         hiddenFilesButton.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 13, weight: .regular)
         hiddenFilesButton.target = self
         hiddenFilesButton.action = #selector(handleToggleHiddenFiles)
+        hiddenFilesButton.sabeeerDisableFocusRing()
 
         pinButton.translatesAutoresizingMaskIntoConstraints = false
         pinButton.isBordered = false
         pinButton.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 13, weight: .regular)
         pinButton.target = self
         pinButton.action = #selector(handleTogglePin)
+        pinButton.sabeeerDisableFocusRing()
 
         footerBar.addSubview(hiddenFilesButton)
         footerBar.addSubview(pinButton)

@@ -117,7 +117,7 @@ public final class ScrollingCaptureController {
     }
 
     private func showControlPanel(screen: NSScreen, localRect: CGRect) {
-        let host = NSHostingView(rootView: ScrollingCaptureControlBar(model: model))
+        let host = NSHostingView(rootView: ScrollingCaptureControlBar(model: model).sabeeerDisableFocusRing())
         let fitting = host.fittingSize
         let panelW = max(460, fitting.width)
         let panelH = max(56, fitting.height)

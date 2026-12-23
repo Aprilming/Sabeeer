@@ -31,7 +31,7 @@ public final class ShelfWorkspaceEditorWindowController: NSObject, NSWindowDeleg
             }
         )
 
-        let hosting = NSHostingController(rootView: editorView)
+        let hosting = NSHostingController(rootView: editorView.sabeeerDisableFocusRing())
         let win = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 560, height: 640),
             styleMask: [.titled, .closable, .fullSizeContentView],
@@ -49,6 +49,7 @@ public final class ShelfWorkspaceEditorWindowController: NSObject, NSWindowDeleg
         win.center()
         win.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
+        win.sabeeerClearInitialFocus()
         self.window = win
     }
 

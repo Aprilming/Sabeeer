@@ -185,12 +185,15 @@ public struct FanSettingsView: View {
                 controller.updateRule(updated)
                 onMenuStateChanged()
             }
+            .sabeeerDisableFocusRing()
         }
         .sheet(isPresented: $showNewPresetSheet) {
             savePresetSheet
+                .sabeeerDisableFocusRing()
         }
         .sheet(item: $renamingPreset) { preset in
             renamePresetSheet(preset)
+                .sabeeerDisableFocusRing()
         }
         .alert("确认卸载 SMC 控制插件？", isPresented: $showUninstallConfirm) {
             Button("取消", role: .cancel) {}

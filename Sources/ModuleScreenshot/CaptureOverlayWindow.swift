@@ -329,6 +329,7 @@ private final class CaptureCanvasView: NSView, NSTextFieldDelegate {
         btn.target = self
         btn.action = #selector(quickPinClicked)
         btn.toolTip = "贴图到屏幕 (⌘P)"
+        btn.sabeeerDisableFocusRing()
         btn.isHidden = true
         addSubview(btn)
         quickPinButton = btn
@@ -1664,6 +1665,7 @@ private struct CaptureToolbarContainerView: View {
             }
         }
         .padding(4)
+        .sabeeerDisableFocusRing()
     }
 
     private var styleBar: some View {

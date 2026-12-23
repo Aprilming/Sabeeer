@@ -360,6 +360,7 @@ private struct LaunchpadSettingsTabContent: View {
             }
             .padding(20)
             .frame(width: 340)
+            .sabeeerDisableFocusRing()
         }
         .sheet(isPresented: Binding(
             get: { renamingSceneID != nil },
@@ -384,6 +385,7 @@ private struct LaunchpadSettingsTabContent: View {
             }
             .padding(20)
             .frame(width: 320)
+            .sabeeerDisableFocusRing()
         }
     }
 
@@ -546,6 +548,7 @@ private struct LaunchpadSettingsTabContent: View {
                             }
                             .padding(14)
                             .frame(width: 310)
+                            .sabeeerDisableFocusRing()
                         }
                     }
                     Text("通过原生多点触控监听识别捏合手势（向内捏合打开、向外张开关闭），点击右侧 ⓘ 查看状态与排查建议。")
@@ -2126,6 +2129,7 @@ private struct LaunchpadWidgetClickActionPicker: View {
         .popover(isPresented: $isPopoverPresented, arrowEdge: .bottom) {
             popoverContent
                 .frame(width: 310, height: 370)
+                .sabeeerDisableFocusRing()
         }
     }
 

@@ -232,6 +232,7 @@ public struct AIQuotaSettingsView: View {
                     editingScript = nil
                 }
             )
+            .sabeeerDisableFocusRing()
         }
     }
 

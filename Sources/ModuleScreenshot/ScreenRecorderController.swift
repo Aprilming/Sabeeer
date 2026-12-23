@@ -255,7 +255,7 @@ public final class ScreenRecorderController {
     }
 
     private func showControlPanel(screen: NSScreen, localRect: CGRect) {
-        let host = NSHostingView(rootView: ScreenRecorderControlBar(model: model))
+        let host = NSHostingView(rootView: ScreenRecorderControlBar(model: model).sabeeerDisableFocusRing())
         let fitting = host.fittingSize
         let panelW = max(290, fitting.width)
         let panelH = max(44, fitting.height)
@@ -322,7 +322,7 @@ public final class ScreenRecorderController {
             }
         )
 
-        let host = NSHostingView(rootView: toastView)
+        let host = NSHostingView(rootView: toastView.sabeeerDisableFocusRing())
         let size = host.fittingSize
         let w = max(360, size.width)
         let h = max(62, size.height)

@@ -577,6 +577,7 @@ public struct BatterySettingsView: View {
                 .font(.caption)
                 .padding(12)
                 .frame(width: 260, alignment: .leading)
+                .sabeeerDisableFocusRing()
         }
     }
 

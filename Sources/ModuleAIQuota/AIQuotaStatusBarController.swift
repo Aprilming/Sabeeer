@@ -86,16 +86,22 @@ public final class AIQuotaStatusBarController: NSObject, NSPopoverDelegate {
                 self?.closePopover()
                 self?.onOpenSettings?()
             })
+            .sabeeerDisableFocusRing()
         )
         self.popover = pop
         AIQuotaStore.shared.refreshAllIfStale()
         pop.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
         NSApp.activate(ignoringOtherApps: true)
+        pop.sabeeerClearInitialFocus()
     }
 
     public func closePopover() {
         popover?.performClose(nil)
         popover = nil
+    }
+
+    public func popoverDidShow(_ notification: Notification) {
+        popover?.sabeeerClearInitialFocus()
     }
 
     public func popoverDidClose(_ notification: Notification) {

@@ -14,11 +14,13 @@ final class SettingsNavigationState: ObservableObject {
 }
 
 struct SettingsWindowView: View {
+    @ObservedObject private var configStore = ConfigStore.shared
     @ObservedObject var registry: ModuleRegistry
     @ObservedObject var navigation: SettingsNavigationState
     let onModulesChanged: () -> Void
 
     var body: some View {
+        let _ = configStore.config
         NavigationSplitView {
             List(selection: $navigation.selection) {
                 Section("Sabeeer") {
@@ -28,14 +30,15 @@ struct SettingsWindowView: View {
 
                 Section("已安装工具模块") {
                     ForEach(registry.modules, id: \.id) { module in
+                        let isActive = module.isAvailable && module.isEnabled
                         HStack(spacing: 8) {
                             Image(systemName: module.symbolName)
-                                .foregroundStyle(module.isEnabled ? Color.accentColor : Color.secondary)
+                                .foregroundStyle(isActive ? Color.accentColor : Color.secondary)
                                 .frame(width: 18)
                             Text(module.displayName)
                             Spacer()
                             Circle()
-                                .fill(module.isEnabled ? Color.green : Color.secondary.opacity(0.35))
+                                .fill(isActive ? Color.green : Color.secondary.opacity(0.35))
                                 .frame(width: 7, height: 7)
                         }
                         .tag(SettingsSelection.module(module.id))

@@ -64,6 +64,7 @@ public struct CalendarPopoverView: View {
                 controller: controller,
                 defaultDate: controller.selectedDate
             )
+            .sabeeerDisableFocusRing()
         }
     }
 

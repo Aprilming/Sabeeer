@@ -110,6 +110,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             }
             .store(in: &cancellables)
 
+        ConfigStore.shared.$config
+            .map { cfg in
+                [
+                    cfg.superRightClick.enabled,
+                    cfg.quickShelf.enabled,
+                    cfg.clipboard.enabled,
+                    cfg.menuBar.enabled,
+                    cfg.screenshot.enabled,
+                    cfg.battery.enabled,
+                    cfg.fanControl.enabled,
+                    cfg.launchpad.enabled,
+                    cfg.menuBarCalendar.enabled,
+                    cfg.aiQuota.enabled,
+                ]
+            }
+            .removeDuplicates()
+            .dropFirst()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                self?.registry.syncAvailability()
+                self?.rebuildMenu()
+            }
+            .store(in: &cancellables)
+
         // Open Settings window on launch so user can configure folders & verify Finder extension
         openSettingsWindow()
     }
@@ -337,6 +361,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         let rootView = SettingsWindowView(registry: registry, navigation: settingsNavigation) { [weak self] in
             self?.rebuildMenu()
         }
+        .sabeeerDisableFocusRing()
         let hosting = NSHostingController(rootView: rootView)
         let window = NSWindow(contentViewController: hosting)
         window.title = "Sabeeer 设置"
@@ -362,6 +387,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         }
         NSApp.activate(ignoringOtherApps: true)
         window.makeKeyAndOrderFront(nil)
+        window.sabeeerClearInitialFocus()
     }
 
     @objc private func quitApp() {

@@ -291,9 +291,9 @@ public final class ClipboardPanelController: NSObject, NSMenuDelegate {
         let rootView: AnyView
         switch style {
         case .edgeDock:
-            rootView = AnyView(ClipboardEdgeContentView(viewModel: viewModel))
+            rootView = AnyView(ClipboardEdgeContentView(viewModel: viewModel).sabeeerDisableFocusRing())
         case .floatingStrip:
-            rootView = AnyView(ClipboardFloatingStripView(viewModel: viewModel))
+            rootView = AnyView(ClipboardFloatingStripView(viewModel: viewModel).sabeeerDisableFocusRing())
         }
 
         let hv = NSHostingView(rootView: rootView)
