@@ -304,9 +304,12 @@ public final class LaunchpadWidgetStore: ObservableObject {
 
     private var timer: Timer?
     private var isLiveActive = false
+    private var isLocalSamplingInFlight = false
     private let sampleQueue = DispatchQueue(label: "com.ming.sabeeer.launchpad.widgets", qos: .utility)
     private var prevCPUTicks: (user: UInt64, system: UInt64, idle: UInt64, nice: UInt64)?
     private var prevNetSample: (inBytes: UInt64, outBytes: UInt64, timestamp: TimeInterval)?
+    private var lastDiskSampleAt: Date?
+    private var lastBatterySampleAt: Date?
     private var lastSSDHealthSampleAt: Date?
     private var weatherTask: Task<Void, Never>?
     private var configCancellable: AnyCancellable?
@@ -376,7 +379,7 @@ public final class LaunchpadWidgetStore: ObservableObject {
             return
         }
         isLiveActive = true
-        refreshLocalMetricsNow()
+        refreshLocalMetricsNow(force: true)
         refreshWeatherIfStale()
         refreshAgyQuotaIfStale()
         refreshCodexQuotaIfStale()
@@ -385,7 +388,7 @@ public final class LaunchpadWidgetStore: ObservableObject {
         if timer == nil {
             let t = Timer(timeInterval: 1.5, repeats: true) { [weak self] _ in
                 Task { @MainActor [weak self] in
-                    self?.refreshLocalMetricsNow()
+                    self?.refreshLocalMetricsNow(force: false)
                     self?.refreshAgyQuotaIfStale()
                     self?.refreshCodexQuotaIfStale()
                     self?.refreshClaudeQuotaIfStale()
@@ -403,7 +406,7 @@ public final class LaunchpadWidgetStore: ObservableObject {
         prevNetSample = nil
     }
 
-    public func refreshLocalMetricsNow() {
+    public func refreshLocalMetricsNow(force: Bool = false) {
         let cfg = ConfigStore.shared.config.launchpad
         let active = Set(cfg.enabledWidgets)
 
@@ -412,19 +415,31 @@ public final class LaunchpadWidgetStore: ObservableObject {
             if clock != newClock { clock = newClock }
         }
 
-        let needDisk = active.contains(.disk)
+        // Prevent queuing overlapping background sampling passes if a previous pass is still running.
+        guard !isLocalSamplingInFlight else { return }
+
         let now = Date()
+        let needDisk = active.contains(.disk) && (
+            force || (lastDiskSampleAt.map { now.timeIntervalSince($0) >= 15 } ?? true)
+        )
         let needSSDHealth = active.contains(.ssdHealth) && (
             lastSSDHealthSampleAt.map { now.timeIntervalSince($0) >= 60 } ?? true
         )
-        if needSSDHealth {
-            lastSSDHealthSampleAt = now
-        }
-        let needBattery = active.contains(.battery)
+        let needBattery = active.contains(.battery) && (
+            force || (lastBatterySampleAt.map { now.timeIntervalSince($0) >= 10 } ?? true)
+        )
         let needSystem = active.contains(.system)
         let needNetwork = active.contains(.network)
+
+        guard needDisk || needSSDHealth || needBattery || needSystem || needNetwork else { return }
+
+        if needDisk { lastDiskSampleAt = now }
+        if needSSDHealth { lastSSDHealthSampleAt = now }
+        if needBattery { lastBatterySampleAt = now }
+
         let prevCPU = prevCPUTicks
         let prevNet = prevNetSample
+        isLocalSamplingInFlight = true
 
         sampleQueue.async { [weak self] in
             let diskVal = needDisk ? Self.sampleDisk() : nil
@@ -435,6 +450,7 @@ public final class LaunchpadWidgetStore: ObservableObject {
 
             DispatchQueue.main.async {
                 guard let self else { return }
+                self.isLocalSamplingInFlight = false
                 if let diskVal, self.disk != diskVal { self.disk = diskVal }
                 if let ssdVal, self.ssdHealth != ssdVal { self.ssdHealth = ssdVal }
                 if let batteryVal, self.battery != batteryVal { self.battery = batteryVal }

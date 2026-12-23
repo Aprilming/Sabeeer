@@ -134,16 +134,26 @@ public final class LaunchpadStore: ObservableObject {
         watcher?.watch(directories: dirs)
     }
 
+    private var scanGeneration: UInt64 = 0
+    private var scanTask: Task<Void, Never>?
+    private var prewarmTask: Task<Void, Never>?
+
     public func refreshInstalledApps(customLocationsOverride: [String]? = nil, completion: (() -> Void)? = nil) {
         let customLocations = customLocationsOverride ?? config.customAppLocations
+        scanGeneration &+= 1
+        let generation = scanGeneration
+        scanTask?.cancel()
+        prewarmTask?.cancel()
         isScanning = true
-        Task.detached(priority: .userInitiated) {
+
+        scanTask = Task.detached(priority: .userInitiated) { [weak self] in
             let apps = LaunchpadAppScanner.scanInstalledApps(customLocations: customLocations)
-            // Prewarm downsampled icon bitmaps off the main thread so first open is instant!
-            LaunchpadIconCache.shared.prewarm(paths: apps.map(\.bundlePath))
+            guard !Task.isCancelled else { return }
+            let pathsToPrewarm = apps.map(\.bundlePath)
             await MainActor.run { [weak self] in
-                guard let self else { return }
+                guard let self, self.scanGeneration == generation else { return }
                 var dict: [String: LaunchpadAppInfo] = [:]
+                dict.reserveCapacity(apps.count)
                 for app in apps {
                     dict[app.id] = app
                 }
@@ -152,6 +162,14 @@ public final class LaunchpadStore: ObservableObject {
                 self.reconcileAllScenes()
                 self.isScanning = false
                 completion?()
+
+                // Prewarm icon bitmaps asynchronously after publishing results so UI refresh is never blocked.
+                self.prewarmTask?.cancel()
+                self.prewarmTask = Task.detached(priority: .utility) {
+                    LaunchpadIconCache.shared.prewarm(paths: pathsToPrewarm) {
+                        !Task.isCancelled
+                    }
+                }
             }
         }
     }

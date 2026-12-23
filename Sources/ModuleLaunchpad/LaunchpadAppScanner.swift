@@ -50,9 +50,11 @@ public final class LaunchpadIconCache: @unchecked Sendable {
     }
 
     /// Prewarms both large and mini bitmap caches off the main thread.
-    public func prewarm(paths: [String]) {
+    public func prewarm(paths: [String], shouldContinue: () -> Bool = { true }) {
         for path in paths {
+            guard shouldContinue() else { return }
             _ = icon(forPath: path)
+            guard shouldContinue() else { return }
             _ = miniIcon(forPath: path)
         }
     }

@@ -1359,7 +1359,7 @@ struct ClipboardQuickPreviewOverlay: View {
                 Group {
                     switch item.kind {
                     case .image:
-                        if let img = ClipboardStore.shared.loadImage(for: item) {
+                        if let img = ClipboardStore.shared.loadImage(for: item, cache: false) {
                             Image(nsImage: img)
                                 .resizable()
                                 .aspectRatio(contentMode: .fit)

@@ -48,13 +48,33 @@ public final class ClipboardStore: ObservableObject {
         "com.typeit4me.clipping",
     ]
 
+    private static let maxSingleFullImageCacheCost = 16 * 1024 * 1024
+
     private init() {
-        imageCache.countLimit = 48
+        imageCache.countLimit = 12
+        imageCache.totalCostLimit = 48 * 1024 * 1024
         thumbnailCache.countLimit = 240
+        thumbnailCache.totalCostLimit = 48 * 1024 * 1024
         appIconCache.countLimit = 80
+        appIconCache.totalCostLimit = 8 * 1024 * 1024
         fileIconCache.countLimit = 120
+        fileIconCache.totalCostLimit = 12 * 1024 * 1024
         ensureDirectories()
         loadHistoryAsync()
+    }
+
+    private static func estimatedImageCost(_ image: NSImage) -> Int {
+        if let bitmapRep = image.representations.compactMap({ $0 as? NSBitmapImageRep }).first,
+           bitmapRep.pixelsWide > 0, bitmapRep.pixelsHigh > 0 {
+            return max(1, bitmapRep.pixelsWide * bitmapRep.pixelsHigh * 4)
+        }
+        if let cgImage = image.cgImage(forProposedRect: nil, context: nil, hints: nil) {
+            return max(1, cgImage.width * cgImage.height * 4)
+        }
+        let w = max(1, Int(ceil(image.size.width)))
+        let h = max(1, Int(ceil(image.size.height)))
+        // Assume 2x Retina backing when pixel dimensions are unavailable.
+        return max(1, w * h * 4 * 4)
     }
 
     // MARK: - Monitoring
@@ -199,7 +219,11 @@ public final class ClipboardStore: ObservableObject {
                             contentHash: hash
                         )
                         if let thumbImage {
-                            self.thumbnailCache.setObject(thumbImage, forKey: "\(fileName)#360" as NSString)
+                            self.thumbnailCache.setObject(
+                                thumbImage,
+                                forKey: "\(fileName)#360" as NSString,
+                                cost: Self.estimatedImageCost(thumbImage)
+                            )
                         }
                         self.insertOrPromote(item, capturedAt: capturedAt, sequence: capturedSequence)
                     }
@@ -474,7 +498,12 @@ public final class ClipboardStore: ObservableObject {
             items[idx].imageHeight = rep?.pixelsHigh ?? Int(rotated.size.height)
             items[idx].revision &+= 1
             if let fileName = items[idx].imageFileName {
-                imageCache.setObject(rotated, forKey: fileName as NSString)
+                let rotatedCost = Self.estimatedImageCost(rotated)
+                if rotatedCost <= Self.maxSingleFullImageCacheCost {
+                    imageCache.setObject(rotated, forKey: fileName as NSString, cost: rotatedCost)
+                } else {
+                    imageCache.removeObject(forKey: fileName as NSString)
+                }
                 invalidateThumbnails(for: fileName)
             }
             saveHistory()
@@ -574,13 +603,18 @@ public final class ClipboardStore: ObservableObject {
 
     // MARK: - Images, Thumbnails & Cached Icons/Colors
 
-    public func loadImage(for item: ClipboardItem) -> NSImage? {
+    public func loadImage(for item: ClipboardItem, cache: Bool = true) -> NSImage? {
         guard let fileName = item.imageFileName else { return nil }
         if let cached = imageCache.object(forKey: fileName as NSString) {
             return cached
         }
         guard let url = item.imageURL, let img = NSImage(contentsOf: url) else { return nil }
-        imageCache.setObject(img, forKey: fileName as NSString)
+        if cache {
+            let cost = Self.estimatedImageCost(img)
+            if cost <= Self.maxSingleFullImageCacheCost {
+                imageCache.setObject(img, forKey: fileName as NSString, cost: cost)
+            }
+        }
         return img
     }
 
@@ -619,7 +653,7 @@ public final class ClipboardStore: ObservableObject {
             // Skip caching if the item was rotated/mutated while the off-main decode was in flight.
             let currentRevision = items.first(where: { $0.id == item.id })?.revision
             if currentRevision == nil || currentRevision == item.revision {
-                thumbnailCache.setObject(img, forKey: cacheKey)
+                thumbnailCache.setObject(img, forKey: cacheKey, cost: Self.estimatedImageCost(img))
                 return img
             }
             return nil
@@ -646,14 +680,18 @@ public final class ClipboardStore: ObservableObject {
             ]
             if let cgThumb = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbOptions as CFDictionary) {
                 let img = NSImage(cgImage: cgThumb, size: NSSize(width: cgThumb.width, height: cgThumb.height))
-                thumbnailCache.setObject(img, forKey: cacheKey)
+                let cost = max(1, cgThumb.width * cgThumb.height * 4)
+                thumbnailCache.setObject(img, forKey: cacheKey, cost: cost)
                 return img
             }
         }
 
         // Fallback if ImageIO thumbnail creation fails
-        if let full = loadImage(for: item) {
-            thumbnailCache.setObject(full, forKey: cacheKey)
+        if let full = loadImage(for: item, cache: false) {
+            let cost = Self.estimatedImageCost(full)
+            if cost <= Self.maxSingleFullImageCacheCost {
+                thumbnailCache.setObject(full, forKey: cacheKey, cost: cost)
+            }
             return full
         }
         return nil
@@ -687,7 +725,7 @@ public final class ClipboardStore: ObservableObject {
         guard let appPath else { return nil }
         let icon = NSWorkspace.shared.icon(forFile: appPath)
         icon.size = NSSize(width: 64, height: 64)
-        appIconCache.setObject(icon, forKey: bundleID as NSString)
+        appIconCache.setObject(icon, forKey: bundleID as NSString, cost: Self.estimatedImageCost(icon))
         return icon
     }
 
@@ -701,7 +739,7 @@ public final class ClipboardStore: ObservableObject {
         }
         let icon = NSWorkspace.shared.icon(forFile: appURL.path)
         icon.size = NSSize(width: 64, height: 64)
-        appIconCache.setObject(icon, forKey: bundleID as NSString)
+        appIconCache.setObject(icon, forKey: bundleID as NSString, cost: Self.estimatedImageCost(icon))
         return icon
     }
 
@@ -719,7 +757,7 @@ public final class ClipboardStore: ObservableObject {
         }
         let icon = NSWorkspace.shared.icon(forFile: path)
         icon.size = NSSize(width: 64, height: 64)
-        fileIconCache.setObject(icon, forKey: path as NSString)
+        fileIconCache.setObject(icon, forKey: path as NSString, cost: Self.estimatedImageCost(icon))
         return icon
     }
 
@@ -729,7 +767,7 @@ public final class ClipboardStore: ObservableObject {
         }
         let icon = NSWorkspace.shared.icon(forFile: path)
         icon.size = NSSize(width: 64, height: 64)
-        fileIconCache.setObject(icon, forKey: path as NSString)
+        fileIconCache.setObject(icon, forKey: path as NSString, cost: Self.estimatedImageCost(icon))
         return icon
     }
 

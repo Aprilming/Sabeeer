@@ -6,7 +6,7 @@ import ImageIO
 import MacSaberCore
 import MacSaberShared
 
-public enum ScreenshotHistoryKind: String, Codable, Equatable {
+public enum ScreenshotHistoryKind: String, Codable, Equatable, Sendable {
     case region
     case scrolling
     case pinned
@@ -20,7 +20,7 @@ public enum ScreenshotHistoryKind: String, Codable, Equatable {
     }
 }
 
-public struct ScreenshotHistoryItem: Codable, Identifiable, Equatable {
+public struct ScreenshotHistoryItem: Codable, Identifiable, Equatable, Sendable {
     public let id: UUID
     public let fileName: String
     public let pointWidth: Int
@@ -75,9 +75,14 @@ public final class ScreenshotHistoryStore: ObservableObject {
     private let thumbnailCache = NSCache<NSString, NSImage>()
     private var configCancellable: AnyCancellable?
     private var periodicPruneTimer: Timer?
+    private nonisolated static let ioQueue = DispatchQueue(
+        label: "com.ming.sabeeer.screenshot.history.io",
+        qos: .utility
+    )
 
     private init() {
         thumbnailCache.countLimit = 120
+        thumbnailCache.totalCostLimit = 32 * 1024 * 1024
         ensureDirectory()
         loadFromDisk()
         pruneIfNeeded()
@@ -108,9 +113,6 @@ public final class ScreenshotHistoryStore: ObservableObject {
         let cfg = ConfigStore.shared.config.screenshot
         guard cfg.enableHistory else { return }
 
-        ensureDirectory()
-        guard let pngData = ScreenCaptureEngine.pngData(from: cgImage) else { return }
-
         let id = UUID()
         let prefix: String
         switch kind {
@@ -120,28 +122,41 @@ public final class ScreenshotHistoryStore: ObservableObject {
         }
         let fileName = "\(ScreenCaptureEngine.timestampFilename(prefix: prefix, ext: "png"))"
             .replacingOccurrences(of: ".png", with: "_\(id.uuidString.prefix(6)).png")
-        let url = MacSaberConstants.screenshotsDirectory.appendingPathComponent(fileName)
+        let dir = MacSaberConstants.screenshotsDirectory
+        let url = dir.appendingPathComponent(fileName)
+        let pointW = max(1, Int(round(pointSize.width)))
+        let pointH = max(1, Int(round(pointSize.height)))
+        let pixelW = cgImage.width
+        let pixelH = cgImage.height
+        let createdAt = Date()
 
-        do {
-            try pngData.write(to: url, options: .atomic)
-        } catch {
-            return
+        Self.ioQueue.async { [weak self] in
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            guard let pngData = ScreenCaptureEngine.pngData(from: cgImage) else { return }
+            do {
+                try pngData.write(to: url, options: .atomic)
+            } catch {
+                return
+            }
+
+            let item = ScreenshotHistoryItem(
+                id: id,
+                fileName: fileName,
+                pointWidth: pointW,
+                pointHeight: pointH,
+                pixelWidth: pixelW,
+                pixelHeight: pixelH,
+                kind: kind,
+                fileSize: Int64(pngData.count),
+                createdAt: createdAt
+            )
+
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.items.insert(item, at: 0)
+                self.pruneIfNeeded(forceSave: true)
+            }
         }
-
-        let item = ScreenshotHistoryItem(
-            id: id,
-            fileName: fileName,
-            pointWidth: max(1, Int(round(pointSize.width))),
-            pointHeight: max(1, Int(round(pointSize.height))),
-            pixelWidth: cgImage.width,
-            pixelHeight: cgImage.height,
-            kind: kind,
-            fileSize: Int64(pngData.count),
-            createdAt: Date()
-        )
-
-        items.insert(item, at: 0)
-        pruneIfNeeded(forceSave: true)
     }
 
     /// Removes items older than `maxRetentionDays` and items beyond `maxHistoryCount`,
@@ -185,9 +200,18 @@ public final class ScreenshotHistoryStore: ObservableObject {
             kept.append(item)
         }
 
+        var urlsToRemove: [URL] = []
         for item in removed {
-            try? fm.removeItem(at: item.fileURL)
+            urlsToRemove.append(item.fileURL)
             thumbnailCache.removeObject(forKey: item.fileName as NSString)
+        }
+        if !urlsToRemove.isEmpty {
+            Self.ioQueue.async {
+                let bgFM = FileManager.default
+                for url in urlsToRemove {
+                    try? bgFM.removeItem(at: url)
+                }
+            }
         }
 
         let changed = (kept.count != items.count) || (kept != items)
@@ -201,19 +225,25 @@ public final class ScreenshotHistoryStore: ObservableObject {
     }
 
     public func delete(_ item: ScreenshotHistoryItem) {
-        try? FileManager.default.removeItem(at: item.fileURL)
+        let url = item.fileURL
         thumbnailCache.removeObject(forKey: item.fileName as NSString)
         items.removeAll { $0.id == item.id }
+        Self.ioQueue.async {
+            try? FileManager.default.removeItem(at: url)
+        }
         saveToDisk()
     }
 
     public func clearAll() {
-        let fm = FileManager.default
-        for item in items {
-            try? fm.removeItem(at: item.fileURL)
-        }
+        let urls = items.map(\.fileURL)
         thumbnailCache.removeAllObjects()
         items.removeAll()
+        Self.ioQueue.async {
+            let fm = FileManager.default
+            for url in urls {
+                try? fm.removeItem(at: url)
+            }
+        }
         saveToDisk()
     }
 
@@ -237,7 +267,8 @@ public final class ScreenshotHistoryStore: ObservableObject {
             return nil
         }
         let img = NSImage(cgImage: cgThumb, size: NSSize(width: cgThumb.width, height: cgThumb.height))
-        thumbnailCache.setObject(img, forKey: item.fileName as NSString)
+        let cost = max(1, cgThumb.width * cgThumb.height * 4)
+        thumbnailCache.setObject(img, forKey: item.fileName as NSString, cost: cost)
         return img
     }
 
@@ -262,11 +293,16 @@ public final class ScreenshotHistoryStore: ObservableObject {
     }
 
     private func saveToDisk() {
-        ensureDirectory()
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted]
-        if let data = try? encoder.encode(items) {
-            try? data.write(to: MacSaberConstants.screenshotsHistoryFileURL, options: .atomic)
+        let snapshot = items
+        let dir = MacSaberConstants.screenshotsDirectory
+        let historyURL = MacSaberConstants.screenshotsHistoryFileURL
+        Self.ioQueue.async {
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted]
+            if let data = try? encoder.encode(snapshot) {
+                try? data.write(to: historyURL, options: .atomic)
+            }
         }
     }
 }
