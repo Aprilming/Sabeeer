@@ -165,6 +165,7 @@ private final class CaptureOverlayPanel: NSPanel {
 @MainActor
 private final class CaptureToolbarModel: ObservableObject {
     @Published var activeTool: AnnotationTool = .select
+    @Published var selectedAnnotationTool: AnnotationTool?
     @Published var mosaicStyle: MosaicStyle = .rect
     @Published var mosaicFillMode: MosaicFillMode = .pixelate
     @Published var selectedColorIndex: Int = 0
@@ -175,6 +176,10 @@ private final class CaptureToolbarModel: ObservableObject {
     @Published var isRunningOCR: Bool = false
     @Published var ocrText: String?
     @Published var toastMessage: String?
+
+    var effectiveStyleTool: AnnotationTool {
+        activeTool.isDrawingTool ? activeTool : (selectedAnnotationTool ?? .select)
+    }
 
     static let palette: [NSColor] = [
         NSColor(srgbRed: 1.0, green: 0.23, blue: 0.19, alpha: 1.0), // Red
@@ -231,7 +236,8 @@ private final class CaptureCanvasView: NSView, NSTextFieldDelegate {
         case movingSelection(startMouse: CGPoint, initialRect: CGRect)
         case resizingSelection(handle: ResizeHandle, initialRect: CGRect)
         case drawingAnnotation
-        case movingText(id: UUID, startMouse: CGPoint, initialOrigin: CGPoint)
+        case movingAnnotation(id: UUID, startMouse: CGPoint, initialItem: AnnotationItem, snapshotBeforeDrag: [AnnotationItem])
+        case resizingAnnotation(id: UUID, handle: AnnotationHandle, initialItem: AnnotationItem, snapshotBeforeDrag: [AnnotationItem])
     }
 
     private enum ResizeHandle: CaseIterable {
@@ -246,11 +252,12 @@ private final class CaptureCanvasView: NSView, NSTextFieldDelegate {
     private var interaction: DragInteraction = .none
 
     private var annotations: [AnnotationItem] = []
-    private var redoStack: [AnnotationItem] = []
+    private var undoStack: [[AnnotationItem]] = []
+    private var redoStack: [[AnnotationItem]] = []
     private var activeDraft: AnnotationItem?
     private var activeTextField: NSTextField?
     private var textFieldOrigin: CGPoint = .zero
-    private var selectedTextID: UUID?
+    private var selectedAnnotationID: UUID?
     private var editingTextOriginal: AnnotationItem?
 
     private let toolbarModel = CaptureToolbarModel()
@@ -279,10 +286,16 @@ private final class CaptureCanvasView: NSView, NSTextFieldDelegate {
         toolbarModel.onSelectTool = { [weak self] tool in
             guard let self else { return }
             self.commitActiveTextField()
-            if self.toolbarModel.activeTool == tool {
+            if tool == .select || self.toolbarModel.activeTool == tool {
                 self.toolbarModel.activeTool = .select
             } else {
                 self.toolbarModel.activeTool = tool
+                if let selID = self.selectedAnnotationID,
+                   let selItem = self.annotations.first(where: { $0.id == selID }),
+                   selItem.tool != tool {
+                    self.selectedAnnotationID = nil
+                    self.toolbarModel.selectedAnnotationTool = nil
+                }
                 if tool == .mosaic && self.pixelatedImage == nil {
                     self.pixelatedImage = AnnotationRenderer.makePixelatedImage(
                         from: self.display.image,
@@ -299,7 +312,7 @@ private final class CaptureCanvasView: NSView, NSTextFieldDelegate {
             }
         }
         toolbarModel.onStylePropertyChanged = { [weak self] in
-            self?.applyToolbarStyleToActiveText()
+            self?.applyToolbarStyleToSelectedAnnotation()
         }
         toolbarModel.onUndo = { [weak self] in self?.performUndo() }
         toolbarModel.onOCR = { [weak self] in self?.performOCR() }
@@ -349,12 +362,14 @@ private final class CaptureCanvasView: NSView, NSTextFieldDelegate {
     func clearSelection() {
         commitActiveTextField()
         selectionRect = nil
-        selectedTextID = nil
+        selectedAnnotationID = nil
         editingTextOriginal = nil
         annotations.removeAll()
+        undoStack.removeAll()
         redoStack.removeAll()
         activeDraft = nil
         toolbarModel.activeTool = .select
+        toolbarModel.selectedAnnotationTool = nil
         toolbarModel.canUndo = false
         toolbarModel.ocrText = nil
         toolbarHost?.isHidden = true
@@ -417,11 +432,11 @@ private final class CaptureCanvasView: NSView, NSTextFieldDelegate {
                     clipRect: sel
                 )
             }
-            // Show selection box + quick delete button around selected text annotation
+            // Show selection chrome (border, resize/endpoint handles, delete ×) for selected annotation
             if activeTextField == nil,
-               let selID = selectedTextID,
-               let textItem = annotations.first(where: { $0.id == selID && $0.tool == .text }) {
-                drawSelectedTextChrome(for: textItem, clipRect: sel, in: ctx)
+               let selID = selectedAnnotationID,
+               let selectedItem = annotations.first(where: { $0.id == selID }) {
+                drawSelectedAnnotationChrome(for: selectedItem, in: ctx)
             }
             // Show subtle guide outline while dragging a rectangle mosaic
             if let draft = activeDraft, draft.tool == .mosaic, draft.mosaicStyle == .rect {
@@ -450,7 +465,7 @@ private final class CaptureCanvasView: NSView, NSTextFieldDelegate {
                 return true
             case .none:
                 return selectionRect == nil
-            case .movingSelection, .drawingAnnotation, .movingText:
+            case .movingSelection, .drawingAnnotation, .movingAnnotation, .resizingAnnotation:
                 return false
             }
         }()
@@ -697,45 +712,74 @@ private final class CaptureCanvasView: NSView, NSTextFieldDelegate {
             return
         }
 
-        // Case 1.5: Click on the red × delete badge of a currently selected text annotation
-        if let selID = selectedTextID,
-           let textItem = annotations.first(where: { $0.id == selID && $0.tool == .text }) {
-            let box = AnnotationRenderer.textBoundingRect(for: textItem)
-            if deleteBadgeRect(for: box).contains(pt) {
-                deleteTextAnnotation(id: selID)
+        // Case 1.5: Interact with currently selected annotation (delete badge, resize/endpoint handle, or drag body)
+        if let selID = selectedAnnotationID,
+           let selectedItem = annotations.first(where: { $0.id == selID }) {
+            if deleteBadgeRect(for: selectedItem).contains(pt) {
+                deleteAnnotation(id: selID)
+                return
+            }
+            if let handle = selectedItem.hitTestHandle(at: pt) {
+                interaction = .resizingAnnotation(
+                    id: selID,
+                    handle: handle,
+                    initialItem: selectedItem,
+                    snapshotBeforeDrag: annotations
+                )
+                needsDisplay = true
+                return
+            }
+            if selectedItem.hitTest(at: pt) {
+                if selectedItem.tool == .text && event.clickCount == 2 {
+                    spawnInlineTextField(at: selectedItem.start, editingExisting: selectedItem)
+                    return
+                }
+                interaction = .movingAnnotation(
+                    id: selID,
+                    startMouse: pt,
+                    initialItem: selectedItem,
+                    snapshotBeforeDrag: annotations
+                )
+                needsDisplay = true
                 return
             }
         }
 
-        // Case 1.6: Click / double-click on an existing text annotation (works in both .select & .text mode!)
-        if (toolbarModel.activeTool == .select || toolbarModel.activeTool == .text),
-           let hitText = hitTestTextAnnotation(at: pt) {
-            if event.clickCount == 2 {
-                spawnInlineTextField(at: hitText.start, editingExisting: hitText)
+        // Case 1.6: Resize handle hit-test on screenshot selection (allowed even with tool active if directly on handle)
+        if let handle = hitTestHandle(at: pt, in: sel) {
+            clearSelectedAnnotation()
+            interaction = .resizingSelection(handle: handle, initialRect: sel)
+            hideFloatingControlsWhileDragging()
+            return
+        }
+
+        // Case 1.7: Click / double-click on an existing annotation
+        // - In .select mode: ANY annotation can be selected, moved, resized, or deleted
+        // - In a drawing tool mode (rect/ellipse/line/arrow/text/number): clicking an existing item of the same tool selects & drags it
+        if let hitItem = hitTestSelectableAnnotation(at: pt) {
+            if hitItem.tool == .text && event.clickCount == 2 {
+                spawnInlineTextField(at: hitItem.start, editingExisting: hitItem)
                 return
             }
-            selectTextAnnotation(hitText)
-            interaction = .movingText(id: hitText.id, startMouse: pt, initialOrigin: hitText.start)
+            selectAnnotation(hitItem)
+            interaction = .movingAnnotation(
+                id: hitItem.id,
+                startMouse: pt,
+                initialItem: hitItem,
+                snapshotBeforeDrag: annotations
+            )
             needsDisplay = true
             return
         }
 
-        // Clicking elsewhere deselects any currently selected text annotation
-        if selectedTextID != nil {
-            selectedTextID = nil
-            needsDisplay = true
+        // Clicking elsewhere deselects any currently selected annotation
+        if selectedAnnotationID != nil {
+            clearSelectedAnnotation()
         }
 
         // Case 2: Double-click inside selection in select mode -> copy & finish
         if event.clickCount == 2 && toolbarModel.activeTool == .select && sel.contains(pt) {
             performConfirmCopy()
-            return
-        }
-
-        // Case 3: Resize handle hit-test (always allowed even with tool active if directly on handle)
-        if let handle = hitTestHandle(at: pt, in: sel) {
-            interaction = .resizingSelection(handle: handle, initialRect: sel)
-            hideFloatingControlsWhileDragging()
             return
         }
 
@@ -755,7 +799,10 @@ private final class CaptureCanvasView: NSView, NSTextFieldDelegate {
         // Case 6: Click outside selection when in select mode -> start a fresh selection
         if toolbarModel.activeTool == .select {
             annotations.removeAll()
+            undoStack.removeAll()
             redoStack.removeAll()
+            selectedAnnotationID = nil
+            toolbarModel.selectedAnnotationTool = nil
             toolbarModel.canUndo = false
             selectionRect = nil
             hoveredWindowRect = nil
@@ -807,17 +854,21 @@ private final class CaptureCanvasView: NSView, NSTextFieldDelegate {
             activeDraft = draft
             needsDisplay = true
 
-        case .movingText(let id, let startMouse, let initialOrigin):
+        case .movingAnnotation(let id, let startMouse, let initialItem, _):
             guard let idx = annotations.firstIndex(where: { $0.id == id }) else { return }
-            var newOrigin = CGPoint(
-                x: initialOrigin.x + (pt.x - startMouse.x),
-                y: initialOrigin.y + (pt.y - startMouse.y)
-            )
-            if let sel = selectionRect {
-                newOrigin.x = min(max(sel.minX + 2, newOrigin.x), sel.maxX - 16)
-                newOrigin.y = min(max(sel.minY + 2, newOrigin.y), sel.maxY - 16)
+            let dx = pt.x - startMouse.x
+            let dy = pt.y - startMouse.y
+            var moved = initialItem.translated(dx: dx, dy: dy)
+            if moved.tool == .text, let sel = selectionRect {
+                moved.start.x = min(max(sel.minX + 2, moved.start.x), sel.maxX - 16)
+                moved.start.y = min(max(sel.minY + 2, moved.start.y), sel.maxY - 16)
             }
-            annotations[idx].start = newOrigin
+            annotations[idx] = moved
+            needsDisplay = true
+
+        case .resizingAnnotation(let id, let handle, let initialItem, _):
+            guard let idx = annotations.firstIndex(where: { $0.id == id }) else { return }
+            annotations[idx] = initialItem.resized(handle: handle, to: pt)
             needsDisplay = true
         }
     }
@@ -850,7 +901,11 @@ private final class CaptureCanvasView: NSView, NSTextFieldDelegate {
             repositionFloatingControls()
             needsDisplay = true
 
-        case .movingText:
+        case .movingAnnotation(let id, _, let initialItem, let snapshotBeforeDrag),
+             .resizingAnnotation(let id, _, let initialItem, let snapshotBeforeDrag):
+            if let current = annotations.first(where: { $0.id == id }), current != initialItem {
+                pushUndoSnapshot(snapshotBeforeDrag)
+            }
             interaction = .none
             needsDisplay = true
 
@@ -872,9 +927,11 @@ private final class CaptureCanvasView: NSView, NSTextFieldDelegate {
                     valid = true
                 }
                 if valid {
+                    pushUndoSnapshot()
                     annotations.append(draft)
-                    redoStack.removeAll()
-                    toolbarModel.canUndo = !annotations.isEmpty
+                    if draft.hasResizeHandles {
+                        selectAnnotation(draft)
+                    }
                 }
             }
             activeDraft = nil
@@ -884,11 +941,13 @@ private final class CaptureCanvasView: NSView, NSTextFieldDelegate {
     }
 
     override func rightMouseDown(with event: NSEvent) {
-        // Right-click cancels active tool or cancels screenshot (Snipaste habit!)
+        // Right-click exits active drawing tool, deselects annotation, or cancels screenshot
         if toolbarModel.activeTool != .select {
             toolbarModel.activeTool = .select
             repositionFloatingControls()
             needsDisplay = true
+        } else if selectedAnnotationID != nil {
+            clearSelectedAnnotation()
         } else {
             onFinish?(.cancelled)
         }
@@ -914,18 +973,17 @@ private final class CaptureCanvasView: NSView, NSTextFieldDelegate {
                 repositionFloatingControls()
                 return true
             }
-            if selectedTextID != nil {
-                selectedTextID = nil
-                needsDisplay = true
+            if selectedAnnotationID != nil {
+                clearSelectedAnnotation()
                 return true
             }
             onFinish?(.cancelled)
             return true
         }
 
-        // Delete / Forward-Delete removes selected text annotation
-        if (event.keyCode == 51 || event.keyCode == 117), let selID = selectedTextID {
-            deleteTextAnnotation(id: selID)
+        // Delete / Forward-Delete removes selected annotation
+        if (event.keyCode == 51 || event.keyCode == 117), let selID = selectedAnnotationID {
+            deleteAnnotation(id: selID)
             return true
         }
 
@@ -974,8 +1032,8 @@ private final class CaptureCanvasView: NSView, NSTextFieldDelegate {
             }
         }
 
-        // Arrow keys nudge selected text annotation OR whole selection
-        if let selID = selectedTextID, let idx = annotations.firstIndex(where: { $0.id == selID }) {
+        // Arrow keys nudge selected annotation OR whole selection
+        if let selID = selectedAnnotationID, let idx = annotations.firstIndex(where: { $0.id == selID }) {
             let step: CGFloat = flags.contains(.shift) ? 10 : 1
             var dx: CGFloat = 0
             var dy: CGFloat = 0
@@ -986,8 +1044,8 @@ private final class CaptureCanvasView: NSView, NSTextFieldDelegate {
             case 126: dy = -step
             default: return false
             }
-            annotations[idx].start.x += dx
-            annotations[idx].start.y += dy
+            pushUndoSnapshot()
+            annotations[idx].translate(dx: dx, dy: dy)
             needsDisplay = true
             return true
         }
@@ -1033,9 +1091,9 @@ private final class CaptureCanvasView: NSView, NSTextFieldDelegate {
                 start: pt,
                 stepNumber: nextNum
             )
+            pushUndoSnapshot()
             annotations.append(item)
-            redoStack.removeAll()
-            toolbarModel.canUndo = true
+            selectAnnotation(item)
             needsDisplay = true
             return
 
@@ -1092,7 +1150,8 @@ private final class CaptureCanvasView: NSView, NSTextFieldDelegate {
     private func spawnInlineTextField(at pt: CGPoint, editingExisting: AnnotationItem? = nil) {
         commitActiveTextField()
         editingTextOriginal = editingExisting
-        selectedTextID = editingExisting?.id
+        selectedAnnotationID = editingExisting?.id
+        toolbarModel.selectedAnnotationTool = editingExisting?.tool
         textFieldOrigin = editingExisting?.start ?? pt
 
         let fontSize = editingExisting?.fontSize ?? toolbarModel.fontSize
@@ -1173,15 +1232,18 @@ private final class CaptureCanvasView: NSView, NSTextFieldDelegate {
         if let editing {
             if trimmed.isEmpty {
                 // Clearing text and hitting Return deletes the annotation
+                pushUndoSnapshot()
                 annotations.removeAll { $0.id == editing.id }
-                selectedTextID = nil
+                clearSelectedAnnotation()
             } else if let idx = annotations.firstIndex(where: { $0.id == editing.id }) {
-                annotations[idx].text = trimmed
-                annotations[idx].color = finalColor
-                annotations[idx].fontSize = finalFontSize
-                selectedTextID = editing.id
+                if annotations[idx].text != trimmed || annotations[idx].color != finalColor || annotations[idx].fontSize != finalFontSize {
+                    pushUndoSnapshot()
+                    annotations[idx].text = trimmed
+                    annotations[idx].color = finalColor
+                    annotations[idx].fontSize = finalFontSize
+                }
+                selectAnnotation(annotations[idx])
             }
-            toolbarModel.canUndo = !annotations.isEmpty
             needsDisplay = true
             return
         }
@@ -1194,10 +1256,9 @@ private final class CaptureCanvasView: NSView, NSTextFieldDelegate {
                 text: trimmed,
                 fontSize: finalFontSize
             )
+            pushUndoSnapshot()
             annotations.append(item)
-            selectedTextID = item.id
-            redoStack.removeAll()
-            toolbarModel.canUndo = true
+            selectAnnotation(item)
             needsDisplay = true
         }
     }
@@ -1207,41 +1268,108 @@ private final class CaptureCanvasView: NSView, NSTextFieldDelegate {
         activeTextField = nil
         // Keep original text annotation intact if we were editing one
         if let editing = editingTextOriginal {
-            selectedTextID = editing.id
+            selectedAnnotationID = editing.id
+            toolbarModel.selectedAnnotationTool = editing.tool
             editingTextOriginal = nil
         }
         window?.makeFirstResponder(self)
         needsDisplay = true
     }
 
-    // MARK: - Text Selection / Edit / Delete Helpers
+    // MARK: - Annotation Selection / Edit / Delete Helpers
 
-    private func hitTestTextAnnotation(at pt: CGPoint) -> AnnotationItem? {
-        for item in annotations.reversed() where item.tool == .text && item.id != editingTextOriginal?.id {
-            if AnnotationRenderer.textBoundingRect(for: item).contains(pt) {
+    private func hitTestSelectableAnnotation(at pt: CGPoint) -> AnnotationItem? {
+        let activeTool = toolbarModel.activeTool
+        for item in annotations.reversed() where item.id != editingTextOriginal?.id {
+            let allowHit: Bool
+            switch activeTool {
+            case .select:
+                allowHit = true
+            case .rectangle, .ellipse, .line, .arrow, .text, .number:
+                allowHit = (item.tool == activeTool)
+            case .freehand, .mosaic:
+                allowHit = false
+            }
+            if allowHit && item.hitTest(at: pt) {
                 return item
             }
         }
         return nil
     }
 
-    private func deleteBadgeRect(for textBox: CGRect) -> CGRect {
-        CGRect(x: textBox.maxX - 8, y: textBox.minY - 8, width: 17, height: 17)
+    private func deleteBadgeRect(for item: AnnotationItem) -> CGRect {
+        let size: CGFloat = 17
+        let box = item.boundingRect
+        let safeBounds = bounds.insetBy(dx: 4, dy: 4)
+
+        if !item.hasResizeHandles {
+            let x = min(max(safeBounds.minX, box.maxX - 8), safeBounds.maxX - size)
+            let y = min(max(safeBounds.minY, box.minY - 8), safeBounds.maxY - size)
+            return CGRect(x: x, y: y, width: size, height: size)
+        }
+
+        // Place outside top-right so it never overlaps corner/endpoint resize handles
+        let candidates: [CGPoint] = [
+            CGPoint(x: box.maxX + 6, y: box.minY - size - 6),
+            CGPoint(x: box.maxX + 6, y: box.maxY + 6),
+            CGPoint(x: box.minX - size - 6, y: box.minY - size - 6),
+            CGPoint(x: box.maxX - size - 10, y: box.minY - size - 8),
+            CGPoint(x: box.maxX - size - 10, y: box.maxY + 8),
+        ]
+        let handles = item.handlePositions().map(\.point)
+        for origin in candidates {
+            let rect = CGRect(x: origin.x, y: origin.y, width: size, height: size)
+            guard safeBounds.contains(rect) else { continue }
+            let center = CGPoint(x: rect.midX, y: rect.midY)
+            let overlapsHandle = handles.contains { hypot($0.x - center.x, $0.y - center.y) < 14 }
+            if !overlapsHandle {
+                return rect
+            }
+        }
+
+        let fallbackX = min(max(safeBounds.minX, box.maxX + 6), safeBounds.maxX - size)
+        let fallbackY = min(max(safeBounds.minY, box.minY - size - 6), safeBounds.maxY - size)
+        return CGRect(x: fallbackX, y: fallbackY, width: size, height: size)
     }
 
-    private func drawSelectedTextChrome(for item: AnnotationItem, clipRect: CGRect, in ctx: CGContext) {
-        let box = AnnotationRenderer.textBoundingRect(for: item)
+    private func drawSelectedAnnotationChrome(for item: AnnotationItem, in ctx: CGContext) {
+        let box = item.boundingRect
         ctx.saveGState()
-        // Dashed selection border around text
-        let borderPath = CGPath(roundedRect: box, cornerWidth: 4, cornerHeight: 4, transform: nil)
-        ctx.setStrokeColor(NSColor.systemBlue.withAlphaComponent(0.9).cgColor)
-        ctx.setLineWidth(1.25)
-        ctx.setLineDash(phase: 0, lengths: [4, 3])
-        ctx.addPath(borderPath)
-        ctx.strokePath()
 
-        // Crisp red × delete button at top-right corner
-        let delRect = deleteBadgeRect(for: box)
+        // Dashed blue bounding border (skip box for line/arrow since endpoint handles are cleaner)
+        if item.tool != .line && item.tool != .arrow {
+            let borderPath = CGPath(roundedRect: box, cornerWidth: 4, cornerHeight: 4, transform: nil)
+            ctx.setStrokeColor(NSColor.systemBlue.withAlphaComponent(0.9).cgColor)
+            ctx.setLineWidth(1.25)
+            ctx.setLineDash(phase: 0, lengths: [4, 3])
+            ctx.addPath(borderPath)
+            ctx.strokePath()
+        }
+
+        // Resize / endpoint handles
+        let handles = item.handlePositions()
+        if !handles.isEmpty {
+            ctx.setLineDash(phase: 0, lengths: [])
+            let handleRadius: CGFloat = (item.tool == .line || item.tool == .arrow) ? 5.0 : 4.2
+            for entry in handles {
+                let handleRect = CGRect(
+                    x: entry.point.x - handleRadius,
+                    y: entry.point.y - handleRadius,
+                    width: handleRadius * 2,
+                    height: handleRadius * 2
+                )
+                ctx.setShadow(offset: CGSize(width: 0, height: 1), blur: 2, color: NSColor.black.withAlphaComponent(0.25).cgColor)
+                ctx.setFillColor(NSColor.white.cgColor)
+                ctx.fillEllipse(in: handleRect)
+                ctx.setShadow(offset: .zero, blur: 0, color: nil)
+                ctx.setStrokeColor(NSColor.systemBlue.cgColor)
+                ctx.setLineWidth(1.5)
+                ctx.strokeEllipse(in: handleRect)
+            }
+        }
+
+        // Crisp red × delete button
+        let delRect = deleteBadgeRect(for: item)
         ctx.setLineDash(phase: 0, lengths: [])
         ctx.setShadow(offset: CGSize(width: 0, height: 1), blur: 2, color: NSColor.black.withAlphaComponent(0.3).cgColor)
         ctx.setFillColor(NSColor.systemRed.cgColor)
@@ -1260,25 +1388,56 @@ private final class CaptureCanvasView: NSView, NSTextFieldDelegate {
         ctx.restoreGState()
     }
 
-    private func selectTextAnnotation(_ item: AnnotationItem) {
-        selectedTextID = item.id
-        toolbarModel.fontSize = item.fontSize
-        syncPaletteIndex(for: item.color)
+    private func selectAnnotation(_ item: AnnotationItem) {
+        selectedAnnotationID = item.id
+        let prevTool = toolbarModel.selectedAnnotationTool
+        toolbarModel.selectedAnnotationTool = item.tool
+        switch item.tool {
+        case .text:
+            toolbarModel.fontSize = item.fontSize
+            syncPaletteIndex(for: item.color)
+        case .mosaic:
+            toolbarModel.mosaicStyle = item.mosaicStyle
+            toolbarModel.mosaicFillMode = item.mosaicFillMode
+            toolbarModel.lineWidth = item.lineWidth
+            syncMosaicPaletteIndex(for: item.color)
+        default:
+            toolbarModel.lineWidth = item.lineWidth
+            syncPaletteIndex(for: item.color)
+        }
+        if prevTool != item.tool && toolbarModel.activeTool == .select {
+            DispatchQueue.main.async { [weak self] in
+                self?.repositionFloatingControls()
+            }
+        }
     }
 
-    private func deleteTextAnnotation(id: UUID) {
-        if let idx = annotations.firstIndex(where: { $0.id == id }) {
-            let removed = annotations.remove(at: idx)
-            redoStack.append(removed)
+    private func clearSelectedAnnotation() {
+        let hadSelection = selectedAnnotationID != nil
+        selectedAnnotationID = nil
+        let hadTool = toolbarModel.selectedAnnotationTool != nil
+        toolbarModel.selectedAnnotationTool = nil
+        if hadTool && toolbarModel.activeTool == .select {
+            DispatchQueue.main.async { [weak self] in
+                self?.repositionFloatingControls()
+            }
         }
-        if selectedTextID == id {
-            selectedTextID = nil
+        if hadSelection {
+            needsDisplay = true
         }
-        toolbarModel.canUndo = !annotations.isEmpty
+    }
+
+    private func deleteAnnotation(id: UUID) {
+        guard let idx = annotations.firstIndex(where: { $0.id == id }) else { return }
+        pushUndoSnapshot()
+        annotations.remove(at: idx)
+        if selectedAnnotationID == id {
+            clearSelectedAnnotation()
+        }
         needsDisplay = true
     }
 
-    private func applyToolbarStyleToActiveText() {
+    private func applyToolbarStyleToSelectedAnnotation() {
         let color = toolbarModel.currentColor
         let fontSize = toolbarModel.fontSize
         if let tf = activeTextField {
@@ -1286,9 +1445,34 @@ private final class CaptureCanvasView: NSView, NSTextFieldDelegate {
             tf.font = NSFont.systemFont(ofSize: fontSize, weight: .semibold)
             resizeActiveTextFieldToFit()
         }
-        if let selID = selectedTextID, let idx = annotations.firstIndex(where: { $0.id == selID && $0.tool == .text }) {
-            annotations[idx].color = color
-            annotations[idx].fontSize = fontSize
+        guard let selID = selectedAnnotationID,
+              let idx = annotations.firstIndex(where: { $0.id == selID }) else { return }
+
+        var updated = annotations[idx]
+        switch updated.tool {
+        case .text:
+            updated.color = color
+            updated.fontSize = fontSize
+        case .mosaic:
+            updated.mosaicFillMode = toolbarModel.mosaicFillMode
+            updated.color = toolbarModel.currentMosaicColor
+            updated.lineWidth = toolbarModel.lineWidth
+            if updated.mosaicFillMode == .pixelate && pixelatedImage == nil {
+                pixelatedImage = AnnotationRenderer.makePixelatedImage(
+                    from: display.image,
+                    pixelScale: max(12, 10 * display.scale)
+                )
+            }
+        case .rectangle, .ellipse, .line, .arrow, .freehand, .number:
+            updated.color = color
+            updated.lineWidth = toolbarModel.lineWidth
+        case .select:
+            break
+        }
+
+        if updated != annotations[idx] {
+            pushUndoSnapshot()
+            annotations[idx] = updated
             needsDisplay = true
         }
     }
@@ -1310,17 +1494,48 @@ private final class CaptureCanvasView: NSView, NSTextFieldDelegate {
         toolbarModel.selectedColorIndex = bestIdx
     }
 
+    private func syncMosaicPaletteIndex(for color: NSColor) {
+        guard let targetRGB = color.usingColorSpace(.sRGB) else { return }
+        var bestIdx = 0
+        var bestDist = CGFloat.greatestFiniteMagnitude
+        for (i, candidate) in CaptureToolbarModel.mosaicPalette.enumerated() {
+            guard let c = candidate.usingColorSpace(.sRGB) else { continue }
+            let d = abs(c.redComponent - targetRGB.redComponent)
+                + abs(c.greenComponent - targetRGB.greenComponent)
+                + abs(c.blueComponent - targetRGB.blueComponent)
+            if d < bestDist {
+                bestDist = d
+                bestIdx = i
+            }
+        }
+        toolbarModel.mosaicColorIndex = bestIdx
+    }
+
+    private func pushUndoSnapshot(_ snapshot: [AnnotationItem]? = nil) {
+        undoStack.append(snapshot ?? annotations)
+        redoStack.removeAll()
+        toolbarModel.canUndo = !undoStack.isEmpty
+    }
+
     private func performUndo() {
-        guard let last = annotations.popLast() else { return }
-        redoStack.append(last)
-        toolbarModel.canUndo = !annotations.isEmpty
+        guard let previous = undoStack.popLast() else { return }
+        redoStack.append(annotations)
+        annotations = previous
+        if let selID = selectedAnnotationID, !annotations.contains(where: { $0.id == selID }) {
+            clearSelectedAnnotation()
+        }
+        toolbarModel.canUndo = !undoStack.isEmpty
         needsDisplay = true
     }
 
     private func performRedo() {
-        guard let restored = redoStack.popLast() else { return }
-        annotations.append(restored)
-        toolbarModel.canUndo = true
+        guard let next = redoStack.popLast() else { return }
+        undoStack.append(annotations)
+        annotations = next
+        if let selID = selectedAnnotationID, !annotations.contains(where: { $0.id == selID }) {
+            clearSelectedAnnotation()
+        }
+        toolbarModel.canUndo = !undoStack.isEmpty
         needsDisplay = true
     }
 
@@ -1510,6 +1725,25 @@ private final class CaptureCanvasView: NSView, NSTextFieldDelegate {
             NSCursor.crosshair.set()
             return
         }
+        if let selID = selectedAnnotationID,
+           let selectedItem = annotations.first(where: { $0.id == selID }) {
+            if deleteBadgeRect(for: selectedItem).contains(pt) {
+                NSCursor.pointingHand.set()
+                return
+            }
+            if let handle = selectedItem.hitTestHandle(at: pt) {
+                switch handle {
+                case .left, .right: NSCursor.resizeLeftRight.set()
+                case .top, .bottom: NSCursor.resizeUpDown.set()
+                default: NSCursor.crosshair.set()
+                }
+                return
+            }
+            if selectedItem.hitTest(at: pt) {
+                NSCursor.openHand.set()
+                return
+            }
+        }
         if let handle = hitTestHandle(at: pt, in: sel) {
             switch handle {
             case .left, .right: NSCursor.resizeLeftRight.set()
@@ -1518,16 +1752,7 @@ private final class CaptureCanvasView: NSView, NSTextFieldDelegate {
             }
             return
         }
-        if let selID = selectedTextID,
-           let textItem = annotations.first(where: { $0.id == selID && $0.tool == .text }) {
-            let box = AnnotationRenderer.textBoundingRect(for: textItem)
-            if deleteBadgeRect(for: box).contains(pt) {
-                NSCursor.pointingHand.set()
-                return
-            }
-        }
-        if (toolbarModel.activeTool == .select || toolbarModel.activeTool == .text),
-           hitTestTextAnnotation(at: pt) != nil {
+        if hitTestSelectableAnnotation(at: pt) != nil {
             NSCursor.openHand.set()
             return
         }
@@ -1591,6 +1816,7 @@ private struct CaptureToolbarContainerView: View {
         VStack(spacing: 8) {
             // Main frosted pill toolbar
             HStack(spacing: 2) {
+                toolButton(tool: .select, symbol: "cursorarrow", help: "选择 / 移动标注")
                 toolButton(tool: .rectangle, symbol: "rectangle", help: "矩形")
                 toolButton(tool: .ellipse, symbol: "circle", help: "椭圆")
                 toolButton(tool: .line, symbol: "line.diagonal", help: "直线")
@@ -1631,9 +1857,7 @@ private struct CaptureToolbarContainerView: View {
                 actionButton(symbol: "square.and.arrow.down", help: "保存图片 (⌘S)") {
                     model.onSave?()
                 }
-                actionButton(symbol: "checkmark", weight: .bold, help: "复制并完成 (↩)") {
-                    model.onConfirmCopy?()
-                }
+                confirmCopyButton
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 6)
@@ -1647,8 +1871,8 @@ private struct CaptureToolbarContainerView: View {
                     .stroke(Color.white.opacity(0.35), lineWidth: 0.75)
             )
 
-            // Secondary style strip when an annotation tool is active
-            if model.activeTool.isDrawingTool {
+            // Secondary style strip when an annotation tool is active or an annotation is selected
+            if model.effectiveStyleTool.isDrawingTool {
                 styleBar
             }
 
@@ -1669,8 +1893,9 @@ private struct CaptureToolbarContainerView: View {
     }
 
     private var styleBar: some View {
-        HStack(spacing: 10) {
-            if model.activeTool == .mosaic {
+        let styleTool = model.effectiveStyleTool
+        return HStack(spacing: 10) {
+            if styleTool == .mosaic {
                 HStack(spacing: 4) {
                     mosaicModeButton(style: .rect, symbol: "rectangle.dashed", title: "矩形")
                     mosaicModeButton(style: .brush, symbol: "scribble.variable", title: "涂抹")
@@ -1691,6 +1916,7 @@ private struct CaptureToolbarContainerView: View {
                             let nsColor = CaptureToolbarModel.mosaicPalette[idx]
                             Button {
                                 model.mosaicColorIndex = idx
+                                model.onStylePropertyChanged?()
                             } label: {
                                 Circle()
                                     .fill(Color(nsColor: nsColor))
@@ -1737,7 +1963,7 @@ private struct CaptureToolbarContainerView: View {
                 Divider().frame(height: 16)
             }
 
-            if model.activeTool == .text {
+            if styleTool == .text {
                 HStack(spacing: 6) {
                     ForEach([14.0, 18.0, 26.0], id: \.self) { sz in
                         Button {
@@ -1755,11 +1981,12 @@ private struct CaptureToolbarContainerView: View {
                         .buttonStyle(.plain)
                     }
                 }
-            } else if model.activeTool != .mosaic || model.mosaicStyle == .brush {
+            } else if styleTool != .mosaic || model.mosaicStyle == .brush {
                 HStack(spacing: 8) {
                     ForEach([(2.0, 6.0), (3.5, 9.0), (6.0, 13.0)], id: \.0) { width, dotSize in
                         Button {
                             model.lineWidth = width
+                            model.onStylePropertyChanged?()
                         } label: {
                             Circle()
                                 .fill(model.lineWidth == width ? Color.accentColor : Color.primary.opacity(0.6))
@@ -1815,6 +2042,7 @@ private struct CaptureToolbarContainerView: View {
         let active = model.mosaicFillMode == mode
         return Button {
             model.mosaicFillMode = mode
+            model.onStylePropertyChanged?()
             model.onStyleLayoutChanged?()
         } label: {
             HStack(spacing: 4) {
@@ -1880,9 +2108,29 @@ private struct CaptureToolbarContainerView: View {
                         .stroke(Color.primary.opacity(0.75), lineWidth: 1.2)
                 )
                 .frame(width: 32, height: 30)
+                .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .help("录制 GIF 动图")
+    }
+
+    private var confirmCopyButton: some View {
+        Button {
+            model.onConfirmCopy?()
+        } label: {
+            ZStack {
+                Circle()
+                    .fill(Color(nsColor: .systemGreen))
+                    .frame(width: 26, height: 26)
+                Image(systemName: "checkmark")
+                    .font(.system(size: 13, weight: .bold))
+                    .foregroundStyle(.white)
+            }
+            .frame(width: 30, height: 30)
+            .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .help("复制并完成 (↩)")
     }
 
     private var textToolButton: some View {
@@ -1898,6 +2146,7 @@ private struct CaptureToolbarContainerView: View {
                     RoundedRectangle(cornerRadius: 7, style: .continuous)
                         .fill(active ? Color.accentColor : Color.clear)
                 )
+                .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .help("文字批注")
@@ -1916,6 +2165,7 @@ private struct CaptureToolbarContainerView: View {
                     RoundedRectangle(cornerRadius: 7, style: .continuous)
                         .fill(active ? Color.accentColor : Color.clear)
                 )
+                .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .help(help)
@@ -1934,6 +2184,7 @@ private struct CaptureToolbarContainerView: View {
                 .font(.system(size: 14, weight: weight))
                 .foregroundStyle(disabled ? Color.secondary.opacity(0.4) : tint)
                 .frame(width: 30, height: 30)
+                .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .disabled(disabled)

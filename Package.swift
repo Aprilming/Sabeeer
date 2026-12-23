@@ -116,5 +116,10 @@ let package = Package(
             dependencies: ["ModuleAIQuota", "MacSaberShared", "MacSaberCore"],
             path: "Tests/ModuleAIQuotaTests"
         ),
+        .testTarget(
+            name: "ModuleScreenshotTests",
+            dependencies: ["ModuleScreenshot", "MacSaberShared", "MacSaberCore"],
+            path: "Tests/ModuleScreenshotTests"
+        ),
     ]
 )

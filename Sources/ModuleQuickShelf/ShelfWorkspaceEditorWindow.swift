@@ -2,6 +2,7 @@ import AppKit
 import MacSaberCore
 import MacSaberShared
 import SwiftUI
+import UniformTypeIdentifiers
 
 @MainActor
 public final class ShelfWorkspaceEditorWindowController: NSObject, NSWindowDelegate {
@@ -123,6 +124,7 @@ public struct ShelfWorkspaceEditorView: View {
     @State private var mode: ShelfWorkspaceMode = .customFolders
     @State private var customFolders: [ShelfFolderItem] = []
     @State private var selectedFolderID: UUID?
+    @State private var draggingFolderID: UUID?
     @State private var rootFolderPath: String = ""
 
     public init(
@@ -380,13 +382,33 @@ public struct ShelfWorkspaceEditorView: View {
                                 RoundedRectangle(cornerRadius: 8)
                                     .fill(selectedFolderID == folder.id ? Color.accentColor.opacity(0.18) : Color.clear)
                             )
+                            .opacity(draggingFolderID == folder.id ? 0.45 : 1.0)
+                            .contentShape(Rectangle())
                             .onTapGesture {
                                 selectedFolderID = folder.id
                             }
+                            .onDrag {
+                                draggingFolderID = folder.id
+                                selectedFolderID = folder.id
+                                return NSItemProvider(object: folder.id.uuidString as NSString)
+                            }
+                            .onDrop(
+                                of: [UTType.text],
+                                delegate: ShelfFolderDropDelegate(
+                                    targetID: folder.id,
+                                    draggingID: $draggingFolderID,
+                                    folders: $customFolders
+                                )
+                            )
                         }
                     }
                     .padding(.horizontal, 12)
                     .padding(.vertical, 8)
+                    .onHover { _ in
+                        if draggingFolderID != nil && NSEvent.pressedMouseButtons == 0 {
+                            draggingFolderID = nil
+                        }
+                    }
                 }
             }
             .frame(height: 92)
@@ -395,6 +417,10 @@ public struct ShelfWorkspaceEditorView: View {
                 RoundedRectangle(cornerRadius: 10)
                     .fill(Color(nsColor: .controlBackgroundColor).opacity(0.6))
             )
+            .onDrop(of: [UTType.text], isTargeted: nil) { _ in
+                draggingFolderID = nil
+                return true
+            }
 
             HStack {
                 Spacer()
@@ -422,7 +448,7 @@ public struct ShelfWorkspaceEditorView: View {
                 .buttonStyle(.borderless)
             }
 
-            Text("在此模式下，您选择的每个文件或文件夹都会显示。只引用不会复制或移动原文件。")
+            Text("在此模式下，您选择的每个文件或文件夹都会显示，支持拖动排序。只引用不会复制或移动原文件。")
                 .font(.caption2)
                 .foregroundStyle(.secondary)
         }
@@ -593,5 +619,34 @@ public struct ShelfWorkspaceEditorView: View {
             store.config.quickShelf.activeWorkspaceID = newWS.id
             onSave(newWS.id)
         }
+    }
+}
+
+private struct ShelfFolderDropDelegate: DropDelegate {
+    let targetID: UUID
+    @Binding var draggingID: UUID?
+    @Binding var folders: [ShelfFolderItem]
+
+    func dropEntered(info: DropInfo) {
+        guard let dragging = draggingID,
+              dragging != targetID,
+              let fromIndex = folders.firstIndex(where: { $0.id == dragging }),
+              let toIndex = folders.firstIndex(where: { $0.id == targetID })
+        else { return }
+        withAnimation(.easeInOut(duration: 0.15)) {
+            folders.move(
+                fromOffsets: IndexSet(integer: fromIndex),
+                toOffset: toIndex > fromIndex ? toIndex + 1 : toIndex
+            )
+        }
+    }
+
+    func performDrop(info: DropInfo) -> Bool {
+        draggingID = nil
+        return true
+    }
+
+    func dropUpdated(info: DropInfo) -> DropProposal? {
+        DropProposal(operation: .move)
     }
 }

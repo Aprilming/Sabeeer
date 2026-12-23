@@ -192,6 +192,10 @@ private struct ClipboardHorizontalCardsTrack: View {
         ScrollViewReader { proxy in
             ScrollView(.horizontal, showsIndicators: false) {
                 LazyHStack(alignment: .center, spacing: 10) {
+                    Color.clear
+                        .frame(width: 12, height: 1)
+                        .id("clipboardHorizontalLeadingAnchor")
+
                     ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
                         let distance = abs(index - selectionState.selectedIndex)
                         let isSelected = distance == 0
@@ -234,7 +238,7 @@ private struct ClipboardHorizontalCardsTrack: View {
                         .id(item.id)
                     }
                 }
-                .padding(.horizontal, 22)
+                .padding(.trailing, 22)
                 .padding(.top, edge == .top ? 10 : 14)
                 .padding(.bottom, edge == .top ? 14 : 12)
                 .frame(minHeight: 266)
@@ -246,8 +250,10 @@ private struct ClipboardHorizontalCardsTrack: View {
                     withAnimation(.easeOut(duration: duration)) {
                         proxy.scrollTo(req.itemID, anchor: .center)
                     }
+                } else if req.itemID == items.first?.id {
+                    proxy.scrollTo("clipboardHorizontalLeadingAnchor", anchor: .leading)
                 } else {
-                    proxy.scrollTo(req.itemID, anchor: .leading)
+                    proxy.scrollTo(req.itemID, anchor: .center)
                 }
             }
         }
@@ -277,6 +283,10 @@ private struct ClipboardVerticalCardsTrack: View {
         ScrollViewReader { proxy in
             ScrollView(.vertical, showsIndicators: false) {
                 LazyVStack(alignment: .center, spacing: 10) {
+                    Color.clear
+                        .frame(width: 1, height: 2)
+                        .id("clipboardVerticalTopAnchor")
+
                     ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
                         let distance = abs(index - selectionState.selectedIndex)
                         let isSelected = distance == 0
@@ -320,7 +330,7 @@ private struct ClipboardVerticalCardsTrack: View {
                     }
                 }
                 .padding(.horizontal, 16)
-                .padding(.vertical, 12)
+                .padding(.bottom, 12)
                 .frame(maxWidth: .infinity)
             }
             .onChange(of: viewModel.scrollRequest) { req in
@@ -330,8 +340,10 @@ private struct ClipboardVerticalCardsTrack: View {
                     withAnimation(.easeOut(duration: duration)) {
                         proxy.scrollTo(req.itemID, anchor: nil)
                     }
+                } else if req.itemID == items.first?.id {
+                    proxy.scrollTo("clipboardVerticalTopAnchor", anchor: .top)
                 } else {
-                    proxy.scrollTo(req.itemID, anchor: .top)
+                    proxy.scrollTo(req.itemID, anchor: .center)
                 }
             }
         }
@@ -472,6 +484,8 @@ struct ClipboardEdgeContentView: View {
 
     private var topBar: some View {
         HStack(spacing: 10) {
+            positionIndicator
+
             if isHorizontal {
                 Spacer(minLength: 16)
             }
@@ -538,12 +552,12 @@ struct ClipboardEdgeContentView: View {
             if isHorizontal {
                 ViewThatFits(in: .horizontal) {
                     pinboardTabsRow
+                        .fixedSize()
                     ScrollView(.horizontal, showsIndicators: false) {
                         pinboardTabsRow
                     }
                 }
                 .fixedSize(horizontal: false, vertical: true)
-                .frame(maxWidth: 460)
             } else {
                 ScrollView(.horizontal, showsIndicators: false) {
                     pinboardTabsRow
@@ -551,8 +565,6 @@ struct ClipboardEdgeContentView: View {
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity)
             }
-
-            positionIndicator
 
             if isHorizontal {
                 Spacer(minLength: 16)

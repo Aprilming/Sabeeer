@@ -450,6 +450,7 @@ public struct QuickShelfConfig: Codable, Equatable {
     public var hideAfterDrag: Bool
     public var showHiddenFiles: Bool
     public var maxVisibleColumns: Int
+    public var columnWidths: [Double]
 
     public init(
         enabled: Bool = true,
@@ -462,7 +463,8 @@ public struct QuickShelfConfig: Codable, Equatable {
         hoverDelayMs: Int = 150,
         hideAfterDrag: Bool = false,
         showHiddenFiles: Bool = false,
-        maxVisibleColumns: Int = 3
+        maxVisibleColumns: Int = 3,
+        columnWidths: [Double] = []
     ) {
         self.enabled = enabled
         self.hotkey = hotkey
@@ -483,11 +485,13 @@ public struct QuickShelfConfig: Codable, Equatable {
         self.hideAfterDrag = hideAfterDrag
         self.showHiddenFiles = showHiddenFiles
         self.maxVisibleColumns = maxVisibleColumns
+        self.columnWidths = columnWidths
     }
 
     enum CodingKeys: String, CodingKey {
         case enabled, hotkey, folders, workspaces, activeWorkspaceID, sortOrder
         case expandOnHover, hoverDelayMs, hideAfterDrag, showHiddenFiles, maxVisibleColumns
+        case columnWidths
     }
 
     public init(from decoder: Decoder) throws {
@@ -520,6 +524,7 @@ public struct QuickShelfConfig: Codable, Equatable {
         self.hideAfterDrag = try c.decodeIfPresent(Bool.self, forKey: .hideAfterDrag) ?? false
         self.showHiddenFiles = try c.decodeIfPresent(Bool.self, forKey: .showHiddenFiles) ?? false
         self.maxVisibleColumns = try c.decodeIfPresent(Int.self, forKey: .maxVisibleColumns) ?? 3
+        self.columnWidths = try c.decodeIfPresent([Double].self, forKey: .columnWidths) ?? []
     }
 
     public var currentWorkspace: ShelfWorkspace {

@@ -43,7 +43,20 @@ public enum MosaicFillMode: String, CaseIterable, Equatable, Hashable {
     }
 }
 
-public struct AnnotationItem: Identifiable {
+public enum AnnotationHandle: Equatable, Hashable {
+    case topLeft
+    case top
+    case topRight
+    case right
+    case bottomRight
+    case bottom
+    case bottomLeft
+    case left
+    case lineStart
+    case lineEnd
+}
+
+public struct AnnotationItem: Identifiable, Equatable {
     public let id: UUID
     public let tool: AnnotationTool
     public var color: NSColor
@@ -86,6 +99,236 @@ public struct AnnotationItem: Identifiable {
         self.mosaicScale = mosaicScale
         self.mosaicStyle = mosaicStyle
         self.mosaicFillMode = mosaicFillMode
+    }
+
+    public var hasResizeHandles: Bool {
+        switch tool {
+        case .rectangle, .ellipse, .line, .arrow:
+            return true
+        case .mosaic:
+            return mosaicStyle == .rect
+        case .select, .freehand, .text, .number:
+            return false
+        }
+    }
+
+    public var boundingRect: CGRect {
+        switch tool {
+        case .select:
+            return .zero
+        case .rectangle, .ellipse, .line, .arrow:
+            return AnnotationRenderer.normalizedRect(from: start, to: end)
+        case .mosaic:
+            switch mosaicStyle {
+            case .rect:
+                return AnnotationRenderer.normalizedRect(from: start, to: end)
+            case .brush:
+                let pad = max(14, lineWidth * 5.5) / 2
+                return Self.pointsBoundingRect(points).insetBy(dx: -pad, dy: -pad)
+            }
+        case .freehand:
+            let pad = max(4, lineWidth / 2 + 2)
+            return Self.pointsBoundingRect(points).insetBy(dx: -pad, dy: -pad)
+        case .text:
+            return AnnotationRenderer.textBoundingRect(for: self)
+        case .number:
+            let radius = max(12, lineWidth * 3.5 + 4)
+            let pad = radius + 2
+            return CGRect(x: start.x - pad, y: start.y - pad, width: pad * 2, height: pad * 2)
+        }
+    }
+
+    public func handlePositions() -> [(handle: AnnotationHandle, point: CGPoint)] {
+        switch tool {
+        case .rectangle, .ellipse:
+            return Self.rectHandlePositions(for: AnnotationRenderer.normalizedRect(from: start, to: end))
+        case .mosaic where mosaicStyle == .rect:
+            return Self.rectHandlePositions(for: AnnotationRenderer.normalizedRect(from: start, to: end))
+        case .line, .arrow:
+            return [
+                (.lineStart, start),
+                (.lineEnd, end),
+            ]
+        default:
+            return []
+        }
+    }
+
+    public func hitTestHandle(at point: CGPoint, tolerance: CGFloat = 9) -> AnnotationHandle? {
+        var bestHandle: AnnotationHandle?
+        var bestDist = tolerance
+        for entry in handlePositions() {
+            let d = hypot(entry.point.x - point.x, entry.point.y - point.y)
+            if d <= bestDist {
+                bestDist = d
+                bestHandle = entry.handle
+            }
+        }
+        return bestHandle
+    }
+
+    public func hitTest(at point: CGPoint) -> Bool {
+        switch tool {
+        case .select:
+            return false
+
+        case .text:
+            return AnnotationRenderer.textBoundingRect(for: self).contains(point)
+
+        case .number:
+            let radius = max(12, lineWidth * 3.5 + 4)
+            return hypot(point.x - start.x, point.y - start.y) <= radius + 4
+
+        case .rectangle:
+            let r = AnnotationRenderer.normalizedRect(from: start, to: end)
+            let tol = max(8, lineWidth + 5)
+            guard r.insetBy(dx: -tol, dy: -tol).contains(point) else { return false }
+            if r.width > tol * 2 && r.height > tol * 2 {
+                return !r.insetBy(dx: tol, dy: tol).contains(point)
+            }
+            return true
+
+        case .ellipse:
+            let r = AnnotationRenderer.normalizedRect(from: start, to: end)
+            let tol = max(8, lineWidth + 5)
+            guard r.insetBy(dx: -tol, dy: -tol).contains(point) else { return false }
+            let rx = r.width / 2
+            let ry = r.height / 2
+            if rx <= tol || ry <= tol {
+                return true
+            }
+            let dx = point.x - r.midX
+            let dy = point.y - r.midY
+            let nx = dx / rx
+            let ny = dy / ry
+            let normDist = hypot(nx, ny)
+            guard normDist > 0.001 else { return false }
+            let gradLen = hypot(nx / rx, ny / ry)
+            guard gradLen > 0.0001 else { return false }
+            return abs(normDist - 1.0) / gradLen <= tol
+
+        case .line, .arrow:
+            let tol: CGFloat = tool == .arrow ? max(10, lineWidth * 1.8 + 5) : max(8, lineWidth + 5)
+            return AnnotationRenderer.distanceFromPoint(point, toSegmentFrom: start, to: end) <= tol
+
+        case .freehand:
+            guard points.count >= 2 else { return false }
+            let tol = max(8, lineWidth + 5)
+            for i in 0..<(points.count - 1) {
+                if AnnotationRenderer.distanceFromPoint(point, toSegmentFrom: points[i], to: points[i + 1]) <= tol {
+                    return true
+                }
+            }
+            return false
+
+        case .mosaic:
+            switch mosaicStyle {
+            case .rect:
+                let r = AnnotationRenderer.normalizedRect(from: start, to: end)
+                return r.insetBy(dx: -4, dy: -4).contains(point)
+            case .brush:
+                guard points.count >= 2 else { return false }
+                let tol = max(14, lineWidth * 5.5) / 2 + 4
+                for i in 0..<(points.count - 1) {
+                    if AnnotationRenderer.distanceFromPoint(point, toSegmentFrom: points[i], to: points[i + 1]) <= tol {
+                        return true
+                    }
+                }
+                return false
+            }
+        }
+    }
+
+    public mutating func translate(dx: CGFloat, dy: CGFloat) {
+        start.x += dx
+        start.y += dy
+        end.x += dx
+        end.y += dy
+        for i in points.indices {
+            points[i].x += dx
+            points[i].y += dy
+        }
+    }
+
+    public func translated(dx: CGFloat, dy: CGFloat) -> AnnotationItem {
+        var copy = self
+        copy.translate(dx: dx, dy: dy)
+        return copy
+    }
+
+    public func resized(handle: AnnotationHandle, to point: CGPoint, minSize: CGFloat = 8) -> AnnotationItem {
+        var copy = self
+        switch handle {
+        case .lineStart:
+            copy.start = point
+            return copy
+        case .lineEnd:
+            copy.end = point
+            return copy
+        default:
+            let initial = AnnotationRenderer.normalizedRect(from: start, to: end)
+            var minX = initial.minX
+            var maxX = initial.maxX
+            var minY = initial.minY
+            var maxY = initial.maxY
+
+            switch handle {
+            case .topLeft:
+                minX = min(point.x, maxX - minSize)
+                minY = min(point.y, maxY - minSize)
+            case .top:
+                minY = min(point.y, maxY - minSize)
+            case .topRight:
+                maxX = max(point.x, minX + minSize)
+                minY = min(point.y, maxY - minSize)
+            case .right:
+                maxX = max(point.x, minX + minSize)
+            case .bottomRight:
+                maxX = max(point.x, minX + minSize)
+                maxY = max(point.y, minY + minSize)
+            case .bottom:
+                maxY = max(point.y, minY + minSize)
+            case .bottomLeft:
+                minX = min(point.x, maxX - minSize)
+                maxY = max(point.y, minY + minSize)
+            case .left:
+                minX = min(point.x, maxX - minSize)
+            case .lineStart, .lineEnd:
+                break
+            }
+
+            copy.start = CGPoint(x: minX, y: minY)
+            copy.end = CGPoint(x: maxX, y: maxY)
+            return copy
+        }
+    }
+
+    private static func rectHandlePositions(for rect: CGRect) -> [(handle: AnnotationHandle, point: CGPoint)] {
+        [
+            (.topLeft, CGPoint(x: rect.minX, y: rect.minY)),
+            (.top, CGPoint(x: rect.midX, y: rect.minY)),
+            (.topRight, CGPoint(x: rect.maxX, y: rect.minY)),
+            (.right, CGPoint(x: rect.maxX, y: rect.midY)),
+            (.bottomRight, CGPoint(x: rect.maxX, y: rect.maxY)),
+            (.bottom, CGPoint(x: rect.midX, y: rect.maxY)),
+            (.bottomLeft, CGPoint(x: rect.minX, y: rect.maxY)),
+            (.left, CGPoint(x: rect.minX, y: rect.midY)),
+        ]
+    }
+
+    private static func pointsBoundingRect(_ points: [CGPoint]) -> CGRect {
+        guard let first = points.first else { return .zero }
+        var minX = first.x
+        var maxX = first.x
+        var minY = first.y
+        var maxY = first.y
+        for pt in points.dropFirst() {
+            minX = min(minX, pt.x)
+            maxX = max(maxX, pt.x)
+            minY = min(minY, pt.y)
+            maxY = max(maxY, pt.y)
+        }
+        return CGRect(x: minX, y: minY, width: maxX - minX, height: maxY - minY)
     }
 }
 
@@ -331,6 +574,19 @@ public enum AnnotationRenderer {
             width: abs(a.x - b.x),
             height: abs(a.y - b.y)
         )
+    }
+
+    public static func distanceFromPoint(_ p: CGPoint, toSegmentFrom a: CGPoint, to b: CGPoint) -> CGFloat {
+        let abx = b.x - a.x
+        let aby = b.y - a.y
+        let lenSq = abx * abx + aby * aby
+        if lenSq <= 0.0001 {
+            return hypot(p.x - a.x, p.y - a.y)
+        }
+        let t = max(0, min(1, ((p.x - a.x) * abx + (p.y - a.y) * aby) / lenSq))
+        let projX = a.x + t * abx
+        let projY = a.y + t * aby
+        return hypot(p.x - projX, p.y - projY)
     }
 
     public static func textBoundingRect(for item: AnnotationItem) -> CGRect {

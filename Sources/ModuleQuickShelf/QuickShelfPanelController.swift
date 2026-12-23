@@ -149,9 +149,11 @@ public final class QuickShelfPanelController: NSObject, QuickShelfColumnDelegate
     private let workspaceEditorController = ShelfWorkspaceEditorWindowController()
 
     private var columns: [QuickShelfColumnView] = []
+    private var columnWidths: [CGFloat] = []
     private var activeColumnIndex: Int = 0
     private var filterText: String = ""
     private var isDragging = false
+    private var isResizingColumn = false
     private var isPinned = false
     private var isModalOpen = false
     private var isContextMenuOpen = false
@@ -161,8 +163,11 @@ public final class QuickShelfPanelController: NSObject, QuickShelfColumnDelegate
     private var appActivateObserver: Any?
     private var resignKeyObserver: Any?
 
-    private let rootColumnWidth: CGFloat = 172
-    private let childColumnWidth: CGFloat = 236
+    private let defaultRootColumnWidth: CGFloat = 172
+    private let defaultChildColumnWidth: CGFloat = 236
+    private let minRootColumnWidth: CGFloat = 110
+    private let minChildColumnWidth: CGFloat = 130
+    private let maxColumnWidth: CGFloat = 520
     private let panelHeight: CGFloat = 432
     private let headerBarHeight: CGFloat = 54
     private let footerBarHeight: CGFloat = 34
@@ -173,12 +178,13 @@ public final class QuickShelfPanelController: NSObject, QuickShelfColumnDelegate
 
     public override init() {
         super.init()
+        loadStoredColumnWidths()
         setupPanel()
     }
 
     private func setupPanel() {
         let p = FloatingShelfPanel(
-            contentRect: NSRect(x: 0, y: 0, width: rootColumnWidth + 2 * childColumnWidth, height: panelHeight),
+            contentRect: NSRect(x: 0, y: 0, width: defaultRootColumnWidth + 2 * defaultChildColumnWidth, height: panelHeight),
             styleMask: [.nonactivatingPanel, .borderless, .fullSizeContentView],
             backing: .buffered,
             defer: false
@@ -369,6 +375,7 @@ public final class QuickShelfPanelController: NSObject, QuickShelfColumnDelegate
 
     public func showAtMouseLocation() {
         guard let panel else { return }
+        loadStoredColumnWidths()
         rebuildWorkspaceBar()
         rebuildRootColumn()
         clearFilter()
@@ -378,7 +385,7 @@ public final class QuickShelfPanelController: NSObject, QuickShelfColumnDelegate
         let screen = NSScreen.screens.first(where: { NSMouseInRect(mouse, $0.frame, false) }) ?? NSScreen.main
         let visibleFrame = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
 
-        let targetWidth = computedPanelWidth()
+        let targetWidth = min(computedPanelWidth(), visibleFrame.width - 16)
         var originX = mouse.x - 24
         var originY = mouse.y - panelHeight + 16
 
@@ -420,7 +427,7 @@ public final class QuickShelfPanelController: NSObject, QuickShelfColumnDelegate
     }
 
     private func hideIfAllowed() {
-        guard !isDragging, !isPinned, !isModalOpen, !isContextMenuOpen else { return }
+        guard !isDragging, !isResizingColumn, !isPinned, !isModalOpen, !isContextMenuOpen else { return }
         hide()
     }
 
@@ -527,7 +534,7 @@ public final class QuickShelfPanelController: NSObject, QuickShelfColumnDelegate
         let col = QuickShelfColumnView(
             columnIndex: index,
             isRootColumn: isRoot,
-            width: isRoot ? rootColumnWidth : childColumnWidth
+            width: width(forColumn: index)
         )
         col.directoryURL = directoryURL
         col.sortOrder = cfg.sortOrder
@@ -620,24 +627,72 @@ public final class QuickShelfPanelController: NSObject, QuickShelfColumnDelegate
         updateFilterBarUI()
     }
 
+    private func defaultWidth(forColumn index: Int) -> CGFloat {
+        index == 0 ? defaultRootColumnWidth : defaultChildColumnWidth
+    }
+
+    private func minWidth(forColumn index: Int) -> CGFloat {
+        index == 0 ? minRootColumnWidth : minChildColumnWidth
+    }
+
+    private func clampedWidth(_ width: CGFloat, forColumn index: Int) -> CGFloat {
+        max(minWidth(forColumn: index), min(maxColumnWidth, width.rounded()))
+    }
+
+    private func width(forColumn index: Int) -> CGFloat {
+        if index < columnWidths.count {
+            return clampedWidth(columnWidths[index], forColumn: index)
+        }
+        return defaultWidth(forColumn: index)
+    }
+
+    private func setStoredWidth(_ width: CGFloat, forColumn index: Int) {
+        while columnWidths.count <= index {
+            columnWidths.append(defaultWidth(forColumn: columnWidths.count))
+        }
+        columnWidths[index] = clampedWidth(width, forColumn: index)
+    }
+
+    private func loadStoredColumnWidths() {
+        let saved = ConfigStore.shared.config.quickShelf.columnWidths
+        columnWidths = saved.enumerated().map { idx, val in
+            clampedWidth(CGFloat(val), forColumn: idx)
+        }
+    }
+
+    private func persistColumnWidths() {
+        ConfigStore.shared.config.quickShelf.columnWidths = columnWidths.map { Double($0) }
+    }
+
     private func computedPanelWidth() -> CGFloat {
         let maxCols = max(3, ConfigStore.shared.config.quickShelf.maxVisibleColumns)
         let visibleCols = min(max(columns.count, 3), maxCols)
-        return rootColumnWidth + CGFloat(visibleCols - 1) * childColumnWidth
+        var total: CGFloat = 0
+        for i in 0..<visibleCols {
+            total += width(forColumn: i)
+        }
+        return total
     }
 
-    private func updatePanelWidth(animated: Bool) {
+    private func updatePanelWidth(animated: Bool, allowOriginShift: Bool = true) {
         guard let panel else { return }
-        let targetWidth = computedPanelWidth()
+        var targetWidth = computedPanelWidth()
         var frame = panel.frame
-        guard abs(frame.width - targetWidth) > 1 else { return }
 
         if let screen = panel.screen ?? NSScreen.main {
+            let maxScreenWidth = screen.visibleFrame.width - 16
+            targetWidth = min(targetWidth, maxScreenWidth)
             let maxX = screen.visibleFrame.maxX - 8
-            if frame.origin.x + targetWidth > maxX {
-                frame.origin.x = max(screen.visibleFrame.minX + 8, maxX - targetWidth)
+            if allowOriginShift {
+                if frame.origin.x + targetWidth > maxX {
+                    frame.origin.x = max(screen.visibleFrame.minX + 8, maxX - targetWidth)
+                }
+            } else {
+                let availableRight = max(minRootColumnWidth + minChildColumnWidth, maxX - frame.origin.x)
+                targetWidth = min(targetWidth, availableRight)
             }
         }
+        guard abs(frame.width - targetWidth) > 0.5 || abs(frame.origin.x - panel.frame.origin.x) > 0.5 else { return }
         frame.size.width = targetWidth
         panel.setFrame(frame, display: true, animate: animated)
         panel.invalidateShadow()
@@ -927,6 +982,33 @@ public final class QuickShelfPanelController: NSObject, QuickShelfColumnDelegate
             }
             col.applySortOrder(order)
         }
+    }
+
+    func columnDidBeginResize(_ column: QuickShelfColumnView, atIndex columnIndex: Int) {
+        isResizingColumn = true
+    }
+
+    func column(_ column: QuickShelfColumnView, didResizeToWidth width: CGFloat, atIndex columnIndex: Int) {
+        let clamped = clampedWidth(width, forColumn: columnIndex)
+        guard abs(column.currentWidth - clamped) > 0.5 else { return }
+        setStoredWidth(clamped, forColumn: columnIndex)
+        column.setWidth(clamped)
+        columnsStackView.layoutSubtreeIfNeeded()
+        updatePanelWidth(animated: false, allowOriginShift: false)
+    }
+
+    func columnDidEndResize(_ column: QuickShelfColumnView, atIndex columnIndex: Int) {
+        isResizingColumn = false
+        persistColumnWidths()
+    }
+
+    func columnDidRequestResetWidth(_ column: QuickShelfColumnView, atIndex columnIndex: Int) {
+        let resetWidth = defaultWidth(forColumn: columnIndex)
+        setStoredWidth(resetWidth, forColumn: columnIndex)
+        column.setWidth(resetWidth)
+        columnsStackView.layoutSubtreeIfNeeded()
+        updatePanelWidth(animated: true, allowOriginShift: true)
+        persistColumnWidths()
     }
 }
 

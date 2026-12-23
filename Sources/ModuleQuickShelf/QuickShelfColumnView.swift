@@ -16,12 +16,183 @@ protocol QuickShelfColumnDelegate: AnyObject {
     func column(_ column: QuickShelfColumnView, didTrashItems items: [ShelfFileItem], atIndex columnIndex: Int)
     func column(_ column: QuickShelfColumnView, didChangeGlobalSortOrder order: ShelfSortOrder)
     func columnCanRemoveItemsFromList(_ column: QuickShelfColumnView, atIndex columnIndex: Int) -> Bool
+    func columnDidBeginResize(_ column: QuickShelfColumnView, atIndex columnIndex: Int)
+    func column(_ column: QuickShelfColumnView, didResizeToWidth width: CGFloat, atIndex columnIndex: Int)
+    func columnDidEndResize(_ column: QuickShelfColumnView, atIndex columnIndex: Int)
+    func columnDidRequestResetWidth(_ column: QuickShelfColumnView, atIndex columnIndex: Int)
+}
+
+private final class ColumnDividerHandleView: NSView {
+    var onDragBegin: (() -> Void)?
+    var onDragDelta: ((CGFloat) -> Void)?
+    var onDragEnd: (() -> Void)?
+    var onDoubleClick: (() -> Void)?
+
+    private let pillView = NSView()
+    private var pillWidthConstraint: NSLayoutConstraint?
+    private var pillHeightConstraint: NSLayoutConstraint?
+    private var trackingAreaRef: NSTrackingArea?
+    private var isHovered = false
+    private var isDragging = false
+    private var cursorPushed = false
+    private var dragStartScreenX: CGFloat = 0
+
+    override var mouseDownCanMoveWindow: Bool { false }
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        setup()
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    private func setup() {
+        translatesAutoresizingMaskIntoConstraints = false
+        pillView.translatesAutoresizingMaskIntoConstraints = false
+        pillView.wantsLayer = true
+        addSubview(pillView)
+
+        let widthConstraint = pillView.widthAnchor.constraint(equalToConstant: 4.5)
+        let heightConstraint = pillView.heightAnchor.constraint(equalToConstant: 140)
+        pillWidthConstraint = widthConstraint
+        pillHeightConstraint = heightConstraint
+
+        NSLayoutConstraint.activate([
+            pillView.centerXAnchor.constraint(equalTo: centerXAnchor),
+            pillView.centerYAnchor.constraint(equalTo: centerYAnchor, constant: -4),
+            widthConstraint,
+            heightConstraint,
+        ])
+        updatePillAppearance(animated: false)
+    }
+
+    override func resetCursorRects() {
+        super.resetCursorRects()
+        if !isHidden {
+            addCursorRect(bounds, cursor: .resizeLeftRight)
+        }
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let existing = trackingAreaRef {
+            removeTrackingArea(existing)
+        }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        trackingAreaRef = area
+    }
+
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        super.viewWillMove(toWindow: newWindow)
+        if newWindow == nil {
+            popCursorIfNeeded()
+        }
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        updatePillAppearance(animated: false)
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        isHovered = true
+        updatePillAppearance(animated: true)
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        isHovered = false
+        updatePillAppearance(animated: true)
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        if event.clickCount == 2 {
+            onDoubleClick?()
+            return
+        }
+        isDragging = true
+        dragStartScreenX = NSEvent.mouseLocation.x
+        pushCursorIfNeeded()
+        updatePillAppearance(animated: true)
+        onDragBegin?()
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard isDragging else { return }
+        let deltaX = NSEvent.mouseLocation.x - dragStartScreenX
+        onDragDelta?(deltaX)
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        guard isDragging else { return }
+        isDragging = false
+        popCursorIfNeeded()
+        updatePillAppearance(animated: true)
+        onDragEnd?()
+    }
+
+    private func pushCursorIfNeeded() {
+        guard !cursorPushed else { return }
+        NSCursor.resizeLeftRight.push()
+        cursorPushed = true
+    }
+
+    private func popCursorIfNeeded() {
+        guard cursorPushed else { return }
+        NSCursor.pop()
+        cursorPushed = false
+    }
+
+    private func updatePillAppearance(animated: Bool) {
+        let targetWidth: CGFloat
+        let targetHeight: CGFloat
+        let targetColor: NSColor
+
+        if isDragging {
+            targetWidth = 5
+            targetHeight = 180
+            targetColor = NSColor.controlAccentColor.withAlphaComponent(0.85)
+        } else if isHovered {
+            targetWidth = 5
+            targetHeight = 160
+            targetColor = NSColor.labelColor.withAlphaComponent(0.36)
+        } else {
+            targetWidth = 4.5
+            targetHeight = 140
+            targetColor = NSColor.labelColor.withAlphaComponent(0.20)
+        }
+
+        let apply = {
+            self.pillWidthConstraint?.constant = targetWidth
+            self.pillHeightConstraint?.constant = targetHeight
+            self.pillView.layer?.cornerRadius = targetWidth / 2
+            self.pillView.layer?.backgroundColor = targetColor.cgColor
+            self.layoutSubtreeIfNeeded()
+        }
+
+        if animated {
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = 0.14
+                ctx.allowsImplicitAnimation = true
+                apply()
+            }
+        } else {
+            apply()
+        }
+    }
 }
 
 private final class ShelfRowView: NSTableRowView {
     override func drawSelection(in dirtyRect: NSRect) {
         guard selectionHighlightStyle != .none else { return }
-        let insetRect = bounds.insetBy(dx: 8, dy: 1)
+        let insetRect = bounds.insetBy(dx: 6, dy: 1)
         let path = NSBezierPath(roundedRect: insetRect, xRadius: 8, yRadius: 8)
         if isEmphasized {
             NSColor.controlAccentColor.setFill()
@@ -79,9 +250,9 @@ private final class ShelfCellView: NSTableCellView {
 
             titleLabel.leadingAnchor.constraint(equalTo: iconView.trailingAnchor, constant: 8),
             titleLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
-            titleLabel.trailingAnchor.constraint(lessThanOrEqualTo: chevronView.leadingAnchor, constant: -6),
+            titleLabel.trailingAnchor.constraint(lessThanOrEqualTo: chevronView.leadingAnchor, constant: -8),
 
-            chevronView.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -16),
+            chevronView.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -18),
             chevronView.centerYAnchor.constraint(equalTo: centerYAnchor),
             chevronView.widthAnchor.constraint(equalToConstant: 10),
         ])
@@ -182,7 +353,10 @@ final class QuickShelfColumnView: NSView, NSTableViewDataSource, NSTableViewDele
 
     private let scrollView = NSScrollView()
     private let tableView = ShelfTableView()
-    private let dividerView = NSView()
+    private let dividerHandleView = ColumnDividerHandleView()
+    private var widthConstraint: NSLayoutConstraint?
+    private(set) var currentWidth: CGFloat
+    private var resizeStartWidth: CGFloat = 0
     private var allItems: [ShelfFileItem] = []
     private var filteredItems: [ShelfFileItem] = []
     private var filterText: String = ""
@@ -195,6 +369,7 @@ final class QuickShelfColumnView: NSView, NSTableViewDataSource, NSTableViewDele
     init(columnIndex: Int, isRootColumn: Bool, width: CGFloat) {
         self.columnIndex = columnIndex
         self.isRootColumn = isRootColumn
+        self.currentWidth = width
         super.init(frame: NSRect(x: 0, y: 0, width: width, height: 360))
         setupViews(width: width)
     }
@@ -205,11 +380,15 @@ final class QuickShelfColumnView: NSView, NSTableViewDataSource, NSTableViewDele
 
     private func setupViews(width: CGFloat) {
         translatesAutoresizingMaskIntoConstraints = false
-        widthAnchor.constraint(equalToConstant: width).isActive = true
+        let wc = widthAnchor.constraint(equalToConstant: width)
+        wc.isActive = true
+        widthConstraint = wc
 
         let col = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("ShelfCol"))
         col.resizingMask = .autoresizingMask
         tableView.addTableColumn(col)
+        tableView.style = .plain
+        tableView.columnAutoresizingStyle = .lastColumnOnlyAutoresizingStyle
         tableView.headerView = nil
         tableView.rowHeight = 30
         tableView.intercellSpacing = NSSize(width: 0, height: 2)
@@ -245,30 +424,64 @@ final class QuickShelfColumnView: NSView, NSTableViewDataSource, NSTableViewDele
         scrollView.hasVerticalScroller = true
         scrollView.autohidesScrollers = true
         scrollView.borderType = .noBorder
-        scrollView.contentInsets = NSEdgeInsets(top: 4, left: 4, bottom: 12, right: 4)
+        scrollView.contentInsets = NSEdgeInsets(top: 4, left: 0, bottom: 12, right: 0)
 
-        dividerView.translatesAutoresizingMaskIntoConstraints = false
-        dividerView.wantsLayer = true
-        dividerView.layer?.backgroundColor = NSColor.separatorColor.withAlphaComponent(0.28).cgColor
+        dividerHandleView.onDragBegin = { [weak self] in
+            guard let self else { return }
+            self.hoverWorkItem?.cancel()
+            self.hoverWorkItem = nil
+            self.resizeStartWidth = self.currentWidth
+            self.delegate?.columnDidBeginResize(self, atIndex: self.columnIndex)
+        }
+        dividerHandleView.onDragDelta = { [weak self] deltaX in
+            guard let self else { return }
+            self.delegate?.column(self, didResizeToWidth: self.resizeStartWidth + deltaX, atIndex: self.columnIndex)
+        }
+        dividerHandleView.onDragEnd = { [weak self] in
+            guard let self else { return }
+            self.delegate?.columnDidEndResize(self, atIndex: self.columnIndex)
+        }
+        dividerHandleView.onDoubleClick = { [weak self] in
+            guard let self else { return }
+            self.delegate?.columnDidRequestResetWidth(self, atIndex: self.columnIndex)
+        }
 
         addSubview(scrollView)
-        addSubview(dividerView)
+        addSubview(dividerHandleView)
 
         NSLayoutConstraint.activate([
             scrollView.topAnchor.constraint(equalTo: topAnchor),
             scrollView.bottomAnchor.constraint(equalTo: bottomAnchor),
-            scrollView.leadingAnchor.constraint(equalTo: leadingAnchor),
-            scrollView.trailingAnchor.constraint(equalTo: dividerView.leadingAnchor),
+            scrollView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 4),
+            scrollView.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10),
 
-            dividerView.topAnchor.constraint(equalTo: topAnchor, constant: 4),
-            dividerView.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -14),
-            dividerView.trailingAnchor.constraint(equalTo: trailingAnchor),
-            dividerView.widthAnchor.constraint(equalToConstant: 1),
+            dividerHandleView.topAnchor.constraint(equalTo: topAnchor),
+            dividerHandleView.bottomAnchor.constraint(equalTo: bottomAnchor),
+            dividerHandleView.trailingAnchor.constraint(equalTo: trailingAnchor),
+            dividerHandleView.widthAnchor.constraint(equalToConstant: 12),
         ])
     }
 
+    override func layout() {
+        super.layout()
+        let contentWidth = max(1, scrollView.contentSize.width)
+        if abs(tableView.frame.width - contentWidth) > 0.5 {
+            var frame = tableView.frame
+            frame.size.width = contentWidth
+            tableView.frame = frame
+        }
+        tableView.sizeLastColumnToFit()
+    }
+
+    func setWidth(_ width: CGFloat) {
+        currentWidth = width
+        widthConstraint?.constant = width
+        needsLayout = true
+    }
+
     func setShowDivider(_ show: Bool) {
-        dividerView.isHidden = !show
+        dividerHandleView.isHidden = !show
+        window?.invalidateCursorRects(for: dividerHandleView)
     }
 
     func setActive(_ active: Bool) {

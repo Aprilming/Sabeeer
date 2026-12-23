@@ -452,7 +452,9 @@ public final class LaunchpadWidgetStore: ObservableObject {
                 guard let self else { return }
                 self.isLocalSamplingInFlight = false
                 if let diskVal, self.disk != diskVal { self.disk = diskVal }
-                if let ssdVal, self.ssdHealth != ssdVal { self.ssdHealth = ssdVal }
+                if let ssdVal, (ssdVal.isAvailable || !self.ssdHealth.isAvailable), self.ssdHealth != ssdVal {
+                    self.ssdHealth = ssdVal
+                }
                 if let batteryVal, self.battery != batteryVal { self.battery = batteryVal }
                 if let (sysVal, newCPU) = sysRes {
                     self.prevCPUTicks = newCPU
@@ -691,7 +693,7 @@ public final class LaunchpadWidgetStore: ObservableObject {
             guard kr == KERN_SUCCESS, let plugIn = plugInPtr, let vtable = plugIn.pointee?.pointee else {
                 continue
             }
-            defer { _ = vtable.Release(plugIn) }
+            defer { _ = IODestroyPlugInInterface(plugIn) }
 
             var smartRaw: LPVOID?
             let hr = vtable.QueryInterface(plugIn, CFUUIDGetUUIDBytes(smartInterfaceUUID), &smartRaw)
