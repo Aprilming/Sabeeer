@@ -13,6 +13,34 @@ final class SettingsNavigationState: ObservableObject {
     @Published var selection: SettingsSelection? = .general
 }
 
+private struct SidebarModuleRow: View {
+    @ObservedObject private var configStore = ConfigStore.shared
+    @ObservedObject var registry: ModuleRegistry
+    let moduleID: String
+    let symbolName: String
+    let displayName: String
+
+    private var isActive: Bool {
+        let _ = configStore.config
+        guard let module = registry.modules.first(where: { $0.id == moduleID }) else { return false }
+        return module.isAvailable && module.isEnabled
+    }
+
+    var body: some View {
+        let active = isActive
+        HStack(spacing: 8) {
+            Image(systemName: symbolName)
+                .foregroundStyle(active ? Color.accentColor : Color.secondary)
+                .frame(width: 18)
+            Text(displayName)
+            Spacer()
+            Circle()
+                .fill(active ? Color.green : Color.secondary.opacity(0.35))
+                .frame(width: 7, height: 7)
+        }
+    }
+}
+
 struct SettingsWindowView: View {
     @ObservedObject private var configStore = ConfigStore.shared
     @ObservedObject var registry: ModuleRegistry
@@ -30,17 +58,12 @@ struct SettingsWindowView: View {
 
                 Section("已安装工具模块") {
                     ForEach(registry.modules, id: \.id) { module in
-                        let isActive = module.isAvailable && module.isEnabled
-                        HStack(spacing: 8) {
-                            Image(systemName: module.symbolName)
-                                .foregroundStyle(isActive ? Color.accentColor : Color.secondary)
-                                .frame(width: 18)
-                            Text(module.displayName)
-                            Spacer()
-                            Circle()
-                                .fill(isActive ? Color.green : Color.secondary.opacity(0.35))
-                                .frame(width: 7, height: 7)
-                        }
+                        SidebarModuleRow(
+                            registry: registry,
+                            moduleID: module.id,
+                            symbolName: module.symbolName,
+                            displayName: module.displayName
+                        )
                         .tag(SettingsSelection.module(module.id))
                     }
                 }
@@ -312,13 +335,33 @@ struct UpdateSettingsSection: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("当前版本 \(updater.currentVersion)（\(updater.currentArch)）")
                         .font(.system(size: 13, weight: .medium))
-                    Text(statusText)
-                        .font(.caption)
-                        .foregroundStyle(statusColor)
+                    HStack(spacing: 6) {
+                        if updater.phase == .checking {
+                            ProgressView()
+                                .controlSize(.small)
+                                .scaleEffect(0.72)
+                                .frame(width: 12, height: 12)
+                        }
+                        Text(statusText)
+                            .font(.caption)
+                            .foregroundStyle(statusColor)
+                    }
                 }
                 Spacer()
-                Button("检查更新") {
+                Button {
                     Task { await updater.checkForUpdates() }
+                } label: {
+                    HStack(spacing: 6) {
+                        if updater.phase == .checking {
+                            ProgressView()
+                                .controlSize(.small)
+                                .scaleEffect(0.75)
+                                .frame(width: 12, height: 12)
+                            Text("检查中…")
+                        } else {
+                            Text("检查更新")
+                        }
+                    }
                 }
                 .disabled(updater.isBusy)
             }
@@ -351,9 +394,15 @@ struct UpdateSettingsSection: View {
                 }
 
             case .downloading(let progress):
-                ProgressView(value: progress)
-                    .progressViewStyle(.linear)
-                Text("正在下载更新… \(Int((progress * 100).rounded()))%")
+                HStack(spacing: 8) {
+                    ProgressView()
+                        .controlSize(.small)
+                    ProgressView(value: progress)
+                        .progressViewStyle(.linear)
+                }
+                Text(progress > 0
+                    ? "正在下载更新… \(Int((progress * 100).rounded()))%"
+                    : "正在连接下载服务器…")
                     .font(.caption)
                     .foregroundStyle(.secondary)
 
