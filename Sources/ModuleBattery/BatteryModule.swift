@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import MacSaberCore
 import MacSaberShared
 import SwiftUI
@@ -14,6 +15,9 @@ public final class BatteryModule: ToolModule {
     public let statusBarController: BatteryStatusBarController
     private let onOpenSettings: (() -> Void)?
     private let onMenuChanged: (() -> Void)?
+    private let onAvailabilityChanged: (() -> Void)?
+    private var availabilityCancellable: AnyCancellable?
+    private var isStarted = false
 
     public var isAvailable: Bool {
         controller.snapshot.hasBattery
@@ -31,21 +35,38 @@ public final class BatteryModule: ToolModule {
         }
     }
 
-    public init(onOpenSettings: (() -> Void)? = nil, onMenuChanged: (() -> Void)? = nil) {
+    public init(
+        onOpenSettings: (() -> Void)? = nil,
+        onMenuChanged: (() -> Void)? = nil,
+        onAvailabilityChanged: (() -> Void)? = nil
+    ) {
         self.onOpenSettings = onOpenSettings
         self.onMenuChanged = onMenuChanged
+        self.onAvailabilityChanged = onAvailabilityChanged
         self.statusBarController = BatteryStatusBarController(controller: controller)
         self.statusBarController.onOpenSettings = onOpenSettings
         self.statusBarController.onMenuStateChanged = onMenuChanged
+
+        self.availabilityCancellable = controller.$snapshot
+            .map(\.hasBattery)
+            .removeDuplicates()
+            .dropFirst()
+            .sink { [weak self] _ in
+                self?.onAvailabilityChanged?()
+                self?.onMenuChanged?()
+            }
     }
 
     public func start() {
-        guard isAvailable else { return }
+        guard isAvailable, !isStarted else { return }
+        isStarted = true
         controller.start()
         statusBarController.start()
     }
 
     public func stop() {
+        guard isStarted else { return }
+        isStarted = false
         statusBarController.stop()
         controller.stop()
     }

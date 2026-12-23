@@ -26,15 +26,35 @@ public extension ToolModule {
 @MainActor
 public final class ModuleRegistry: ObservableObject {
     @Published public private(set) var modules: [any ToolModule] = []
+    private var startedModuleIDs: Set<String> = []
 
     public init() {}
+
+    public func isModuleStarted(_ moduleID: String) -> Bool {
+        startedModuleIDs.contains(moduleID)
+    }
 
     public func register(_ module: any ToolModule) {
         guard !modules.contains(where: { $0.id == module.id }) else { return }
         modules.append(module)
         if module.isAvailable && module.isEnabled {
+            startedModuleIDs.insert(module.id)
             module.start()
         }
+    }
+
+    public func syncAvailability(for moduleID: String? = nil) {
+        let targets = moduleID.map { id in modules.filter { $0.id == id } } ?? modules
+        for module in targets {
+            if module.isAvailable && module.isEnabled {
+                if startedModuleIDs.insert(module.id).inserted {
+                    module.start()
+                }
+            } else if startedModuleIDs.remove(module.id) != nil {
+                module.stop()
+            }
+        }
+        objectWillChange.send()
     }
 
     public func setEnabled(_ enabled: Bool, for moduleID: String) {
@@ -43,16 +63,20 @@ public final class ModuleRegistry: ObservableObject {
         guard module.isEnabled != enabled else { return }
         module.isEnabled = enabled
         if enabled {
-            module.start()
+            if startedModuleIDs.insert(module.id).inserted {
+                module.start()
+            }
         } else {
+            startedModuleIDs.remove(module.id)
             module.stop()
         }
         objectWillChange.send()
     }
 
     public func stopAll() {
-        for module in modules where module.isEnabled {
+        for module in modules where startedModuleIDs.contains(module.id) || module.isEnabled {
             module.stop()
         }
+        startedModuleIDs.removeAll()
     }
 }

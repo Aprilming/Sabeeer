@@ -99,7 +99,7 @@ public struct AIQuotaSettingsView: View {
                                 .font(.system(size: 13, weight: .semibold))
                             Spacer()
                             Button {
-                                store.refreshCLIAvailability(allowLoginShell: true, forceRefresh: true)
+                                store.refreshCLIAvailability(allowLoginShell: true, allowInteractiveShell: true, forceRefresh: true)
                             } label: {
                                 if store.isCheckingCLIs {
                                     ProgressView().controlSize(.small)

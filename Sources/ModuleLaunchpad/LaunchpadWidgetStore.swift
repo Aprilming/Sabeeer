@@ -511,7 +511,11 @@ public final class LaunchpadWidgetStore: ObservableObject {
     // MARK: - AI Quota Delegation (Shared with AIQuotaStore.shared)
 
     public func refreshAllAICLIAvailability(allowLoginShell: Bool = false) {
-        AIQuotaStore.shared.refreshCLIAvailability(allowLoginShell: allowLoginShell, forceRefresh: allowLoginShell)
+        AIQuotaStore.shared.refreshCLIAvailability(
+            allowLoginShell: allowLoginShell,
+            allowInteractiveShell: allowLoginShell,
+            forceRefresh: allowLoginShell
+        )
     }
 
     public func isAICLIInstalled(for kind: LaunchpadWidgetKind) -> Bool {

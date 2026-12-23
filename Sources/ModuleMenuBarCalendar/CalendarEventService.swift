@@ -62,6 +62,7 @@ public final class CalendarEventService: ObservableObject {
     private var observerTokens: [NSObjectProtocol] = []
     private var reloadTask: Task<Void, Never>?
     private var storeChangeDebounceTask: Task<Void, Never>?
+    private var activeReminderFetchCancel: (() -> Void)?
     private var reloadGeneration = 0
     private var reminderCache: [String: EKReminder] = [:]
     private var calendarMetadata: [String: CalendarMetadata] = [:]
@@ -116,6 +117,7 @@ public final class CalendarEventService: ObservableObject {
         observerTokens.removeAll()
         reloadTask?.cancel()
         reloadTask = nil
+        cancelActiveReminderFetch()
         storeChangeDebounceTask?.cancel()
         storeChangeDebounceTask = nil
         reloadGeneration += 1
@@ -372,6 +374,7 @@ public final class CalendarEventService: ObservableObject {
         let fetchGen = latestFetchGeneration.next()
         reloadTask?.cancel()
         reloadTask = nil
+        cancelActiveReminderFetch()
         lastErrorMessage = nil
         let previousEventsAccess = eventsAccess
         let previousRemindersAccess = remindersAccess
@@ -475,10 +478,42 @@ public final class CalendarEventService: ObservableObject {
         }
     }
 
+    private func cancelActiveReminderFetch() {
+        let cancel = activeReminderFetchCancel
+        activeReminderFetchCancel = nil
+        cancel?()
+    }
+
     private func fetchReminders(predicate: NSPredicate) async -> [EKReminder] {
-        await withCheckedContinuation { continuation in
-            eventStore.fetchReminders(matching: predicate) { reminders in
-                continuation.resume(returning: reminders ?? [])
+        cancelActiveReminderFetch()
+        return await withCheckedContinuation { continuation in
+            let lock = NSLock()
+            var resumed = false
+            var fetchToken: Any?
+
+            func resumeOnce(_ value: [EKReminder]) {
+                lock.lock()
+                let shouldResume = !resumed
+                resumed = true
+                lock.unlock()
+                if shouldResume {
+                    continuation.resume(returning: value)
+                }
+            }
+
+            let token = eventStore.fetchReminders(matching: predicate) { [weak self] reminders in
+                Task { @MainActor [weak self] in
+                    self?.activeReminderFetchCancel = nil
+                }
+                resumeOnce(reminders ?? [])
+            }
+            fetchToken = token
+
+            activeReminderFetchCancel = { [weak self] in
+                if let fetchToken {
+                    self?.eventStore.cancelFetchRequest(fetchToken)
+                }
+                resumeOnce([])
             }
         }
     }

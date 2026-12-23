@@ -57,6 +57,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             },
             onMenuChanged: { [weak self] in
                 self?.rebuildMenu()
+            },
+            onAvailabilityChanged: { [weak self] in
+                self?.registry.syncAvailability(for: "battery")
+                self?.rebuildMenu()
             }
         ))
         registry.register(FanControlModule(

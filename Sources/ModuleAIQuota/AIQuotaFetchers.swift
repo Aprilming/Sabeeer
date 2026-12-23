@@ -105,6 +105,7 @@ enum AIQuotaProcessRunner {
         let errPipe = Pipe()
         proc.executableURL = URL(fileURLWithPath: executablePath)
         proc.arguments = arguments
+        proc.standardInput = FileHandle.nullDevice
         proc.standardOutput = outPipe
         proc.standardError = errPipe
         if let environment {
@@ -114,12 +115,24 @@ enum AIQuotaProcessRunner {
         let outBuf = LockedDataBuffer()
         let errBuf = LockedDataBuffer()
         let sem = DispatchSemaphore(value: 0)
+        let drainGroup = DispatchGroup()
+        let outClosedLock = NSLock()
+        var outEOF = false
+        var errEOF = false
+
+        drainGroup.enter()
+        drainGroup.enter()
 
         // Set handlers BEFORE proc.run() to avoid race conditions and 64KB pipe deadlocks
         outPipe.fileHandleForReading.readabilityHandler = { handle in
             let chunk = handle.availableData
             if chunk.isEmpty {
                 handle.readabilityHandler = nil
+                outClosedLock.lock()
+                let shouldLeave = !outEOF
+                outEOF = true
+                outClosedLock.unlock()
+                if shouldLeave { drainGroup.leave() }
             } else {
                 outBuf.append(chunk)
             }
@@ -128,6 +141,11 @@ enum AIQuotaProcessRunner {
             let chunk = handle.availableData
             if chunk.isEmpty {
                 handle.readabilityHandler = nil
+                outClosedLock.lock()
+                let shouldLeave = !errEOF
+                errEOF = true
+                outClosedLock.unlock()
+                if shouldLeave { drainGroup.leave() }
             } else {
                 errBuf.append(chunk)
             }
@@ -141,6 +159,8 @@ enum AIQuotaProcessRunner {
         } catch {
             outPipe.fileHandleForReading.readabilityHandler = nil
             errPipe.fileHandleForReading.readabilityHandler = nil
+            try? outPipe.fileHandleForReading.close()
+            try? errPipe.fileHandleForReading.close()
             return AIQuotaProcessResult(
                 stdout: Data(),
                 stderr: Data(),
@@ -162,12 +182,15 @@ enum AIQuotaProcessRunner {
             }
         }
 
+        // Wait briefly for readabilityHandler to drain remaining pipe bytes up to EOF;
+        // bounded wait guarantees a spawned grandchild holding stdout/stderr FDs can never deadlock us.
+        if !timedOut {
+            _ = drainGroup.wait(timeout: .now() + 0.25)
+        }
         outPipe.fileHandleForReading.readabilityHandler = nil
         errPipe.fileHandleForReading.readabilityHandler = nil
-        if !timedOut {
-            outBuf.append(outPipe.fileHandleForReading.readDataToEndOfFile())
-            errBuf.append(errPipe.fileHandleForReading.readDataToEndOfFile())
-        }
+        try? outPipe.fileHandleForReading.close()
+        try? errPipe.fileHandleForReading.close()
 
         return AIQuotaProcessResult(
             stdout: outBuf.snapshot(),
@@ -185,6 +208,7 @@ public enum AIQuotaCLILocator {
     private struct CacheEntry {
         let path: String?
         let resolvedViaShell: Bool
+        let resolvedViaInteractiveShell: Bool
         let foundNonCLIBinary: Bool
         let timestamp: Date
     }
@@ -192,7 +216,13 @@ public enum AIQuotaCLILocator {
     private static let cacheLock = NSLock()
     private static let agyVerifyLock = NSLock()
     private static var pathCache: [String: CacheEntry] = [:]
-    private static let cacheTTL: TimeInterval = 300 // 5 minutes
+    private static let positiveCacheTTL: TimeInterval = 1800 // 30 minutes for verified/found paths
+    private static let negativeCacheTTL: TimeInterval = 300  // 5 minutes for negative results
+
+    private static func isCacheFresh(_ entry: CacheEntry) -> Bool {
+        let ttl = (entry.path != nil) ? positiveCacheTTL : negativeCacheTTL
+        return Date().timeIntervalSince(entry.timestamp) < ttl
+    }
 
     public static func invalidateCache(for command: String? = nil) {
         cacheLock.lock()
@@ -209,6 +239,9 @@ public enum AIQuotaCLILocator {
         let home = FileManager.default.homeDirectoryForCurrentUser.path
         var paths = [
             "\(home)/.local/bin/\(command)",
+            "\(home)/.gemini/bin/\(command)",
+            "\(home)/.gemini/antigravity/bin/\(command)",
+            "\(home)/.antigravity/bin/\(command)",
             "/opt/homebrew/bin/\(command)",
             "/usr/local/bin/\(command)",
             "/usr/bin/\(command)",
@@ -216,7 +249,19 @@ public enum AIQuotaCLILocator {
             "\(home)/.volta/bin/\(command)",
             "\(home)/.fnm/current/bin/\(command)",
             "\(home)/.asdf/shims/\(command)",
+            "\(home)/.npm-global/bin/\(command)",
+            "\(home)/Library/pnpm/\(command)",
+            "\(home)/.pnpm/\(command)",
         ]
+
+        if let envPath = ProcessInfo.processInfo.environment["PATH"], !envPath.isEmpty {
+            for dir in envPath.split(separator: ":").map(String.init) where !dir.isEmpty {
+                let candidate = dir.hasSuffix("/") ? "\(dir)\(command)" : "\(dir)/\(command)"
+                if !paths.contains(candidate) {
+                    paths.append(candidate)
+                }
+            }
+        }
 
         let nvmVersionsDir = "\(home)/.nvm/versions/node"
         if let versions = try? FileManager.default.contentsOfDirectory(atPath: nvmVersionsDir) {
@@ -263,24 +308,53 @@ public enum AIQuotaCLILocator {
         return paths.contains { FileManager.default.fileExists(atPath: $0) }
     }
 
+    public static func hasCachedLocalOrShellBinary(named command: String) -> Bool {
+        cacheLock.lock()
+        let cached = pathCache[command]
+        cacheLock.unlock()
+        if let cached, isCacheFresh(cached),
+           let p = cached.path, FileManager.default.isExecutableFile(atPath: p) {
+            return true
+        }
+        return hasQuickLocalBinary(named: command)
+    }
+
     public static func hasQuickCodexAvailable() -> Bool {
-        hasQuickLocalBinary(named: "codex") || hasCodexDesktopOrAuth()
+        hasCachedLocalOrShellBinary(named: "codex") || hasCodexDesktopOrAuth()
     }
 
     public static func hasQuickClaudeAvailable() -> Bool {
-        hasQuickLocalBinary(named: "claude") || hasClaudeDesktopOrAuth()
+        hasCachedLocalOrShellBinary(named: "claude") || hasClaudeDesktopOrAuth()
     }
 
-    public static func isCodexAvailable(allowLoginShell: Bool = false, forceRefresh: Bool = false) async -> Bool {
+    public static func isCodexAvailable(
+        allowLoginShell: Bool = false,
+        allowInteractiveShell: Bool = false,
+        forceRefresh: Bool = false
+    ) async -> Bool {
         if !forceRefresh && hasQuickCodexAvailable() { return true }
         if hasCodexDesktopOrAuth() { return true }
-        return await isInstalled(named: "codex", allowLoginShell: allowLoginShell, forceRefresh: forceRefresh)
+        return await isInstalled(
+            named: "codex",
+            allowLoginShell: allowLoginShell,
+            allowInteractiveShell: allowInteractiveShell,
+            forceRefresh: forceRefresh
+        )
     }
 
-    public static func isClaudeAvailable(allowLoginShell: Bool = false, forceRefresh: Bool = false) async -> Bool {
+    public static func isClaudeAvailable(
+        allowLoginShell: Bool = false,
+        allowInteractiveShell: Bool = false,
+        forceRefresh: Bool = false
+    ) async -> Bool {
         if !forceRefresh && hasQuickClaudeAvailable() { return true }
         if hasClaudeDesktopOrAuth() { return true }
-        return await isInstalled(named: "claude", allowLoginShell: allowLoginShell, forceRefresh: forceRefresh)
+        return await isInstalled(
+            named: "claude",
+            allowLoginShell: allowLoginShell,
+            allowInteractiveShell: allowInteractiveShell,
+            forceRefresh: forceRefresh
+        )
     }
 
     public static func quickLocalBinaryPath(named command: String) -> String? {
@@ -297,64 +371,91 @@ public enum AIQuotaCLILocator {
     public static func resolveExecutablePath(
         named command: String,
         allowLoginShell: Bool = true,
+        allowInteractiveShell: Bool = false,
         forceRefresh: Bool = false
     ) -> String? {
         if !forceRefresh {
             cacheLock.lock()
             let cached = pathCache[command]
             cacheLock.unlock()
-            if let cached, Date().timeIntervalSince(cached.timestamp) < cacheTTL {
+            if let cached, isCacheFresh(cached) {
                 if let p = cached.path, FileManager.default.isExecutableFile(atPath: p) {
                     return p
                 }
-                if cached.path == nil && (cached.resolvedViaShell || !allowLoginShell) {
+                let coversLogin = cached.resolvedViaShell || !allowLoginShell
+                let coversInteractive = cached.resolvedViaInteractiveShell || !allowInteractiveShell
+                if cached.path == nil && coversLogin && coversInteractive {
                     return nil
                 }
             }
         }
 
         if let quick = quickLocalBinaryPath(named: command) {
-            storeCache(command: command, path: quick, viaShell: false)
+            storeCache(command: command, path: quick, viaShell: false, viaInteractiveShell: false)
             return quick
         }
 
         guard allowLoginShell else {
-            storeCache(command: command, path: nil, viaShell: false)
+            storeCache(command: command, path: nil, viaShell: false, viaInteractiveShell: false)
             return nil
         }
 
-        // Timeout-protected login zsh fallback (5s)
-        let res = AIQuotaProcessRunner.runSync(
-            executablePath: "/bin/zsh",
-            arguments: ["-lc", "command -v \(command)"],
-            timeout: 5.0
-        )
-        if !res.timedOut && res.launchError == nil && res.terminationStatus == 0 {
-            let resolved = String(data: res.stdout, encoding: .utf8)?
-                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            if !resolved.isEmpty && FileManager.default.isExecutableFile(atPath: resolved) {
-                storeCache(command: command, path: resolved, viaShell: true)
-                return resolved
+        // Timeout-protected login zsh fallback; only fall back to interactive zsh (-ilc) when explicitly requested
+        var shellProbes: [[String]] = [["-lc", "which -a \(command) 2>/dev/null"]]
+        if allowInteractiveShell {
+            shellProbes.append(["-ilc", "whence -a \(command) 2>/dev/null"])
+        }
+        for args in shellProbes {
+            let res = AIQuotaProcessRunner.runSync(
+                executablePath: "/bin/zsh",
+                arguments: args,
+                timeout: 5.0
+            )
+            if !res.timedOut && res.launchError == nil {
+                let output = String(data: res.stdout, encoding: .utf8) ?? ""
+                for line in output.components(separatedBy: .newlines) {
+                    let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if trimmed.hasPrefix("/") && FileManager.default.isExecutableFile(atPath: trimmed) {
+                        storeCache(
+                            command: command,
+                            path: trimmed,
+                            viaShell: true,
+                            viaInteractiveShell: args.first == "-ilc"
+                        )
+                        return trimmed
+                    }
+                }
             }
         }
 
-        storeCache(command: command, path: nil, viaShell: true)
+        storeCache(command: command, path: nil, viaShell: true, viaInteractiveShell: allowInteractiveShell)
         return nil
     }
 
-    private static func storeCache(command: String, path: String?, viaShell: Bool, foundNonCLIBinary: Bool = false) {
+    internal static func storeCache(
+        command: String,
+        path: String?,
+        viaShell: Bool,
+        viaInteractiveShell: Bool = false,
+        foundNonCLIBinary: Bool = false
+    ) {
         cacheLock.lock()
         pathCache[command] = CacheEntry(
             path: path,
             resolvedViaShell: viaShell,
+            resolvedViaInteractiveShell: viaInteractiveShell,
             foundNonCLIBinary: foundNonCLIBinary,
             timestamp: Date()
         )
         cacheLock.unlock()
     }
 
-    /// Collects all executable paths for `command` across standard paths, nvm, and optionally login zsh `which -a`.
-    public static func resolveAllExecutablePaths(named command: String, allowLoginShell: Bool) -> [String] {
+    /// Collects all executable paths for `command` across standard paths, nvm, and optionally login/interactive zsh.
+    public static func resolveAllExecutablePaths(
+        named command: String,
+        allowLoginShell: Bool,
+        allowInteractiveShell: Bool = false
+    ) -> [String] {
         var candidates: [String] = []
         var seenResolved = Set<String>()
 
@@ -372,17 +473,36 @@ public enum AIQuotaCLILocator {
         }
 
         if allowLoginShell {
-            let res = AIQuotaProcessRunner.runSync(
-                executablePath: "/bin/zsh",
-                arguments: ["-lc", "which -a \(command) 2>/dev/null"],
-                timeout: 5.0
-            )
-            if !res.timedOut && res.launchError == nil {
-                let output = String(data: res.stdout, encoding: .utf8) ?? ""
-                for line in output.components(separatedBy: .newlines) {
-                    if line.hasPrefix("/") {
-                        appendIfExecutable(line)
+            func collectFromShell(arguments: [String]) {
+                let res = AIQuotaProcessRunner.runSync(
+                    executablePath: "/bin/zsh",
+                    arguments: arguments,
+                    timeout: 5.0
+                )
+                if !res.timedOut && res.launchError == nil {
+                    let output = String(data: res.stdout, encoding: .utf8) ?? ""
+                    for line in output.components(separatedBy: .newlines) {
+                        let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if trimmed.hasPrefix("/") {
+                            appendIfExecutable(trimmed)
+                        }
                     }
+                }
+            }
+
+            collectFromShell(arguments: ["-lc", "which -a \(command) 2>/dev/null"])
+
+            // Only run interactive login shell (-ilc) when explicitly allowed (e.g. manual re-detect or startup fallback)
+            if allowInteractiveShell {
+                let needsInteractiveFallback: Bool = {
+                    if candidates.isEmpty { return true }
+                    if command == "agy" {
+                        return candidates.allSatisfy { looksLikeNonCLIAgyBinary(atPath: $0) }
+                    }
+                    return false
+                }()
+                if needsInteractiveFallback {
+                    collectFromShell(arguments: ["-ilc", "whence -a \(command) 2>/dev/null"])
                 }
             }
         }
@@ -412,7 +532,20 @@ public enum AIQuotaCLILocator {
     }
 
     /// Zero-subprocess static check for `agy` used at app launch so we never execute an IDE launcher on startup.
+    /// Respects both positive and negative verified caches so a confirmed non-CLI binary is not flipped back to installed.
     public static func hasQuickStaticAgyCLI() -> (hasLikelyCLI: Bool, foundNonCLI: Bool) {
+        cacheLock.lock()
+        let cached = pathCache["agy:verified"]
+        cacheLock.unlock()
+        if let cached, isCacheFresh(cached) {
+            if let p = cached.path, FileManager.default.isExecutableFile(atPath: p) {
+                return (true, false)
+            }
+            if cached.path == nil {
+                return (false, cached.foundNonCLIBinary)
+            }
+        }
+
         let candidates = resolveAllExecutablePaths(named: "agy", allowLoginShell: false)
         guard !candidates.isEmpty else { return (false, false) }
         for c in candidates {
@@ -428,6 +561,7 @@ public enum AIQuotaCLILocator {
     /// Uses `agyVerifyLock` to deduplicate concurrent in-flight verifications.
     public static func resolveValidAgyCLIPath(
         allowLoginShell: Bool = false,
+        allowInteractiveShell: Bool = false,
         forceRefresh: Bool = false
     ) -> (path: String?, foundNonCLIBinary: Bool) {
         agyVerifyLock.lock()
@@ -438,19 +572,31 @@ public enum AIQuotaCLILocator {
             cacheLock.lock()
             let cached = pathCache[cacheKey]
             cacheLock.unlock()
-            if let cached, Date().timeIntervalSince(cached.timestamp) < cacheTTL {
+            if let cached, isCacheFresh(cached) {
                 if let p = cached.path, FileManager.default.isExecutableFile(atPath: p) {
                     return (p, false)
                 }
-                if cached.path == nil && (cached.resolvedViaShell || !allowLoginShell) {
+                let coversLogin = cached.resolvedViaShell || !allowLoginShell
+                let coversInteractive = cached.resolvedViaInteractiveShell || !allowInteractiveShell
+                if cached.path == nil && coversLogin && coversInteractive {
                     return (nil, cached.foundNonCLIBinary)
                 }
             }
         }
 
-        let candidates = resolveAllExecutablePaths(named: "agy", allowLoginShell: allowLoginShell)
+        let candidates = resolveAllExecutablePaths(
+            named: "agy",
+            allowLoginShell: allowLoginShell,
+            allowInteractiveShell: allowInteractiveShell
+        )
         guard !candidates.isEmpty else {
-            storeCache(command: cacheKey, path: nil, viaShell: allowLoginShell, foundNonCLIBinary: false)
+            storeCache(
+                command: cacheKey,
+                path: nil,
+                viaShell: allowLoginShell,
+                viaInteractiveShell: allowInteractiveShell,
+                foundNonCLIBinary: false
+            )
             return (nil, false)
         }
 
@@ -460,13 +606,25 @@ public enum AIQuotaCLILocator {
                 continue
             }
             if isAgyQuotaCLICapable(executablePath: candidate) {
-                storeCache(command: cacheKey, path: candidate, viaShell: allowLoginShell, foundNonCLIBinary: false)
+                storeCache(
+                    command: cacheKey,
+                    path: candidate,
+                    viaShell: allowLoginShell,
+                    viaInteractiveShell: allowInteractiveShell,
+                    foundNonCLIBinary: false
+                )
                 return (candidate, false)
             }
         }
 
         // At least one `agy` exists, but none supports `agy usage --json` (e.g. IDE/App launcher)
-        storeCache(command: cacheKey, path: nil, viaShell: allowLoginShell, foundNonCLIBinary: true)
+        storeCache(
+            command: cacheKey,
+            path: nil,
+            viaShell: allowLoginShell,
+            viaInteractiveShell: allowInteractiveShell,
+            foundNonCLIBinary: true
+        )
         return (nil, true)
     }
 
@@ -475,7 +633,7 @@ public enum AIQuotaCLILocator {
             executablePath: executablePath,
             arguments: ["usage", "--help"],
             environment: enrichedEnvironment(forExecutablePath: executablePath),
-            timeout: 3.0
+            timeout: 8.0
         )
         guard !res.timedOut, res.launchError == nil, res.terminationStatus == 0 else {
             return false
@@ -487,9 +645,10 @@ public enum AIQuotaCLILocator {
     public static func isInstalled(
         named command: String,
         allowLoginShell: Bool = false,
+        allowInteractiveShell: Bool = false,
         forceRefresh: Bool = false
     ) async -> Bool {
-        if !forceRefresh && hasQuickLocalBinary(named: command) {
+        if !forceRefresh && hasCachedLocalOrShellBinary(named: command) {
             return true
         }
         return await withCheckedContinuation { continuation in
@@ -497,6 +656,7 @@ public enum AIQuotaCLILocator {
                 let found = resolveExecutablePath(
                     named: command,
                     allowLoginShell: allowLoginShell,
+                    allowInteractiveShell: allowInteractiveShell,
                     forceRefresh: forceRefresh
                 ) != nil
                 continuation.resume(returning: found)
@@ -512,6 +672,8 @@ public enum AIQuotaCLILocator {
         var extraPaths = [
             execDir,
             "\(home)/.local/bin",
+            "\(home)/.gemini/bin",
+            "\(home)/.antigravity/bin",
             "/opt/homebrew/bin",
             "/usr/local/bin",
             "/usr/bin",
@@ -1216,6 +1378,8 @@ public enum AIQuotaJSScriptRunner {
         return .failure(makeError("JS 脚本未返回任何数据（请 return 一个 JSON 对象）"))
     }
 
+    private static let jscQueue = DispatchQueue(label: "com.macsaber.aiquota.jsc", qos: .utility)
+
     private static func runWithJavaScriptCore(script: String, defaultLabel: String) async -> Result<AIQuotaSnapshot, Error> {
         await withCheckedContinuation { continuation in
             let doneLock = NSLock()
@@ -1236,7 +1400,8 @@ public enum AIQuotaJSScriptRunner {
                 finishOnce(.failure(makeError("JS 脚本执行超时（超过 15 秒）")))
             }
 
-            DispatchQueue.global(qos: .utility).async {
+            // Use a dedicated serial queue so a stuck JSC script cannot exhaust the global concurrent thread pool
+            jscQueue.async {
                 let result = evaluateJSC(script: script, defaultLabel: defaultLabel)
                 finishOnce(result)
             }

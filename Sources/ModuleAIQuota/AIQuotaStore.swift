@@ -41,6 +41,16 @@ public final class AIQuotaStore: ObservableObject {
         guard !isRunning else { return }
         isRunning = true
         refreshCLIAvailability(allowLoginShell: false)
+        // If the user enabled a built-in CLI provider that wasn't found in static paths (e.g. PATH only in ~/.zshrc),
+        // run a one-shot background shell lookup on startup so auto-refresh still works without manual re-detect.
+        let cfg = ConfigStore.shared.config.aiQuota
+        let needsStartupShellProbe =
+            (cfg.agyEnabled && !agyInstalled && !agyNonCLIDetected)
+            || (cfg.codexEnabled && !codexInstalled)
+            || (cfg.claudeEnabled && !claudeInstalled)
+        if needsStartupShellProbe {
+            refreshCLIAvailability(allowLoginShell: true, allowInteractiveShell: true, forceRefresh: false)
+        }
         refreshAllIfStale()
 
         if pollTimer == nil {
@@ -165,7 +175,11 @@ public final class AIQuotaStore: ObservableObject {
 
     // MARK: - CLI Availability Detection (Never Mutates User Config)
 
-    public func refreshCLIAvailability(allowLoginShell: Bool = false, forceRefresh: Bool = false) {
+    public func refreshCLIAvailability(
+        allowLoginShell: Bool = false,
+        allowInteractiveShell: Bool = false,
+        forceRefresh: Bool = false
+    ) {
         if forceRefresh {
             AIQuotaCLILocator.invalidateCache()
         }
@@ -175,7 +189,7 @@ public final class AIQuotaStore: ObservableObject {
             self.agyNonCLIDetected = staticAgy.foundNonCLI
             self.codexInstalled = AIQuotaCLILocator.hasQuickCodexAvailable()
             self.claudeInstalled = AIQuotaCLILocator.hasQuickClaudeAvailable()
-            self.nodeInstalled = AIQuotaCLILocator.hasQuickLocalBinary(named: "node")
+            self.nodeInstalled = AIQuotaCLILocator.hasCachedLocalOrShellBinary(named: "node")
             if self.isRunning {
                 self.refreshAllIfStale()
             }
@@ -188,12 +202,29 @@ public final class AIQuotaStore: ObservableObject {
         Task { [weak self] in
             async let agyCheck: (path: String?, foundNonCLIBinary: Bool) = withCheckedContinuation { continuation in
                 DispatchQueue.global(qos: .utility).async {
-                    continuation.resume(returning: AIQuotaCLILocator.resolveValidAgyCLIPath(allowLoginShell: true, forceRefresh: forceRefresh))
+                    continuation.resume(returning: AIQuotaCLILocator.resolveValidAgyCLIPath(
+                        allowLoginShell: true,
+                        allowInteractiveShell: allowInteractiveShell,
+                        forceRefresh: forceRefresh
+                    ))
                 }
             }
-            async let codex = AIQuotaCLILocator.isCodexAvailable(allowLoginShell: true, forceRefresh: forceRefresh)
-            async let claude = AIQuotaCLILocator.isClaudeAvailable(allowLoginShell: true, forceRefresh: forceRefresh)
-            async let node = AIQuotaCLILocator.isInstalled(named: "node", allowLoginShell: true, forceRefresh: forceRefresh)
+            async let codex = AIQuotaCLILocator.isCodexAvailable(
+                allowLoginShell: true,
+                allowInteractiveShell: allowInteractiveShell,
+                forceRefresh: forceRefresh
+            )
+            async let claude = AIQuotaCLILocator.isClaudeAvailable(
+                allowLoginShell: true,
+                allowInteractiveShell: allowInteractiveShell,
+                forceRefresh: forceRefresh
+            )
+            async let node = AIQuotaCLILocator.isInstalled(
+                named: "node",
+                allowLoginShell: true,
+                allowInteractiveShell: allowInteractiveShell,
+                forceRefresh: forceRefresh
+            )
             let (agyRes, hasCodex, hasClaude, hasNode) = await (agyCheck, codex, claude, node)
 
             await MainActor.run { [weak self] in

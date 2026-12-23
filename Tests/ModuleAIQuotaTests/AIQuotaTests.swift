@@ -1,5 +1,7 @@
 import Foundation
+import SwiftUI
 import Testing
+@testable import MacSaberCore
 @testable import ModuleAIQuota
 
 struct AIQuotaTests {
@@ -106,5 +108,111 @@ struct AIQuotaTests {
     @Test func testNonCLIAgyAppPathDetection() {
         #expect(AIQuotaCLILocator.looksLikeNonCLIAgyBinary(atPath: "/Applications/Antigravity.app/Contents/Resources/app/bin/agy"))
         #expect(!AIQuotaCLILocator.looksLikeNonCLIAgyBinary(atPath: "/Users/someone/.local/bin/agy"))
+        #expect(!AIQuotaCLILocator.looksLikeNonCLIAgyBinary(atPath: "/Users/someone/.gemini/bin/agy"))
+    }
+
+    @Test func testQuickCandidatePathsIncludesGeminiAndAntigravityBins() {
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        let candidates = AIQuotaCLILocator.quickCandidatePaths(for: "agy")
+        #expect(candidates.contains("\(home)/.gemini/bin/agy"))
+        #expect(candidates.contains("\(home)/.gemini/antigravity/bin/agy"))
+        #expect(candidates.contains("\(home)/.antigravity/bin/agy"))
+        #expect(candidates.contains("\(home)/.local/bin/agy"))
+    }
+
+    @Test func testProcessRunnerDoesNotHangWhenGrandchildHoldsPipeOpen() async {
+        // Parent prints output and exits immediately while a background sleep inherits stdout/stderr
+        let start = Date()
+        let res = await AIQuotaProcessRunner.run(
+            executablePath: "/bin/sh",
+            arguments: ["-c", "echo ready; (sleep 5 &) ; exit 0"],
+            timeout: 5.0
+        )
+        let elapsed = Date().timeIntervalSince(start)
+        #expect(!res.timedOut)
+        #expect(res.terminationStatus == 0)
+        let out = String(data: res.stdout, encoding: .utf8) ?? ""
+        #expect(out.contains("ready"))
+        #expect(elapsed < 2.5)
+    }
+
+    @Test func testHasQuickStaticAgyCLIRespectsVerifiedNegativeCache() {
+        defer { AIQuotaCLILocator.invalidateCache(for: "agy") }
+        AIQuotaCLILocator.storeCache(
+            command: "agy:verified",
+            path: nil,
+            viaShell: true,
+            viaInteractiveShell: false,
+            foundNonCLIBinary: true
+        )
+        let staticCheck = AIQuotaCLILocator.hasQuickStaticAgyCLI()
+        #expect(!staticCheck.hasLikelyCLI)
+        #expect(staticCheck.foundNonCLI)
+    }
+
+    @Test func testResolveExecutablePathFindsTempBinaryInEnvPath() throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("macsaber-cli-test-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let cmdName = "macsaber_fake_cli_\(UUID().uuidString.prefix(8))"
+        let scriptURL = tmpDir.appendingPathComponent(cmdName)
+        try "#!/bin/sh\necho ok\n".write(to: scriptURL, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: scriptURL.path)
+
+        let oldPath = ProcessInfo.processInfo.environment["PATH"] ?? ""
+        setenv("PATH", "\(tmpDir.path):\(oldPath)", 1)
+        defer {
+            setenv("PATH", oldPath, 1)
+            AIQuotaCLILocator.invalidateCache(for: cmdName)
+        }
+
+        let resolved = AIQuotaCLILocator.resolveExecutablePath(
+            named: cmdName,
+            allowLoginShell: false,
+            forceRefresh: true
+        )
+        #expect(resolved == scriptURL.path)
+    }
+
+    @MainActor
+    @Test func testModuleRegistryStartsModuleOnDelayedAvailability() {
+        final class FakeDelayedModule: ToolModule {
+            let id = "fake_battery"
+            let displayName = "Fake Battery"
+            let subtitle = ""
+            let symbolName = "battery.100"
+            var isAvailable = false
+            var isEnabled = true
+            var startCount = 0
+            var stopCount = 0
+
+            func start() { startCount += 1 }
+            func stop() { stopCount += 1 }
+            func makeSettingsView() -> AnyView { AnyView(EmptyView()) }
+        }
+
+        let registry = ModuleRegistry()
+        let mod = FakeDelayedModule()
+        registry.register(mod)
+        #expect(mod.startCount == 0)
+        #expect(!registry.isModuleStarted(mod.id))
+
+        // Simulate delayed IOKit retry succeeding
+        mod.isAvailable = true
+        registry.syncAvailability(for: mod.id)
+        #expect(mod.startCount == 1)
+        #expect(registry.isModuleStarted(mod.id))
+
+        // Idempotent on repeat sync
+        registry.syncAvailability(for: mod.id)
+        #expect(mod.startCount == 1)
+
+        // Stops if availability drops
+        mod.isAvailable = false
+        registry.syncAvailability(for: mod.id)
+        #expect(mod.stopCount == 1)
+        #expect(!registry.isModuleStarted(mod.id))
     }
 }
