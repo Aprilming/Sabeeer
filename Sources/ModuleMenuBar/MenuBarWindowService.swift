@@ -530,6 +530,68 @@ public enum MenuBarWindowService {
         return image
     }
 
+    /// Performs a macOS native Command + Drag in Quartz screen coordinates (origin top-left)
+    /// to move a menu bar status item to a new horizontal position.
+    public static func performCommandDrag(from start: CGPoint, to end: CGPoint) async -> Bool {
+        guard isAccessibilityTrusted else { return false }
+        let originalCursor = CGEvent(source: nil)?.location
+
+        guard let source = CGEventSource(stateID: .hidSystemState) else { return false }
+        source.localEventsSuppressionInterval = 0
+
+        // Move cursor to the item's center
+        if let move = CGEvent(mouseEventSource: source, mouseType: .mouseMoved, mouseCursorPosition: start, mouseButton: .left) {
+            move.post(tap: .cghidEventTap)
+        }
+        try? await Task.sleep(nanoseconds: 40_000_000)
+
+        // Command + Left Mouse Down
+        if let down = CGEvent(mouseEventSource: source, mouseType: .leftMouseDown, mouseCursorPosition: start, mouseButton: .left) {
+            down.flags = .maskCommand
+            down.setIntegerValueField(.mouseEventClickState, value: 1)
+            down.post(tap: .cghidEventTap)
+        }
+        try? await Task.sleep(nanoseconds: 60_000_000)
+
+        // Smooth drag steps across the menu bar
+        let distance = hypot(end.x - start.x, end.y - start.y)
+        let steps = max(12, min(40, Int(distance / 18)))
+        for i in 1...steps {
+            let t = CGFloat(i) / CGFloat(steps)
+            let pt = CGPoint(
+                x: start.x + (end.x - start.x) * t,
+                y: start.y + (end.y - start.y) * t
+            )
+            if let drag = CGEvent(mouseEventSource: source, mouseType: .leftMouseDragged, mouseCursorPosition: pt, mouseButton: .left) {
+                drag.flags = .maskCommand
+                drag.post(tap: .cghidEventTap)
+            }
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+
+        try? await Task.sleep(nanoseconds: 50_000_000)
+
+        // Left Mouse Up
+        if let up = CGEvent(mouseEventSource: source, mouseType: .leftMouseUp, mouseCursorPosition: end, mouseButton: .left) {
+            up.flags = .maskCommand
+            up.setIntegerValueField(.mouseEventClickState, value: 1)
+            up.post(tap: .cghidEventTap)
+        }
+        try? await Task.sleep(nanoseconds: 40_000_000)
+
+        // Restore cursor with cleared modifier flags
+        if let originalCursor {
+            CGWarpMouseCursorPosition(originalCursor)
+            CGAssociateMouseAndMouseCursorPosition(1)
+            if let resetMove = CGEvent(mouseEventSource: source, mouseType: .mouseMoved, mouseCursorPosition: originalCursor, mouseButton: .left) {
+                resetMove.flags = []
+                resetMove.post(tap: .cghidEventTap)
+            }
+        }
+
+        return true
+    }
+
     /// Synthesizes a left or right click at a Quartz screen coordinate (origin top-left).
     /// The cursor is warped to `point` for the click and returned to its original position afterwards.
     public static func synthesizeClick(at point: CGPoint, rightClick: Bool = false) async -> Bool {

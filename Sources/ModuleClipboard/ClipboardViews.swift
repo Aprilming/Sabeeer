@@ -182,44 +182,24 @@ struct ClipboardEdgeContentView: View {
             }
 
             // Pinboard tabs
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 6) {
-                    tabPill(
-                        title: "历史",
-                        icon: "clock.arrow.circlepath",
-                        dotColor: nil,
-                        isSelected: viewModel.selectedTab == .history
-                    ) {
-                        viewModel.selectedTab = .history
+            if isHorizontal {
+                ViewThatFits(in: .horizontal) {
+                    pinboardTabsRow
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        pinboardTabsRow
                     }
-
-                    ForEach(configStore.config.clipboard.pinboards) { board in
-                        tabPill(
-                            title: board.name,
-                            icon: nil,
-                            dotColor: ClipboardStore.shared.color(forHex: board.colorHex, fallback: .systemOrange),
-                            isSelected: viewModel.selectedTab == .pinboard(board.id)
-                        ) {
-                            viewModel.selectedTab = .pinboard(board.id)
-                        }
-                    }
-
-                    Button {
-                        viewModel.onRequestNewPinboard?()
-                    } label: {
-                        Image(systemName: "plus")
-                            .font(.system(size: 12, weight: .semibold))
-                            .foregroundStyle(.secondary)
-                            .frame(width: 24, height: 24)
-                            .background(Circle().fill(Color.primary.opacity(0.06)))
-                    }
-                    .buttonStyle(.plain)
-                    .disableSystemFocusRing()
-                    .help("新建收藏夹")
                 }
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: 460)
+            } else {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    pinboardTabsRow
+                }
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity)
             }
-            .fixedSize(horizontal: false, vertical: true)
-            .frame(maxWidth: isHorizontal ? 460 : .infinity)
+
+            positionIndicator
 
             if isHorizontal {
                 Spacer(minLength: 16)
@@ -292,6 +272,57 @@ struct ClipboardEdgeContentView: View {
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 9)
+    }
+
+    private var pinboardTabsRow: some View {
+        HStack(spacing: 6) {
+            tabPill(
+                title: "历史",
+                icon: "clock.arrow.circlepath",
+                dotColor: nil,
+                isSelected: viewModel.selectedTab == .history
+            ) {
+                viewModel.selectedTab = .history
+            }
+
+            ForEach(configStore.config.clipboard.pinboards) { board in
+                tabPill(
+                    title: board.name,
+                    icon: nil,
+                    dotColor: ClipboardStore.shared.color(forHex: board.colorHex, fallback: .systemOrange),
+                    isSelected: viewModel.selectedTab == .pinboard(board.id)
+                ) {
+                    viewModel.selectedTab = .pinboard(board.id)
+                }
+            }
+
+            Button {
+                viewModel.onRequestNewPinboard?()
+            } label: {
+                Image(systemName: "plus")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 24, height: 24)
+                    .background(Circle().fill(Color.primary.opacity(0.06)))
+            }
+            .buttonStyle(.plain)
+            .disableSystemFocusRing()
+            .help("新建收藏夹")
+        }
+    }
+
+    private var positionIndicator: some View {
+        Text(viewModel.positionText)
+            .font(.system(size: 11.5, weight: .medium, design: .rounded).monospacedDigit())
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .background(
+                Capsule()
+                    .fill(Color.primary.opacity(0.06))
+            )
+            .fixedSize()
+            .help("当前位置 / 总数量")
     }
 
     private func tabPill(
@@ -832,25 +863,36 @@ struct ClipboardFloatingStripView: View {
                 .padding(.top, 10)
                 .padding(.bottom, 6)
 
-                // Compact Pinboard tabs
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 5) {
-                        stripTab(title: "历史", dotColor: nil, isSelected: viewModel.selectedTab == .history) {
-                            viewModel.selectedTab = .history
-                        }
-                        ForEach(configStore.config.clipboard.pinboards) { board in
-                            stripTab(
-                                title: board.name,
-                                dotColor: ClipboardStore.shared.color(forHex: board.colorHex, fallback: .systemOrange),
-                                isSelected: viewModel.selectedTab == .pinboard(board.id)
-                            ) {
-                                viewModel.selectedTab = .pinboard(board.id)
+                // Compact Pinboard tabs + position indicator
+                HStack(spacing: 8) {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 5) {
+                            stripTab(title: "历史", dotColor: nil, isSelected: viewModel.selectedTab == .history) {
+                                viewModel.selectedTab = .history
+                            }
+                            ForEach(configStore.config.clipboard.pinboards) { board in
+                                stripTab(
+                                    title: board.name,
+                                    dotColor: ClipboardStore.shared.color(forHex: board.colorHex, fallback: .systemOrange),
+                                    isSelected: viewModel.selectedTab == .pinboard(board.id)
+                                ) {
+                                    viewModel.selectedTab = .pinboard(board.id)
+                                }
                             }
                         }
                     }
-                    .padding(.horizontal, 10)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                    Text(viewModel.positionText)
+                        .font(.system(size: 10.5, weight: .medium, design: .rounded).monospacedDigit())
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2.5)
+                        .background(Capsule().fill(Color.primary.opacity(0.06)))
+                        .fixedSize()
+                        .help("当前位置 / 总数量")
                 }
-                .fixedSize(horizontal: false, vertical: true)
+                .padding(.horizontal, 10)
                 .padding(.bottom, 6)
 
                 Divider().opacity(0.35)

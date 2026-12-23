@@ -73,6 +73,13 @@ public final class ClipboardPanelViewModel: ObservableObject {
         return filteredItems[selectedIndex]
     }
 
+    public var positionText: String {
+        let total = filteredItems.count
+        guard total > 0 else { return "0/0" }
+        let current = min(max(selectedIndex + 1, 1), total)
+        return "\(current)/\(total)"
+    }
+
     public func resetForShow(initialMouseLocation: NSPoint = NSEvent.mouseLocation) {
         isResettingForShow = true
         initialShowMouseLocation = initialMouseLocation

@@ -131,9 +131,17 @@ public struct MenuBarSettingsView: View {
             Image(systemName: "exclamationmark.triangle.fill")
                 .foregroundStyle(.orange)
             VStack(alignment: .leading, spacing: 2) {
-                Text("需要「辅助功能」权限以从下方面板点击隐藏图标")
+                Text(
+                    controller.usesNativeVisibilityControl
+                        ? "需要「辅助功能」权限以从下方面板点击隐藏图标"
+                        : "需要「辅助功能」权限以拖动分组图标及从下方面板点击隐藏图标"
+                )
                     .font(.subheadline.weight(.medium))
-                Text("未授权时仍可正常隐藏与本行展开菜单栏图标。")
+                Text(
+                    controller.usesNativeVisibilityControl
+                        ? "未授权时仍可正常隐藏与本行展开菜单栏图标。"
+                        : "未授权时仍可展开分隔线后在菜单栏按住 ⌘ 手动拖动分组。"
+                )
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -167,9 +175,9 @@ public struct MenuBarSettingsView: View {
             Image(systemName: "menubar.arrow.up.rectangle")
                 .foregroundStyle(Color.accentColor)
             VStack(alignment: .leading, spacing: 2) {
-                Text("在菜单栏按住 ⌘ 直接拖动图标分组")
+                Text("支持直接拖动或右键分组，也可在菜单栏按住 ⌘ 调整")
                     .font(.subheadline.weight(.medium))
-                Text("点击「展开分隔线」后，将需要隐藏的图标按住 ⌘ 拖到菜单栏分隔线「|」左侧，常显图标放在右侧。")
+                Text("在下方拖动或右键图标即可自动移入「常显 / 隐藏」；也可点击「展开分隔线」后在菜单栏按住 ⌘ 手动拖动到分隔线「|」左右。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -303,13 +311,7 @@ public struct MenuBarSettingsView: View {
                     )
 
                 if items.isEmpty {
-                    Text(
-                        controller.usesNativeVisibilityControl
-                            ? "将图标拖到此处，或右键图标移入「\(section.displayName)」"
-                            : (section == .hidden
-                                ? "展开分隔线后，在菜单栏按住 ⌘ 将图标拖到分隔线左侧即可归入隐藏"
-                                : "暂无常显图标")
-                    )
+                    Text("将图标拖到此处，或右键图标移入「\(section.displayName)」")
                         .font(.caption)
                         .foregroundStyle(.tertiary)
                         .frame(maxWidth: .infinity, minHeight: 74)
@@ -421,52 +423,54 @@ public struct MenuBarSettingsView: View {
         )
         .contentShape(Rectangle())
 
-        if controller.usesNativeVisibilityControl {
-            tile
-                .gesture(
-                    DragGesture(minimumDistance: 4, coordinateSpace: .named("menuBarBuckets"))
-                        .onChanged { value in
-                            if draggingItem == nil {
-                                draggingItem = item
-                            }
-                            let dragged = draggingItem ?? item
-                            dragLocation = value.location
-                            let target = computeDropTarget(at: value.location, dragging: dragged)
-                            currentDropTarget = target
-                            targetedSection = target?.section
+        tile
+            .gesture(
+                DragGesture(minimumDistance: 4, coordinateSpace: .named("menuBarBuckets"))
+                    .onChanged { value in
+                        guard !controller.isReorganizing else { return }
+                        if draggingItem == nil {
+                            draggingItem = item
                         }
-                        .onEnded { value in
-                            let dragged = draggingItem ?? item
-                            let target = computeDropTarget(at: value.location, dragging: dragged)
+                        let dragged = draggingItem ?? item
+                        dragLocation = value.location
+                        let target = computeDropTarget(at: value.location, dragging: dragged)
+                        currentDropTarget = target
+                        targetedSection = target?.section
+                    }
+                    .onEnded { value in
+                        guard !controller.isReorganizing else {
                             draggingItem = nil
                             targetedSection = nil
                             currentDropTarget = nil
-                            if let target {
-                                withAnimation(.easeInOut(duration: 0.18)) {
-                                    controller.moveItem(dragged, to: target.section, at: target.insertionIndex)
-                                }
+                            return
+                        }
+                        let dragged = draggingItem ?? item
+                        let target = computeDropTarget(at: value.location, dragging: dragged)
+                        draggingItem = nil
+                        targetedSection = nil
+                        currentDropTarget = nil
+                        if let target {
+                            withAnimation(.easeInOut(duration: 0.18)) {
+                                controller.moveItem(dragged, to: target.section, at: target.insertionIndex)
                             }
                         }
-                )
-                .contextMenu {
-                    ForEach(MenuBarItemSection.allCases, id: \.self) { target in
-                        Button {
-                            controller.moveItem(item, to: target)
-                        } label: {
-                            if item.section == target {
-                                Label("移至「\(target.displayName)」", systemImage: "checkmark")
-                            } else {
-                                Text("移至「\(target.displayName)」")
-                            }
-                        }
-                        .disabled(item.section == target)
                     }
+            )
+            .contextMenu {
+                ForEach(visibleSections, id: \.self) { target in
+                    Button {
+                        controller.moveItem(item, to: target)
+                    } label: {
+                        if item.section == target {
+                            Label("移至「\(target.displayName)」", systemImage: "checkmark")
+                        } else {
+                            Text("移至「\(target.displayName)」")
+                        }
+                    }
+                    .disabled(item.section == target || controller.isReorganizing)
                 }
-                .help("\(item.displayName) — 拖动或右键切换分组")
-        } else {
-            tile
-                .help("\(item.displayName) — 请在菜单栏按住 ⌘ 拖到分隔线左右来切换常显/隐藏")
-        }
+            }
+            .help("\(item.displayName) — 拖动或右键切换分组")
     }
 
     // MARK: - Tab 2: General Settings (Matching Image 2)

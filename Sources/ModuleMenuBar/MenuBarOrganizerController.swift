@@ -39,6 +39,7 @@ public final class MenuBarOrganizerController: NSObject, ObservableObject {
     @Published public private(set) var managedItems: [MenuBarStatusItemInfo] = []
     @Published public private(set) var isExpanded: Bool = false
     @Published public private(set) var isInlineExpanded: Bool = false
+    @Published public private(set) var isReorganizing: Bool = false
     @Published public var lastStatusMessage: String?
 
     /// `true` on macOS 26/27 where `MenuBarClientCore` natively controls icon visibility;
@@ -97,7 +98,7 @@ public final class MenuBarOrganizerController: NSObject, ObservableObject {
 
         backgroundScanTimer = Timer.scheduledTimer(withTimeInterval: 8.0, repeats: true) { [weak self] _ in
             Task { @MainActor in
-                guard let self, !self.isExpanded else { return }
+                guard let self, !self.isExpanded, !self.isReorganizing else { return }
                 self.scanForNewItemsIfNeeded()
             }
         }
@@ -382,7 +383,7 @@ public final class MenuBarOrganizerController: NSObject, ObservableObject {
     }
 
     public func expand() {
-        guard isStarted else { return }
+        guard isStarted, !isReorganizing else { return }
         autoCollapseTimer?.invalidate()
         autoCollapseTimer = nil
 
@@ -813,8 +814,8 @@ public final class MenuBarOrganizerController: NSObject, ObservableObject {
         to targetSection: MenuBarItemSection,
         at targetIndex: Int? = nil
     ) {
-        guard usesNativeVisibilityControl else {
-            lastStatusMessage = "macOS 15 请在展开分隔线后，直接按住 ⌘ 将菜单栏图标拖到分隔线左侧（隐藏）或右侧（常显）。"
+        if !usesNativeVisibilityControl {
+            moveItemInSpacerMode(item, to: targetSection, at: targetIndex)
             return
         }
 
@@ -824,6 +825,26 @@ public final class MenuBarOrganizerController: NSObject, ObservableObject {
         ConfigStore.shared.config.menuBar.itemAssignments[item.id] = targetSection
 
         // Rebuild managedItems with exact section & intra-section position
+        let reordered = reorderedManagedItems(moving: item, to: targetSection, at: targetIndex)
+        self.managedItems = reordered
+
+        // Persist global item order while keeping any offline/saved IDs at the end
+        let activeIDs = reordered.map(\.id)
+        let activeSet = Set(activeIDs)
+        let preservedOfflineIDs = ConfigStore.shared.config.menuBar.itemOrder.filter { !activeSet.contains($0) }
+        ConfigStore.shared.config.menuBar.itemOrder = activeIDs + preservedOfflineIDs
+
+        lastStatusMessage = nil
+        if sectionChanged {
+            applyVisibilityForCurrentState()
+        }
+    }
+
+    private func reorderedManagedItems(
+        moving item: MenuBarStatusItemInfo,
+        to targetSection: MenuBarItemSection,
+        at targetIndex: Int?
+    ) -> [MenuBarStatusItemInfo] {
         var buckets: [MenuBarItemSection: [MenuBarStatusItemInfo]] = [:]
         for sec in MenuBarItemSection.allCases {
             buckets[sec] = []
@@ -855,17 +876,158 @@ public final class MenuBarOrganizerController: NSObject, ObservableObject {
         for sec in MenuBarItemSection.allCases {
             reordered.append(contentsOf: buckets[sec] ?? [])
         }
-        self.managedItems = reordered
+        return reordered
+    }
 
-        // Persist global item order while keeping any offline/saved IDs at the end
-        let activeIDs = reordered.map(\.id)
-        let activeSet = Set(activeIDs)
-        let preservedOfflineIDs = ConfigStore.shared.config.menuBar.itemOrder.filter { !activeSet.contains($0) }
-        ConfigStore.shared.config.menuBar.itemOrder = activeIDs + preservedOfflineIDs
+    /// Moves a status item across (or within) the hidden/always-show divider on macOS 15
+    /// by temporarily expanding the spacer and synthesizing a native ⌘+drag in the menu bar.
+    private func moveItemInSpacerMode(
+        _ item: MenuBarStatusItemInfo,
+        to targetSection: MenuBarItemSection,
+        at targetIndex: Int?
+    ) {
+        guard targetSection != .alwaysHidden else { return }
+        guard MenuBarWindowService.isAccessibilityTrusted else {
+            lastStatusMessage = "需要「辅助功能」权限才能在设置中拖动分组；请先授权，或展开分隔线后在菜单栏按住 ⌘ 手动拖动。"
+            return
+        }
+        guard !isReorganizing else { return }
 
+        isReorganizing = true
         lastStatusMessage = nil
-        if sectionChanged {
-            applyVisibilityForCurrentState()
+
+        // Optimistically update UI order while the menu bar drag runs
+        self.managedItems = reorderedManagedItems(moving: item, to: targetSection, at: targetIndex)
+
+        let wasInlineExpanded = self.isInlineExpanded
+
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.isReorganizing = false }
+
+            // Ensure all hidden icons are revealed on-screen before dragging
+            if !wasInlineExpanded {
+                self.applySpacerMode(.expandedWithDivider)
+                for _ in 0..<25 {
+                    if let sep = self.hiddenSeparatorFrameInQuartz(),
+                       sep.width < 100,
+                       let frame = MenuBarWindowService.currentFrame(for: item),
+                       frame.minX >= 0, frame.maxX > 0 {
+                        break
+                    }
+                    try? await Task.sleep(nanoseconds: 40_000_000)
+                }
+                try? await Task.sleep(nanoseconds: 60_000_000)
+            }
+
+            guard let sepFrame = self.hiddenSeparatorFrameInQuartz(),
+                  sepFrame.width < 100,
+                  let startFrame = MenuBarWindowService.currentFrame(for: item),
+                  startFrame.minX >= 0, startFrame.maxX > 0
+            else {
+                self.lastStatusMessage = "未能定位「\(item.displayName)」在菜单栏中的位置，请展开分隔线后按住 ⌘ 手动拖动。"
+                self.refreshItems(captureSnapshots: false)
+                if !wasInlineExpanded {
+                    self.applyVisibilityForCurrentState()
+                }
+                return
+            }
+
+            let leftBoundary = MenuBarWindowService.menuBarLeftBoundaryX()
+            let screenMaxX = NSScreen.main?.frame.maxX ?? 1440
+
+            // Scan live on-screen items to calculate accurate sibling drop coordinates
+            let liveItems = MenuBarWindowService.scanMenuBarItems(
+                excludingWindowNumbers: self.ownOrganizerWindowIDs,
+                excludingFrames: self.ownOrganizerFramesInQuartz,
+                captureSnapshots: false
+            ).filter { !$0.isSystemFixed && $0.isOnScreen && $0.id != item.id }
+
+            let liveSiblings = liveItems
+                .filter { sibling in
+                    let sec: MenuBarItemSection = (sibling.frame.midX < sepFrame.midX) ? .hidden : .alwaysShow
+                    return sec == targetSection
+                }
+                .sorted { $0.frame.minX < $1.frame.minX }
+
+            let maxRightX = min(
+                screenMaxX - 8,
+                max(
+                    sepFrame.maxX + 24,
+                    max(
+                        liveItems.map(\.frame.maxX).max() ?? sepFrame.maxX,
+                        self.organizerControlFrameInQuartz()?.maxX ?? sepFrame.maxX
+                    ) + 8
+                )
+            )
+
+            var desiredX: CGFloat
+            if liveSiblings.isEmpty {
+                desiredX = (targetSection == .hidden) ? (sepFrame.minX - 16) : (sepFrame.maxX + 16)
+            } else if let targetIndex {
+                if targetIndex <= 0 {
+                    desiredX = liveSiblings[0].frame.minX - 6
+                } else if targetIndex >= liveSiblings.count {
+                    desiredX = liveSiblings.last!.frame.maxX + 6
+                } else {
+                    desiredX = (liveSiblings[targetIndex - 1].frame.maxX + liveSiblings[targetIndex].frame.minX) / 2
+                }
+            } else {
+                desiredX = (targetSection == .hidden) ? (sepFrame.minX - 16) : (sepFrame.maxX + 16)
+            }
+
+            // Enforce strict separator-side invariant so cross-section moves always cross the divider
+            if targetSection == .hidden {
+                let rightLimit = (item.section != targetSection) ? (sepFrame.minX - 14) : (sepFrame.minX - 4)
+                desiredX = max(leftBoundary + 4, min(desiredX, rightLimit))
+            } else {
+                let leftLimit = (item.section != targetSection) ? (sepFrame.maxX + 14) : (sepFrame.maxX + 4)
+                desiredX = min(maxRightX, max(desiredX, leftLimit))
+            }
+
+            let startPoint = CGPoint(x: startFrame.midX, y: startFrame.midY)
+            let endPoint = CGPoint(x: desiredX, y: sepFrame.midY)
+            _ = await MenuBarWindowService.performCommandDrag(from: startPoint, to: endPoint)
+            try? await Task.sleep(nanoseconds: 140_000_000)
+
+            // Verify section placement; retry once with larger overshoot if it didn't cross the divider
+            var landed = false
+            if let newFrame = MenuBarWindowService.currentFrame(for: item),
+               let newSep = self.hiddenSeparatorFrameInQuartz() {
+                landed = (targetSection == .hidden)
+                    ? (newFrame.maxX <= 0 || newFrame.midX < newSep.midX)
+                    : (newFrame.minX >= 0 && newFrame.midX > newSep.midX)
+
+                if !landed && newFrame.minX >= 0 && newFrame.maxX > 0 {
+                    let retryX: CGFloat = (targetSection == .hidden)
+                        ? max(leftBoundary + 4, newSep.minX - 28)
+                        : min(maxRightX, newSep.maxX + 28)
+                    _ = await MenuBarWindowService.performCommandDrag(
+                        from: CGPoint(x: newFrame.midX, y: newFrame.midY),
+                        to: CGPoint(x: retryX, y: newSep.midY)
+                    )
+                    try? await Task.sleep(nanoseconds: 160_000_000)
+
+                    if let finalFrame = MenuBarWindowService.currentFrame(for: item),
+                       let finalSep = self.hiddenSeparatorFrameInQuartz() {
+                        landed = (targetSection == .hidden)
+                            ? (finalFrame.maxX <= 0 || finalFrame.midX < finalSep.midX)
+                            : (finalFrame.minX >= 0 && finalFrame.midX > finalSep.midX)
+                    }
+                }
+            }
+
+            if !landed {
+                self.lastStatusMessage = "「\(item.displayName)」未能自动移动，请在菜单栏展开分隔线后按住 ⌘ 手动拖动。"
+            }
+
+            // Refresh while divider is still expanded so every item has an exact on-screen coordinate
+            self.refreshItems(captureSnapshots: false)
+
+            // Restore collapsed state if it wasn't expanded before
+            if !wasInlineExpanded {
+                self.applyVisibilityForCurrentState()
+            }
         }
     }
 }
