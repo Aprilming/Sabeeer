@@ -32,6 +32,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
 
+        setupMainMenu()
+        setupMenuBar()
+
         // Register built-in Swiss Army Knife modules
         // Adding a new tool in the future only requires registering it here.
         registry.register(SuperRightClickModule())
@@ -62,8 +65,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             }
         ))
 
-        setupMainMenu()
-        setupMenuBar()
+        rebuildMenu()
 
         ConfigStore.shared.$config
             .map(\.showMenuBarIcon)
@@ -180,7 +182,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     }
 
     private func setupMenuBar() {
+        let autosave = "com.ming.sabeeer.main"
+        let prefKey = "NSStatusItem Preferred Position \(autosave)"
+        if UserDefaults.standard.object(forKey: prefKey) == nil {
+            UserDefaults.standard.set(145.0, forKey: prefKey)
+        }
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        item.autosaveName = autosave
         if let button = item.button {
             let img = NSImage(systemSymbolName: "wrench.and.screwdriver.fill", accessibilityDescription: "Sabeeer")
             img?.isTemplate = true
