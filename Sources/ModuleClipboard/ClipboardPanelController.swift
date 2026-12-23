@@ -1,8 +1,10 @@
 import AppKit
 import Foundation
+import ImageIO
 import MacSaberCore
 import MacSaberShared
 import SwiftUI
+import UniformTypeIdentifiers
 
 private final class ClipboardFloatingPanel: NSPanel {
     var onKeyDown: ((NSEvent) -> Bool)?
@@ -707,6 +709,11 @@ public final class ClipboardPanelController: NSObject, NSMenuDelegate {
             ocrItem.target = self
             ocrItem.representedObject = item
             menu.addItem(ocrItem)
+
+            let saveItem = NSMenuItem(title: "保存图片…", action: #selector(menuSaveImage(_:)), keyEquivalent: "")
+            saveItem.target = self
+            saveItem.representedObject = item
+            menu.addItem(saveItem)
         }
 
         let copyOnlyItem = NSMenuItem(title: "仅复制", action: #selector(menuCopyOnly(_:)), keyEquivalent: "c")
@@ -802,6 +809,11 @@ public final class ClipboardPanelController: NSObject, NSMenuDelegate {
                 self?.viewModel.showToast("未在图片中识别到文字")
             }
         }
+    }
+
+    @objc private func menuSaveImage(_ sender: NSMenuItem) {
+        guard let item = sender.representedObject as? ClipboardItem else { return }
+        promptSaveImage(for: item)
     }
 
     @objc private func menuCopyOnly(_ sender: NSMenuItem) {
@@ -906,6 +918,198 @@ public final class ClipboardPanelController: NSObject, NSMenuDelegate {
             }
         }
         panel?.makeKey()
+    }
+
+    /// Saves the backing image payload of an image clipboard item via a native NSSavePanel.
+    /// The payload is read *before* the floating panel is dismissed so the file can never be
+    /// lost if the panel resigns key while the save dialog is on screen.
+    private func promptSaveImage(for item: ClipboardItem) {
+        guard item.kind == .image else { return }
+        guard let sourceURL = item.imageURL,
+              FileManager.default.fileExists(atPath: sourceURL.path),
+              let data = try? Data(contentsOf: sourceURL),
+              !data.isEmpty
+        else {
+            viewModel.showToast("原图片文件已丢失，无法保存")
+            return
+        }
+
+        // Fully decode frame 0 (not just the header) and verify container integrity so
+        // truncated/corrupt files are rejected before the user picks a destination.
+        guard let source = CGImageSourceCreateWithData(
+                data as CFData,
+                [kCGImageSourceShouldCache: false] as CFDictionary
+              ),
+              CGImageSourceGetStatus(source) == .statusComplete,
+              CGImageSourceGetStatusAtIndex(source, 0) == .statusComplete,
+              Self.isImageContainerComplete(data, typeIdentifier: CGImageSourceGetType(source) as String?),
+              let decodedImage = CGImageSourceCreateImageAtIndex(source, 0, nil)
+        else {
+            viewModel.showToast("原图片数据已损坏，无法保存")
+            return
+        }
+
+        let payload = Self.exportPayload(from: data, source: source, decodedImage: decodedImage)
+
+        isModalOpen = true
+        defer { isModalOpen = false }
+
+        // Close the high-level floating panel first, otherwise its .popUpMenu level window
+        // would cover the save dialog and keep the app in a non-activating state.
+        hide(animated: false)
+
+        let savePanel = NSSavePanel()
+        savePanel.title = "保存图片"
+        savePanel.message = "选择图片的保存位置与文件名"
+        savePanel.prompt = "保存"
+        savePanel.nameFieldStringValue = Self.suggestedImageFileName(
+            for: item,
+            fileExtension: payload.contentType.preferredFilenameExtension ?? "png"
+        )
+        savePanel.allowedContentTypes = [payload.contentType]
+        savePanel.allowsOtherFileTypes = false
+        savePanel.isExtensionHidden = false
+        savePanel.canCreateDirectories = true
+        // Keep the dialog above other app windows even though this app is a background accessory.
+        savePanel.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.dockWindow)) + 20)
+
+        NSApp.activate(ignoringOtherApps: true)
+        guard savePanel.runModal() == .OK, let destinationURL = savePanel.url else { return }
+
+        do {
+            try payload.data.write(to: destinationURL, options: .atomic)
+        } catch {
+            let alert = NSAlert()
+            alert.messageText = "保存图片失败"
+            alert.informativeText = error.localizedDescription
+            alert.addButton(withTitle: "好")
+            NSApp.activate(ignoringOtherApps: true)
+            alert.runModal()
+        }
+    }
+
+    /// Keeps the original bytes/format when ImageIO recognizes a concrete image container type;
+    /// otherwise re-encodes the fully decoded pixels as lossless PNG (preserving alpha).
+    private static func exportPayload(
+        from originalData: Data,
+        source: CGImageSource,
+        decodedImage: CGImage
+    ) -> (data: Data, contentType: UTType) {
+        if let typeIdentifier = CGImageSourceGetType(source) as String?,
+           let detectedType = UTType(typeIdentifier),
+           detectedType.conforms(to: .image),
+           let ext = detectedType.preferredFilenameExtension,
+           !ext.isEmpty {
+            return (originalData, detectedType)
+        }
+
+        let mutableData = NSMutableData()
+        if let destination = CGImageDestinationCreateWithData(
+            mutableData,
+            UTType.png.identifier as CFString,
+            1,
+            nil
+        ) {
+            CGImageDestinationAddImage(destination, decodedImage, nil)
+            if CGImageDestinationFinalize(destination) {
+                return (mutableData as Data, .png)
+            }
+        }
+        return (originalData, .png)
+    }
+
+    /// ImageIO still returns a partial/blank CGImage for truncated data, so validate the
+    /// container structure for common formats before accepting the decoded result.
+    private static func isImageContainerComplete(_ data: Data, typeIdentifier: String?) -> Bool {
+        guard let typeIdentifier, let detectedType = UTType(typeIdentifier) else { return true }
+        if detectedType.conforms(to: .png) {
+            return isValidPNGData(data)
+        }
+        if detectedType.conforms(to: .jpeg) {
+            return isValidJPEGData(data)
+        }
+        return true
+    }
+
+    /// PNG: 8-byte signature followed by well-formed chunks (`length + type + data + CRC`),
+    /// walking until a complete 12-byte IEND chunk without running past the end of data.
+    private static func isValidPNGData(_ data: Data) -> Bool {
+        let signature: [UInt8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]
+        return data.withUnsafeBytes { raw -> Bool in
+            let count = raw.count
+            guard count >= signature.count + 12 else { return false }
+            let bytes = raw.bindMemory(to: UInt8.self)
+            for i in 0..<signature.count where bytes[i] != signature[i] {
+                return false
+            }
+            var offset = signature.count
+            while offset + 12 <= count {
+                let length = (Int(bytes[offset]) << 24)
+                    | (Int(bytes[offset + 1]) << 16)
+                    | (Int(bytes[offset + 2]) << 8)
+                    | Int(bytes[offset + 3])
+                let chunkTypeStart = offset + 4
+                let chunkEnd = chunkTypeStart + 8 + length // 4-byte type + data + 4-byte CRC
+                guard chunkEnd <= count else { return false }
+                if bytes[chunkTypeStart] == 0x49, // "IEND"
+                   bytes[chunkTypeStart + 1] == 0x45,
+                   bytes[chunkTypeStart + 2] == 0x4E,
+                   bytes[chunkTypeStart + 3] == 0x44 {
+                    return length == 0
+                }
+                offset = chunkEnd
+            }
+            return false
+        }
+    }
+
+    /// JPEG: must start with SOI (`FF D8`) and end with EOI (`FF D9`).
+    private static func isValidJPEGData(_ data: Data) -> Bool {
+        return data.withUnsafeBytes { raw -> Bool in
+            let count = raw.count
+            guard count >= 4 else { return false }
+            let bytes = raw.bindMemory(to: UInt8.self)
+            guard bytes[0] == 0xFF, bytes[1] == 0xD8 else { return false }
+            return bytes[count - 2] == 0xFF && bytes[count - 1] == 0xD9
+        }
+    }
+
+    private static func suggestedImageFileName(for item: ClipboardItem, fileExtension: String) -> String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyyMMdd-HHmmss"
+        let timestamp = formatter.string(from: item.createdAt)
+
+        let normalizedExtension = fileExtension.isEmpty ? "png" : fileExtension.lowercased()
+
+        if let customTitle = item.customTitle?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !customTitle.isEmpty {
+            let forbidden = CharacterSet(charactersIn: "/\\:*?\"<>|\n\r\t")
+            let sanitized = customTitle
+                .components(separatedBy: forbidden)
+                .joined(separator: "-")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let bounded = truncatedUTF8(sanitized, maxBytes: 120)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if !bounded.isEmpty {
+                return "\(bounded)-\(timestamp).\(normalizedExtension)"
+            }
+        }
+        return "剪贴板图片-\(timestamp).\(normalizedExtension)"
+    }
+
+    /// Truncates on whole `Character` boundaries so multi-byte (e.g. CJK/emoji) titles
+    /// stay well under the macOS 255-byte filename component limit.
+    private static func truncatedUTF8(_ text: String, maxBytes: Int) -> String {
+        var result = ""
+        var usedBytes = 0
+        for character in text {
+            let characterBytes = String(character).utf8.count
+            if usedBytes + characterBytes > maxBytes { break }
+            result.append(character)
+            usedBytes += characterBytes
+        }
+        return result
     }
 
     // MARK: - Dismiss Monitors
