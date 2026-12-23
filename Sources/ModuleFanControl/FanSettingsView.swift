@@ -7,6 +7,8 @@ public struct FanSettingsView: View {
     @ObservedObject private var configStore = ConfigStore.shared
     @ObservedObject public var controller: FanControlController
     public let onMenuStateChanged: () -> Void
+    /// 关闭态下由外部（模块注册表）重新开启「风扇与温控」模块。
+    public let onEnableModule: (() -> Void)?
 
     @State private var editingFan: FanHardwareInfo?
     @State private var editingInitialRule: FanRuleConfig?
@@ -20,9 +22,14 @@ public struct FanSettingsView: View {
     @State private var renamePresetText = ""
     @State private var showUninstallConfirm = false
 
-    public init(controller: FanControlController, onMenuStateChanged: @escaping () -> Void = {}) {
+    public init(
+        controller: FanControlController,
+        onMenuStateChanged: @escaping () -> Void = {},
+        onEnableModule: (() -> Void)? = nil
+    ) {
         self.controller = controller
         self.onMenuStateChanged = onMenuStateChanged
+        self.onEnableModule = onEnableModule
     }
 
     private var cfg: FanControlConfig { configStore.config.fanControl }
@@ -67,19 +74,27 @@ public struct FanSettingsView: View {
 
                 Spacer()
 
-                if !snap.fans.isEmpty {
-                    Button("全部自动") {
-                        controller.applyAutoPreset()
-                        onMenuStateChanged()
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
+                if cfg.enabled {
+                    if !snap.fans.isEmpty {
+                        Button("全部自动") {
+                            controller.applyAutoPreset()
+                            onMenuStateChanged()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
 
-                    Button("全速散热") {
-                        controller.applyFullBlastPreset()
-                        onMenuStateChanged()
+                        Button("全速散热") {
+                            controller.applyFullBlastPreset()
+                            onMenuStateChanged()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
                     }
-                    .buttonStyle(.bordered)
+                } else if let onEnableModule {
+                    Button("开启风扇与温控") {
+                        onEnableModule()
+                    }
+                    .buttonStyle(.borderedProminent)
                     .controlSize(.small)
                 }
 

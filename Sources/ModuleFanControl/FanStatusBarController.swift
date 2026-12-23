@@ -34,7 +34,7 @@ public final class FanStatusBarController: NSObject, NSPopoverDelegate {
     }
 
     public func start() {
-        guard !isStarted else { return }
+        guard !isStarted, ConfigStore.shared.config.fanControl.enabled else { return }
         isStarted = true
 
         ConfigStore.shared.$config
@@ -177,6 +177,7 @@ public final class FanStatusBarController: NSObject, NSPopoverDelegate {
     }
 
     public func togglePopover(from button: NSButton? = nil) {
+        guard isStarted, ConfigStore.shared.config.fanControl.enabled else { return }
         if let pop = popover, pop.isShown {
             pop.performClose(nil)
             return

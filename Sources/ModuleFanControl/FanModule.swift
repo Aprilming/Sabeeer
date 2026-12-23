@@ -14,37 +14,59 @@ public final class FanControlModule: ToolModule {
     public let statusBarController: FanStatusBarController
     private let onOpenSettings: (() -> Void)?
     private let onMenuChanged: (() -> Void)?
+    private let onEnableRequested: (() -> Void)?
 
     public var isEnabled: Bool {
         get { ConfigStore.shared.config.fanControl.enabled }
         set { ConfigStore.shared.config.fanControl.enabled = newValue }
     }
 
-    public init(onOpenSettings: (() -> Void)? = nil, onMenuChanged: (() -> Void)? = nil) {
+    public init(
+        onOpenSettings: (() -> Void)? = nil,
+        onMenuChanged: (() -> Void)? = nil,
+        onEnableRequested: (() -> Void)? = nil
+    ) {
         self.onOpenSettings = onOpenSettings
         self.onMenuChanged = onMenuChanged
+        self.onEnableRequested = onEnableRequested
         self.statusBarController = FanStatusBarController(controller: controller)
         self.statusBarController.onOpenSettings = onOpenSettings
         self.statusBarController.onMenuStateChanged = onMenuChanged
     }
 
     public func start() {
+        guard isEnabled else { return }
         controller.start()
         statusBarController.start()
     }
 
     public func stop() {
         statusBarController.stop()
-        controller.stop()
+        // 注册表在关闭模块时调用本方法，此时 isEnabled 已为 false，显式告知控制器需要恢复自动控速。
+        controller.stop(deactivatingModule: !isEnabled)
     }
 
     public func makeSettingsView() -> AnyView {
-        AnyView(FanSettingsView(controller: controller) { [weak self] in
-            self?.onMenuChanged?()
-        })
+        AnyView(FanSettingsView(
+            controller: controller,
+            onMenuStateChanged: { [weak self] in
+                self?.onMenuChanged?()
+            },
+            onEnableModule: { [weak self] in
+                guard let self else { return }
+                if let onEnableRequested = self.onEnableRequested {
+                    onEnableRequested()
+                } else {
+                    self.isEnabled = true
+                    self.start()
+                    self.onMenuChanged?()
+                }
+            }
+        ))
     }
 
     public func makeMenuBarItems() -> [NSMenuItem] {
+        guard isEnabled else { return [] }
         let cfg = ConfigStore.shared.config.fanControl
         let snap = controller.snapshot
         var items: [NSMenuItem] = []

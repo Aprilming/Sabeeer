@@ -63,6 +63,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             },
             onMenuChanged: { [weak self] in
                 self?.rebuildMenu()
+            },
+            onEnableRequested: { [weak self] in
+                self?.registry.setEnabled(true, for: "fan_control")
+                self?.rebuildMenu()
             }
         ))
         registry.register(LaunchpadModule(

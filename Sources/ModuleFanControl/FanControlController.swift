@@ -25,10 +25,13 @@ public final class FanControlController: ObservableObject {
     private var cancellables: Set<AnyCancellable> = []
     private var workspaceObservers: [NSObjectProtocol] = []
     private var isPolling = false
+    private var pollTask: Task<Void, Never>?
     private var applyTask: Task<Void, Never>?
     private var helperProbeTask: Task<Void, Never>?
     /// 递增的代次：每次 start()/stop() 都会换新，用于丢弃关闭/重开前后的在途异步结果。
     private var sessionGeneration: UInt64 = 0
+    /// 当前持有的遥测采集会话令牌：只有真正采集过才需要断开 SMC / HID 连接。
+    private var telemetrySession: UInt64?
 
     /// Tracks the last manual RPM sent per fan to avoid rapid micro-oscillations.
     private var lastAppliedSpecs: [Int: FanHelperTargetSpec] = [:]
@@ -80,7 +83,7 @@ public final class FanControlController: ObservableObject {
     // MARK: - Lifecycle
 
     public func start() {
-        guard !isStarted else { return }
+        guard !isStarted, config.enabled else { return }
         isStarted = true
         sessionGeneration &+= 1
 
@@ -89,6 +92,12 @@ public final class FanControlController: ObservableObject {
             .removeDuplicates()
             .sink { [weak self] newCfg in
                 guard let self else { return }
+                if !newCfg.enabled {
+                    // ConfigStore 的 @Published 在 willSet 阶段触发 sink，此刻读取 config.enabled 仍是旧值 true，
+                    // 因此必须显式告知 stop() 这是「模块被关闭」，否则 restoreAutoOnQuit == false 时不会恢复自动控速。
+                    self.stop(deactivatingModule: true)
+                    return
+                }
                 if abs(newCfg.pollIntervalSeconds - self.currentPollInterval) > 0.05 {
                     self.rescheduleTimer(interval: newCfg.pollIntervalSeconds)
                 }
@@ -103,23 +112,36 @@ public final class FanControlController: ObservableObject {
         rescheduleTimer(interval: config.pollIntervalSeconds)
     }
 
-    public func stop() {
-        guard isStarted else { return }
+    /// - Parameter deactivatingModule: 由关闭模块（而非退出应用）触发时为 true，
+    ///   此时无条件恢复系统自动控速，不受 `restoreAutoOnQuit` 影响。
+    public func stop(deactivatingModule: Bool = false) {
+        let wasStarted = isStarted
         isStarted = false
         sessionGeneration &+= 1
         pollTimer?.invalidate()
         pollTimer = nil
         cancellables.removeAll()
         removeWorkspaceObservers()
+        pollTask?.cancel()
+        pollTask = nil
         applyTask?.cancel()
         applyTask = nil
         helperProbeTask?.cancel()
         helperProbeTask = nil
 
-        if config.restoreAutoOnQuit && (hasEverAppliedManual || config.hasManualControlActive) && canWriteFanControl {
+        // 模块被关闭时（无论 sink 还是注册表触发）必须恢复系统自动控速；退出应用时仍由 restoreAutoOnQuit 决定。
+        let shouldRestoreFans = deactivatingModule || !config.enabled || config.restoreAutoOnQuit
+        if wasStarted && shouldRestoreFans && (hasEverAppliedManual || config.hasManualControlActive) && canWriteFanControl {
             FanHelperClient.shared.resetFansSyncBestEffort()
             hasEverAppliedManual = false
             lastAppliedSpecs.removeAll()
+        }
+
+        // 结束遥测会话并排队断开 SMC / IOHID 连接：主线程只切状态，断开动作在后台串行队列里
+        // 排在在途采集之后执行，既不阻塞 UI，也不会在关闭后残留硬件句柄。
+        if telemetrySession != nil {
+            telemetrySession = nil
+            FanTelemetryService.shared.endSession()
         }
 
         // 模块彻底关闭后清理残留的探测与监控状态，避免设置页再次渲染时误显示活跃状态。
@@ -142,6 +164,11 @@ public final class FanControlController: ObservableObject {
     }
 
     private func rescheduleTimer(interval: Double) {
+        guard isStarted, config.enabled else {
+            pollTimer?.invalidate()
+            pollTimer = nil
+            return
+        }
         let clamped = min(max(interval, 1.0), 10.0)
         currentPollInterval = clamped
         pollTimer?.invalidate()
@@ -161,11 +188,13 @@ public final class FanControlController: ObservableObject {
         guard !isPolling else { return }
         isPolling = true
         let generation = sessionGeneration
+        let session = ensureTelemetrySession()
 
-        Task { [weak self] in
-            let snap = await Task.detached(priority: .utility) {
-                FanTelemetryService.shared.captureSnapshot()
-            }.value
+        pollTask?.cancel()
+        pollTask = Task { [weak self] in
+            // 采集在 FanTelemetryService 的后台串行队列上执行，MainActor 只等待结果；
+            // 模块被关闭时会话立即失效，在途采集直接早退且不会重开硬件句柄。
+            let snap = await FanTelemetryService.shared.captureSnapshot(session: session)
 
             guard let self else { return }
             // 代次不匹配说明期间已 stop()/start()，陈旧结果直接丢弃，不能改写新会话状态。
@@ -175,6 +204,7 @@ public final class FanControlController: ObservableObject {
                 return
             }
             self.isPolling = false
+            guard !Task.isCancelled else { return }
             self.snapshot = snap
 
             // Periodically re-check helper status if installed but not yet connected
@@ -184,6 +214,13 @@ public final class FanControlController: ObservableObject {
 
             self.evaluateAndApplyFans(force: forceApply)
         }
+    }
+
+    private func ensureTelemetrySession() -> UInt64 {
+        if let existing = telemetrySession { return existing }
+        let session = FanTelemetryService.shared.beginSession()
+        telemetrySession = session
+        return session
     }
 
     public func refreshHelperStatus(silent: Bool = false) {
@@ -243,6 +280,7 @@ public final class FanControlController: ObservableObject {
         let cfg = config
         guard cfg.enabled, isStarted else {
             computedTargetRPMs = [:]
+            overheatProtectionActive = false
             return
         }
         let generation = sessionGeneration

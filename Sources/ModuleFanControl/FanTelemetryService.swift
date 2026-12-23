@@ -246,6 +246,19 @@ public final class FanTelemetryService: @unchecked Sendable {
     public static let shared = FanTelemetryService()
 
     private let lock = NSLock()
+
+    /// 硬件 I/O 串行队列：采集与断开都在这里排队执行，保证「先结束在途采集、再关闭句柄」的顺序，
+    /// 同时让主线程关闭模块时无需等待可能耗时很久的 SMC 枚举 / IOHID 释放。
+    private let hardwareQueue = DispatchQueue(label: "com.ming.sabeeer.fan.telemetry.hardware", qos: .utility)
+
+    /// 采集会话状态专用小锁：只做 O(1) 读写，绝不跨硬件 I/O 持有。
+    /// 锁序固定为 `lock` → `sessionLock`。
+    private let sessionLock = NSLock()
+    /// 会话代次：`beginSession()` / `endSession()` 都会换新，用于作废关闭前在途的采集。
+    private var sessionGeneration: UInt64 = 0
+    /// 当前是否处于已开启的采集会话中（模块停用后为 false）。
+    private var sessionIsOpen = false
+
     private var smcConn: io_connect_t = 0
     private var keyMetaCache: [String: SMCKeyMeta] = [:]
     private var discoveredTempKeys: [String] = []
@@ -284,22 +297,66 @@ public final class FanTelemetryService: @unchecked Sendable {
     }
 
     deinit {
+        sessionLock.lock()
+        sessionIsOpen = false
+        sessionGeneration &+= 1
+        sessionLock.unlock()
         lock.lock()
-        cachedHIDClient = nil
-        if smcConn != 0 {
-            IOServiceClose(smcConn)
-            smcConn = 0
-        }
+        closeHardwareLocked()
+        clearSensorCacheLocked()
         lock.unlock()
     }
 
-    public func captureSnapshot() -> FanTelemetrySnapshot {
+    // MARK: - Sampling Session (hardware connection lifetime)
+
+    /// 开启一轮采集会话并返回会话令牌；模块关闭后重新开启时会换新令牌。
+    public func beginSession() -> UInt64 {
+        sessionLock.lock()
+        defer { sessionLock.unlock() }
+        sessionGeneration &+= 1
+        sessionIsOpen = true
+        return sessionGeneration
+    }
+
+    /// 结束当前会话：立即作废在途与后续采集（主线程只做 O(1) 状态切换，不碰硬件锁），
+    /// 真正的 SMC / IOHID 断开动作排到后台串行队列，等所有在途采集结束后再执行。
+    public func endSession() {
+        sessionLock.lock()
+        sessionIsOpen = false
+        sessionGeneration &+= 1
+        let shutdownGeneration = sessionGeneration
+        sessionLock.unlock()
+
+        hardwareQueue.async { [weak self] in
+            self?.performDisconnect(shutdownGeneration: shutdownGeneration)
+        }
+    }
+
+    /// 在后台串行队列上采集一次快照。会话已结束（模块关闭）时立刻返回空快照，
+    /// 并且不会重新打开 SMC / IOHID 句柄。
+    public func captureSnapshot(session: UInt64) async -> FanTelemetrySnapshot {
+        await withCheckedContinuation { continuation in
+            hardwareQueue.async {
+                continuation.resume(returning: self.captureSnapshotOnHardwareQueue(session: session))
+            }
+        }
+    }
+
+    private func captureSnapshotOnHardwareQueue(session: UInt64) -> FanTelemetrySnapshot {
+        // 会话已关闭：直接早退，绝不重新打开任何硬件句柄。
+        guard isSessionCurrent(session) else { return .empty }
+
         lock.lock()
         defer { lock.unlock() }
+        // 拿到硬件锁后再校验一次：断开任务可能刚好排在这之前。
+        guard isSessionCurrent(session) else { return .empty }
 
-        let connected = ensureSMCConnectedLocked()
-        let fans = connected ? readFansLocked() : []
-        let sensors = readAllSensorsLocked(smcConnected: connected)
+        let connected = ensureSMCConnectedLocked(session: session)
+        let fans = connected ? readFansLocked(session: session) : []
+        let sensors = readAllSensorsLocked(smcConnected: connected, session: session)
+
+        // 采集途中模块被关闭：丢弃半成品，已打开的句柄交给排队中的断开任务清理。
+        guard isSessionCurrent(session) else { return .empty }
 
         return FanTelemetrySnapshot(
             fans: fans,
@@ -311,11 +368,51 @@ public final class FanTelemetryService: @unchecked Sendable {
         )
     }
 
+    private func performDisconnect(shutdownGeneration: UInt64) {
+        lock.lock()
+        defer { lock.unlock() }
+        // 传感器键缓存无论是否有新会话都可以安全清空，下次采集会重新发现。
+        clearSensorCacheLocked()
+        // 期间若已开启新会话，句柄归新会话所有，不能关掉。
+        guard isShutdownCurrent(shutdownGeneration) else { return }
+        closeHardwareLocked()
+    }
+
+    private func closeHardwareLocked() {
+        cachedHIDClient = nil
+        if smcConn != 0 {
+            IOServiceClose(smcConn)
+            smcConn = 0
+        }
+    }
+
+    private func clearSensorCacheLocked() {
+        keyMetaCache.removeAll()
+        discoveredTempKeys.removeAll()
+        hasDiscoveredTempKeys = false
+    }
+
+    /// 会话令牌是否仍属于当前开启中的会话。
+    private func isSessionCurrent(_ session: UInt64) -> Bool {
+        sessionLock.lock()
+        defer { sessionLock.unlock() }
+        return sessionIsOpen && sessionGeneration == session
+    }
+
+    /// 是否仍停留在同一次关闭状态（期间没有重新开启会话）。
+    private func isShutdownCurrent(_ shutdownGeneration: UInt64) -> Bool {
+        sessionLock.lock()
+        defer { sessionLock.unlock() }
+        return !sessionIsOpen && sessionGeneration == shutdownGeneration
+    }
+
     // MARK: - Low-Level AppleSMC Helpers
 
     @discardableResult
-    private func ensureSMCConnectedLocked() -> Bool {
+    private func ensureSMCConnectedLocked(session: UInt64) -> Bool {
         if smcConn != 0 { return true }
+        // 会话已关闭时不再重开 SMC 连接，避免关闭瞬间重新占用硬件句柄。
+        guard isSessionCurrent(session) else { return false }
         let service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AppleSMC"))
         guard service != 0 else { return false }
         var conn: io_connect_t = 0
@@ -421,7 +518,7 @@ public final class FanTelemetryService: @unchecked Sendable {
 
     // MARK: - Fan Discovery & Reading
 
-    private func readFansLocked() -> [FanHardwareInfo] {
+    private func readFansLocked(session: UInt64) -> [FanHardwareInfo] {
         guard let rawCount = readNumericLocked("FNum") else { return [] }
         let count = min(max(Int(rawCount.rounded()), 0), 8)
         guard count > 0 else { return [] }
@@ -430,6 +527,8 @@ public final class FanTelemetryService: @unchecked Sendable {
         var result: [FanHardwareInfo] = []
 
         for idx in 0..<count {
+            // 会话中途被关闭：立刻停止后续 SMC 读取。
+            guard isSessionCurrent(session) else { return [] }
             let current = max(0.0, readNumericLocked("F\(idx)Ac") ?? 0.0)
             let minRPM = max(200.0, readNumericLocked("F\(idx)Mn") ?? 1000.0)
             let maxRPM = max(minRPM + 500.0, readNumericLocked("F\(idx)Mx") ?? 5000.0)
@@ -487,7 +586,7 @@ public final class FanTelemetryService: @unchecked Sendable {
 
     // MARK: - Temperature Sensors (AppleSMC + IOHID + AppleSmartBattery)
 
-    private func discoverSMCTempKeysLocked() {
+    private func discoverSMCTempKeysLocked(session: UInt64) {
         guard !hasDiscoveredTempKeys else { return }
         hasDiscoveredTempKeys = true
 
@@ -497,6 +596,12 @@ public final class FanTelemetryService: @unchecked Sendable {
         keys.reserveCapacity(160)
 
         for idx in 0..<total {
+            // 会话中途被关闭：放弃本轮发现，且不缓存半成品结果（下次新会话重新发现）。
+            if idx % 32 == 0, !isSessionCurrent(session) {
+                discoveredTempKeys = []
+                hasDiscoveredTempKeys = false
+                return
+            }
             var inp = SMCParamStruct()
             inp.data8 = kSMCGetKeyFromIndex
             inp.data32 = UInt32(idx)
@@ -511,7 +616,7 @@ public final class FanTelemetryService: @unchecked Sendable {
         discoveredTempKeys = keys.sorted()
     }
 
-    private func readAllSensorsLocked(smcConnected: Bool) -> [ThermalSensorInfo] {
+    private func readAllSensorsLocked(smcConnected: Bool, session: UInt64) -> [ThermalSensorInfo] {
         var rawSensors: [ThermalSensorInfo] = []
 
         var cpuTemps: [Double] = []
@@ -522,15 +627,19 @@ public final class FanTelemetryService: @unchecked Sendable {
         var batteryTemps: [Double] = []
 
         // 1. AppleSMC temperature sensors
-        if smcConnected {
-            discoverSMCTempKeysLocked()
+        if smcConnected, isSessionCurrent(session) {
+            discoverSMCTempKeysLocked(session: session)
             var pCorePrimaryCount = 0
             var eCorePrimaryCount = 0
             var gpuPrimaryCount = 0
             var socPrimaryCount = 0
             var pmuPrimaryCount = 0
 
+            var iterIndex = 0
             for key in discoveredTempKeys {
+                iterIndex += 1
+                // 长循环每 32 个键校验一次会话，停用后立刻退出，避免继续占用 SMC。
+                if iterIndex % 32 == 0, !isSessionCurrent(session) { break }
                 guard let temp = readNumericLocked(key), temp > 10.0 && temp < 125.0 else { continue }
                 let meta = classifySMCSensor(
                     key: key,
@@ -571,7 +680,7 @@ public final class FanTelemetryService: @unchecked Sendable {
         }
 
         // 2. IOHIDEventSystemClient Apple Silicon thermal sensors
-        let hidSensors = readIOHIDThermalSensors()
+        let hidSensors = isSessionCurrent(session) ? readIOHIDThermalSensors(session: session) : []
         var hidPMUCount = 0
         for (product, temp) in hidSensors {
             let lower = product.lowercased()
@@ -610,7 +719,7 @@ public final class FanTelemetryService: @unchecked Sendable {
         }
 
         // 3. AppleSmartBattery temperature (MacBooks)
-        if let battTemp = readAppleSmartBatteryTempCelsius() {
+        if isSessionCurrent(session), let battTemp = readAppleSmartBatteryTempCelsius() {
             batteryTemps.append(battTemp)
             rawSensors.append(ThermalSensorInfo(
                 id: "iokit:battery",
@@ -947,7 +1056,7 @@ public final class FanTelemetryService: @unchecked Sendable {
         }
     }
 
-    private func readIOHIDThermalSensors() -> [(String, Double)] {
+    private func readIOHIDThermalSensors(session: UInt64) -> [(String, Double)] {
         guard let create = hidCreate,
               let setMatching = hidSetMatching,
               let copyServices = hidCopyServices,
@@ -955,6 +1064,8 @@ public final class FanTelemetryService: @unchecked Sendable {
               let copyEvent = hidCopyEvent,
               let getFloat = hidGetFloatValue
         else { return [] }
+        // 会话已关闭：不创建也不复用 IOHID 客户端。
+        guard isSessionCurrent(session) else { return [] }
 
         let client: CFTypeRef
         if let existing = cachedHIDClient {
@@ -971,7 +1082,9 @@ public final class FanTelemetryService: @unchecked Sendable {
 
         var results: [(String, Double)] = []
         results.reserveCapacity(services.count)
-        for svc in services {
+        for (svcIndex, svc) in services.enumerated() {
+            // 服务数量较多时同样支持中途退出，防止关闭后仍长时间占用 IOHID。
+            if svcIndex % 16 == 0, !isSessionCurrent(session) { return [] }
             guard let product = copyProperty(svc, "Product" as CFString)?.takeRetainedValue() as? String, !product.isEmpty else {
                 continue
             }
