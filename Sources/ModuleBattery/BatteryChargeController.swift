@@ -247,7 +247,34 @@ public final class BatteryChargeController: ObservableObject {
         evaluateAndApplyControl(forceApply: true)
     }
 
-    public func installHelper() {
+    /// Toggles charging control; when enabling on a Mac with a battery and no running helper,
+    /// automatically prompts for administrator authorization to install & start the helper in one click.
+    public func setChargingControlEnabled(_ enabled: Bool, onStateChanged: (() -> Void)? = nil) {
+        ConfigStore.shared.config.battery.chargingControlEnabled = enabled
+        onStateChanged?()
+
+        guard enabled else {
+            evaluateAndApplyControl(forceApply: true)
+            return
+        }
+
+        refreshSnapshot()
+        guard snapshot.hasBattery else {
+            evaluateAndApplyControl(forceApply: true)
+            return
+        }
+
+        if !helperRunning && !isBusyWithHelper {
+            installHelper(revertControlOnCancelOrFailure: !nativeMCLSupported, onComplete: onStateChanged)
+        } else {
+            evaluateAndApplyControl(forceApply: true)
+        }
+    }
+
+    public func installHelper(
+        revertControlOnCancelOrFailure: Bool = false,
+        onComplete: (() -> Void)? = nil
+    ) {
         guard !isBusyWithHelper else { return }
         isBusyWithHelper = true
         errorMessage = nil
@@ -259,7 +286,7 @@ public final class BatteryChargeController: ObservableObject {
             switch result {
             case .success:
                 // Give LaunchDaemon a moment to bind the socket
-                for _ in 0..<10 {
+                for _ in 0..<15 {
                     try? await Task.sleep(nanoseconds: 200_000_000)
                     if let resp = await self.helperClient.fetchCapabilities(), resp.ok {
                         self.helperInstalled = true
@@ -274,12 +301,21 @@ public final class BatteryChargeController: ObservableObject {
                     self.feedbackMessage = "充电控制插件已安装并启动"
                 } else {
                     self.errorMessage = "插件已安装，但未能建立连接，请稍后点击刷新状态"
+                    if revertControlOnCancelOrFailure {
+                        ConfigStore.shared.config.battery.chargingControlEnabled = false
+                    }
                 }
                 self.evaluateAndApplyControl(forceApply: true)
+                onComplete?()
 
             case .failure(let err):
                 self.isBusyWithHelper = false
                 self.errorMessage = err.localizedDescription
+                if revertControlOnCancelOrFailure {
+                    ConfigStore.shared.config.battery.chargingControlEnabled = false
+                }
+                self.evaluateAndApplyControl(forceApply: true)
+                onComplete?()
             }
         }
     }

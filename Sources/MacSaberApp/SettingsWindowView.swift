@@ -138,6 +138,51 @@ struct GeneralSettingsView: View {
                     .padding(6)
                 }
 
+                // Module Dashboard
+                GroupBox("工具模块总览") {
+                    VStack(spacing: 10) {
+                        ForEach(registry.modules, id: \.id) { module in
+                            HStack(spacing: 12) {
+                                Image(systemName: module.symbolName)
+                                    .font(.title2)
+                                    .foregroundStyle(module.isEnabled ? Color.accentColor : Color.secondary)
+                                    .frame(width: 32)
+
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(module.displayName)
+                                        .font(.headline)
+                                    Text(module.subtitle)
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+
+                                Spacer()
+
+                                Button("配置") {
+                                    onSelectModule(module.id)
+                                }
+                                .buttonStyle(.bordered)
+
+                                Toggle("", isOn: Binding(
+                                    get: { module.isEnabled },
+                                    set: { newValue in
+                                        registry.setEnabled(newValue, for: module.id)
+                                        onModulesChanged()
+                                    }
+                                ))
+                                .labelsHidden()
+                                .toggleStyle(.switch)
+                            }
+                            .padding(.vertical, 4)
+
+                            if module.id != registry.modules.last?.id {
+                                Divider()
+                            }
+                        }
+                    }
+                    .padding(6)
+                }
+
                 // Software Update
                 GroupBox("软件更新") {
                     UpdateSettingsSection()
@@ -237,51 +282,6 @@ struct GeneralSettingsView: View {
                 GroupBox("空间占用") {
                     StorageInfoSection()
                         .padding(6)
-                }
-
-                // Module Dashboard
-                GroupBox("工具模块总览") {
-                    VStack(spacing: 10) {
-                        ForEach(registry.modules, id: \.id) { module in
-                            HStack(spacing: 12) {
-                                Image(systemName: module.symbolName)
-                                    .font(.title2)
-                                    .foregroundStyle(module.isEnabled ? Color.accentColor : Color.secondary)
-                                    .frame(width: 32)
-
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(module.displayName)
-                                        .font(.headline)
-                                    Text(module.subtitle)
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                }
-
-                                Spacer()
-
-                                Button("配置") {
-                                    onSelectModule(module.id)
-                                }
-                                .buttonStyle(.bordered)
-
-                                Toggle("", isOn: Binding(
-                                    get: { module.isEnabled },
-                                    set: { newValue in
-                                        registry.setEnabled(newValue, for: module.id)
-                                        onModulesChanged()
-                                    }
-                                ))
-                                .labelsHidden()
-                                .toggleStyle(.switch)
-                            }
-                            .padding(.vertical, 4)
-
-                            if module.id != registry.modules.last?.id {
-                                Divider()
-                            }
-                        }
-                    }
-                    .padding(6)
                 }
             }
             .padding(20)

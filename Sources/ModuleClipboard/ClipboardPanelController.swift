@@ -89,6 +89,9 @@ public final class ClipboardPanelController: NSObject, NSMenuDelegate {
         viewModel.onClose = { [weak self] in
             self?.hide()
         }
+        viewModel.onFocusSearchField = { [weak self] in
+            self?.focusSearchField()
+        }
     }
 
     private func setupPanel() {
@@ -106,6 +109,7 @@ public final class ClipboardPanelController: NSObject, NSMenuDelegate {
         p.hasShadow = true
         p.hidesOnDeactivate = false
         p.isMovableByWindowBackground = false
+        p.autorecalculatesKeyViewLoop = false
 
         p.onKeyDown = { [weak self] event in
             self?.handleKeyDown(event) ?? false
@@ -178,13 +182,18 @@ public final class ClipboardPanelController: NSObject, NSMenuDelegate {
         panel.setFrameOrigin(startOrigin)
         panel.alphaValue = 0.0
         panel.makeKeyAndOrderFront(nil)
+        panel.makeFirstResponder(nil)
+        DispatchQueue.main.async { [weak self] in
+            guard let self, !self.viewModel.isSearchActive else { return }
+            self.panel?.makeFirstResponder(nil)
+        }
 
         let duration: TimeInterval = (cfg.displayStyle == .edgeDock) ? 0.18 : 0.14
         NSAnimationContext.runAnimationGroup { ctx in
             ctx.duration = reduceMotion ? 0.11 : duration
             ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.2, 0.9, 0.25, 1.0)
             if startOrigin != targetFrame.origin {
-                panel.animator().setFrameOrigin(targetFrame.origin)
+                panel.animator().setFrame(targetFrame, display: true)
             }
             panel.animator().alphaValue = 1.0
         }
@@ -212,10 +221,11 @@ public final class ClipboardPanelController: NSObject, NSMenuDelegate {
 
         if cfg.displayStyle == .edgeDock && !reduceMotion {
             let endOrigin = offscreenOrigin(for: panel.frame, edge: cfg.edgePosition, distance: 28)
+            let endFrame = NSRect(origin: endOrigin, size: panel.frame.size)
             NSAnimationContext.runAnimationGroup({ ctx in
                 ctx.duration = 0.13
                 ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.4, 0.0, 1.0, 1.0)
-                panel.animator().setFrameOrigin(endOrigin)
+                panel.animator().setFrame(endFrame, display: true)
                 panel.animator().alphaValue = 0.0
             }, completionHandler: { [weak self] in
                 Task { @MainActor [weak self] in
@@ -500,7 +510,7 @@ public final class ClipboardPanelController: NSObject, NSMenuDelegate {
         if flags.contains(.command) {
             switch keyCode {
             case 3: // Cmd+F -> Search
-                viewModel.isSearchActive = true
+                viewModel.activateSearch()
                 return true
             case 8: // Cmd+C -> Copy only
                 if let item = viewModel.selectedItem {
@@ -543,6 +553,42 @@ public final class ClipboardPanelController: NSObject, NSMenuDelegate {
         }
 
         return false
+    }
+
+    private func focusSearchField() {
+        let attemptFocus: () -> Bool = { [weak self] in
+            guard let self, let panel = self.panel, let root = self.hostingView else { return false }
+            root.layoutSubtreeIfNeeded()
+            guard let textField = Self.firstEditableTextField(in: root) else { return false }
+            if !panel.isKeyWindow {
+                panel.makeKeyAndOrderFront(nil)
+            }
+            panel.makeFirstResponder(textField)
+            if let editor = textField.currentEditor() {
+                editor.selectedRange = NSRange(location: 0, length: (textField.stringValue as NSString).length)
+            }
+            return true
+        }
+
+        DispatchQueue.main.async {
+            if !attemptFocus() {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+                    _ = attemptFocus()
+                }
+            }
+        }
+    }
+
+    private static func firstEditableTextField(in view: NSView) -> NSTextField? {
+        if let tf = view as? NSTextField, tf.isEditable, !tf.isHiddenOrHasHiddenAncestor {
+            return tf
+        }
+        for sub in view.subviews {
+            if let found = firstEditableTextField(in: sub) {
+                return found
+            }
+        }
+        return nil
     }
 
     private static func digitFromKeyCode(_ keyCode: UInt16) -> Int? {

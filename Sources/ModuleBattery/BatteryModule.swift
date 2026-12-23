@@ -93,8 +93,10 @@ public final class BatteryModule: ToolModule {
     }
 
     @objc private func handleToggleChargingControl() {
-        ConfigStore.shared.config.battery.chargingControlEnabled.toggle()
-        onMenuChanged?()
+        let next = !ConfigStore.shared.config.battery.chargingControlEnabled
+        controller.setChargingControlEnabled(next) { [weak self] in
+            self?.onMenuChanged?()
+        }
     }
 
     @objc private func handleToggleTopUp() {

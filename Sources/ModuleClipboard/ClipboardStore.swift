@@ -206,8 +206,16 @@ public final class ClipboardStore: ObservableObject {
         saveHistory()
     }
 
-    private func trimHistory() {
-        let limit = max(20, ConfigStore.shared.config.clipboard.maxHistoryCount)
+    public func enforceHistoryLimit() {
+        if trimHistory() {
+            saveHistory()
+        }
+    }
+
+    @discardableResult
+    private func trimHistory() -> Bool {
+        let limit = ConfigStore.shared.config.clipboard.maxHistoryCount
+        guard limit > 0 else { return false }
         var nonPinnedCount = 0
         var removedItems: [ClipboardItem] = []
 
@@ -227,6 +235,7 @@ public final class ClipboardStore: ObservableObject {
         for removed in removedItems {
             deleteImageFileIfNeeded(for: removed)
         }
+        return !removedItems.isEmpty
     }
 
     // MARK: - Copy & Paste

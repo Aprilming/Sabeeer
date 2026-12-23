@@ -3,6 +3,19 @@ import MacSaberCore
 import MacSaberShared
 import SwiftUI
 
+// MARK: - Focus Ring Helper
+
+private extension View {
+    @ViewBuilder
+    func disableSystemFocusRing() -> some View {
+        if #available(macOS 14.0, *) {
+            self.focusEffectDisabled()
+        } else {
+            self
+        }
+    }
+}
+
 // MARK: - Native Right-Click Bridge
 
 struct RightClickOverlay: NSViewRepresentable {
@@ -52,6 +65,7 @@ struct ClipboardEdgeContentView: View {
     @ObservedObject var viewModel: ClipboardPanelViewModel
     @ObservedObject private var configStore = ConfigStore.shared
     @Environment(\.colorScheme) private var colorScheme
+    @FocusState private var isSearchFocused: Bool
 
     private var edge: ClipboardEdgePosition {
         configStore.config.clipboard.edgePosition
@@ -96,6 +110,11 @@ struct ClipboardEdgeContentView: View {
         }
         .animation(.easeOut(duration: 0.14), value: viewModel.previewItem?.id)
         .animation(.easeOut(duration: 0.16), value: viewModel.toastMessage)
+        .onChange(of: viewModel.searchFocusToken) { _ in
+            DispatchQueue.main.async {
+                isSearchFocused = true
+            }
+        }
     }
 
     private var topBar: some View {
@@ -114,7 +133,14 @@ struct ClipboardEdgeContentView: View {
                         .textFieldStyle(.plain)
                         .font(.system(size: 13))
                         .frame(width: isHorizontal ? 180 : 120)
+                        .focused($isSearchFocused)
+                        .onAppear {
+                            DispatchQueue.main.async {
+                                isSearchFocused = true
+                            }
+                        }
                     Button {
+                        isSearchFocused = false
                         viewModel.searchQuery = ""
                         viewModel.isSearchActive = false
                     } label: {
@@ -123,6 +149,7 @@ struct ClipboardEdgeContentView: View {
                             .foregroundStyle(.secondary)
                     }
                     .buttonStyle(.plain)
+                    .disableSystemFocusRing()
                 }
                 .padding(.horizontal, 10)
                 .padding(.vertical, 5)
@@ -130,10 +157,14 @@ struct ClipboardEdgeContentView: View {
                     RoundedRectangle(cornerRadius: 8)
                         .fill(Color.primary.opacity(0.08))
                 )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8)
+                        .stroke(isSearchFocused ? Color.accentColor.opacity(0.65) : Color.clear, lineWidth: 1.2)
+                )
             } else {
                 Button {
                     withAnimation(.easeOut(duration: 0.14)) {
-                        viewModel.isSearchActive = true
+                        viewModel.activateSearch()
                     }
                 } label: {
                     Image(systemName: "magnifyingglass")
@@ -146,6 +177,7 @@ struct ClipboardEdgeContentView: View {
                         )
                 }
                 .buttonStyle(.plain)
+                .disableSystemFocusRing()
                 .help("搜索剪贴板 (⌘F)")
             }
 
@@ -182,9 +214,11 @@ struct ClipboardEdgeContentView: View {
                             .background(Circle().fill(Color.primary.opacity(0.06)))
                     }
                     .buttonStyle(.plain)
+                    .disableSystemFocusRing()
                     .help("新建收藏夹")
                 }
             }
+            .fixedSize(horizontal: false, vertical: true)
             .frame(maxWidth: isHorizontal ? 460 : .infinity)
 
             if isHorizontal {
@@ -203,6 +237,7 @@ struct ClipboardEdgeContentView: View {
                         .background(RoundedRectangle(cornerRadius: 6).fill(Color.primary.opacity(0.05)))
                 }
                 .buttonStyle(.plain)
+                .disableSystemFocusRing()
                 .help("切换为跟随鼠标浮动小长条")
 
                 Menu {
@@ -251,6 +286,7 @@ struct ClipboardEdgeContentView: View {
                 .menuStyle(.borderlessButton)
                 .menuIndicator(.hidden)
                 .frame(width: 26, height: 26)
+                .disableSystemFocusRing()
                 .help("更多选项")
             }
         }
@@ -287,6 +323,7 @@ struct ClipboardEdgeContentView: View {
             )
         }
         .buttonStyle(.plain)
+        .disableSystemFocusRing()
     }
 
     @ViewBuilder
@@ -711,6 +748,7 @@ struct ClipboardCardView: View, Equatable {
 struct ClipboardFloatingStripView: View {
     @ObservedObject var viewModel: ClipboardPanelViewModel
     @ObservedObject private var configStore = ConfigStore.shared
+    @FocusState private var isSearchFocused: Bool
 
     var body: some View {
         ZStack {
@@ -724,6 +762,7 @@ struct ClipboardFloatingStripView: View {
                         TextField("搜索剪贴板...", text: $viewModel.searchQuery)
                             .textFieldStyle(.plain)
                             .font(.system(size: 12.5))
+                            .focused($isSearchFocused)
                         if !viewModel.searchQuery.isEmpty {
                             Button {
                                 viewModel.searchQuery = ""
@@ -733,6 +772,7 @@ struct ClipboardFloatingStripView: View {
                                     .foregroundStyle(.secondary)
                             }
                             .buttonStyle(.plain)
+                            .disableSystemFocusRing()
                         }
                     }
                     .padding(.horizontal, 9)
@@ -740,6 +780,10 @@ struct ClipboardFloatingStripView: View {
                     .background(
                         RoundedRectangle(cornerRadius: 8)
                             .fill(Color.primary.opacity(0.07))
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8)
+                            .stroke(isSearchFocused ? Color.accentColor.opacity(0.65) : Color.clear, lineWidth: 1.2)
                     )
 
                     Button {
@@ -752,6 +796,7 @@ struct ClipboardFloatingStripView: View {
                             .background(RoundedRectangle(cornerRadius: 6).fill(Color.primary.opacity(0.06)))
                     }
                     .buttonStyle(.plain)
+                    .disableSystemFocusRing()
                     .help("切换为贴边卡片样式")
 
                     Menu {
@@ -781,6 +826,7 @@ struct ClipboardFloatingStripView: View {
                     .menuStyle(.borderlessButton)
                     .menuIndicator(.hidden)
                     .frame(width: 24, height: 26)
+                    .disableSystemFocusRing()
                 }
                 .padding(.horizontal, 10)
                 .padding(.top, 10)
@@ -804,6 +850,7 @@ struct ClipboardFloatingStripView: View {
                     }
                     .padding(.horizontal, 10)
                 }
+                .fixedSize(horizontal: false, vertical: true)
                 .padding(.bottom, 6)
 
                 Divider().opacity(0.35)
@@ -908,6 +955,11 @@ struct ClipboardFloatingStripView: View {
         }
         .animation(.easeOut(duration: 0.14), value: viewModel.previewItem?.id)
         .animation(.easeOut(duration: 0.16), value: viewModel.toastMessage)
+        .onChange(of: viewModel.searchFocusToken) { _ in
+            DispatchQueue.main.async {
+                isSearchFocused = true
+            }
+        }
     }
 
     private func stripTab(title: String, dotColor: Color?, isSelected: Bool, action: @escaping () -> Void) -> some View {
@@ -927,6 +979,7 @@ struct ClipboardFloatingStripView: View {
             )
         }
         .buttonStyle(.plain)
+        .disableSystemFocusRing()
     }
 }
 

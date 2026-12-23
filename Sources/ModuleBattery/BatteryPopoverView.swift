@@ -59,8 +59,7 @@ public struct BatteryPopoverView: View {
                     Toggle("", isOn: Binding(
                         get: { configStore.config.battery.chargingControlEnabled },
                         set: { newValue in
-                            configStore.config.battery.chargingControlEnabled = newValue
-                            onMenuStateChanged()
+                            controller.setChargingControlEnabled(newValue, onStateChanged: onMenuStateChanged)
                         }
                     ))
                     .labelsHidden()

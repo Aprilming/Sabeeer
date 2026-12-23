@@ -33,6 +33,7 @@ public final class ClipboardPanelViewModel: ObservableObject {
         }
     }
     @Published public var isSearchActive: Bool = false
+    @Published public private(set) var searchFocusToken: UInt64 = 0
     @Published public var selectedIndex: Int = 0
     @Published public var previewItem: ClipboardItem? = nil
     @Published public var toastMessage: String? = nil
@@ -50,6 +51,7 @@ public final class ClipboardPanelViewModel: ObservableObject {
     public var onSwitchEdgePosition: ((ClipboardEdgePosition) -> Void)?
     public var onOpenSettings: (() -> Void)?
     public var onClose: (() -> Void)?
+    public var onFocusSearchField: (() -> Void)?
 
     private var itemsCancellable: AnyCancellable?
     private var toastTask: Task<Void, Never>?
@@ -180,6 +182,12 @@ public final class ClipboardPanelViewModel: ObservableObject {
             isRapidRepeat: isRapidRepeat,
             token: scrollToken
         )
+    }
+
+    public func activateSearch() {
+        isSearchActive = true
+        searchFocusToken &+= 1
+        onFocusSearchField?()
     }
 
     public func togglePreviewForSelected() {

@@ -219,8 +219,10 @@ public final class BatteryStatusBarController: NSObject, NSPopoverDelegate {
     }
 
     @objc private func menuToggleChargingControl() {
-        ConfigStore.shared.config.battery.chargingControlEnabled.toggle()
-        onMenuStateChanged?()
+        let next = !ConfigStore.shared.config.battery.chargingControlEnabled
+        controller.setChargingControlEnabled(next) { [weak self] in
+            self?.onMenuStateChanged?()
+        }
     }
 
     @objc private func menuToggleTopUp() {

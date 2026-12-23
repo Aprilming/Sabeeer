@@ -297,16 +297,20 @@ public final class BatteryHelperClient: @unchecked Sendable {
         }
 
         let shellCmd = """
-        launchctl bootout system/\(label) 2>/dev/null || true; \
-        mkdir -p /Library/PrivilegedHelperTools /Library/LaunchDaemons; \
-        cp -f \(shellQuote(sourceBinary)) \(shellQuote(destBinary)); \
-        chown root:wheel \(shellQuote(destBinary)); \
-        chmod 755 \(shellQuote(destBinary)); \
-        cp -f \(shellQuote(tempPlist.path)) \(shellQuote(plistPath)); \
-        chown root:wheel \(shellQuote(plistPath)); \
-        chmod 644 \(shellQuote(plistPath)); \
-        rm -f \(shellQuote(sockPath)); \
-        launchctl bootstrap system \(shellQuote(plistPath)) || launchctl load -w \(shellQuote(plistPath))
+        (launchctl bootout system/\(label) 2>/dev/null || true); \
+        sleep 0.3; \
+        mkdir -p /Library/PrivilegedHelperTools /Library/LaunchDaemons && \
+        cp -f \(shellQuote(sourceBinary)) \(shellQuote(destBinary)) && \
+        (xattr -d com.apple.quarantine \(shellQuote(destBinary)) 2>/dev/null || true) && \
+        chown root:wheel \(shellQuote(destBinary)) && \
+        chmod 755 \(shellQuote(destBinary)) && \
+        cp -f \(shellQuote(tempPlist.path)) \(shellQuote(plistPath)) && \
+        chown root:wheel \(shellQuote(plistPath)) && \
+        chmod 644 \(shellQuote(plistPath)) && \
+        rm -f \(shellQuote(sockPath)) && \
+        (launchctl enable system/\(label) 2>/dev/null || true) && \
+        (launchctl bootstrap system \(shellQuote(plistPath)) || launchctl load -w \(shellQuote(plistPath))) && \
+        (launchctl kickstart -k system/\(label) 2>/dev/null || true)
         """
 
         let result = await runWithAdminPrivileges(shellCommand: shellCmd)

@@ -83,6 +83,8 @@ public struct ClipboardSettingsView: View {
 
     @State private var isAccessibilityTrusted = ClipboardStore.isAccessibilityTrusted
     @State private var newPinboardName = ""
+    @State private var maxHistoryInput = ""
+    @FocusState private var isMaxHistoryFieldFocused: Bool
 
     public init(module: ClipboardModule) {
         self.module = module
@@ -252,17 +254,52 @@ public struct ClipboardSettingsView: View {
                 // History & Storage
                 GroupBox("历史记录与存储") {
                     VStack(alignment: .leading, spacing: 12) {
-                        HStack {
-                            Text("保留历史条数上限：\(configStore.config.clipboard.maxHistoryCount) 条")
-                            Spacer()
-                            Picker("", selection: $configStore.config.clipboard.maxHistoryCount) {
-                                Text("50 条").tag(50)
-                                Text("100 条").tag(100)
-                                Text("200 条").tag(200)
-                                Text("500 条").tag(500)
+                        HStack(spacing: 10) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(
+                                    configStore.config.clipboard.maxHistoryCount == 0
+                                        ? "保留历史条数上限：不限制"
+                                        : "保留历史条数上限：\(configStore.config.clipboard.maxHistoryCount) 条"
+                                )
+                                Text("超出上限时自动清理最早的未收藏记录（输入 0 表示不限制，范围 0 ~ 10000）。")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
                             }
-                            .labelsHidden()
-                            .frame(width: 120)
+                            Spacer()
+                            HStack(spacing: 6) {
+                                TextField("数量", text: $maxHistoryInput)
+                                    .textFieldStyle(.roundedBorder)
+                                    .multilineTextAlignment(.trailing)
+                                    .frame(width: 72)
+                                    .focused($isMaxHistoryFieldFocused)
+                                    .onSubmit {
+                                        commitMaxHistoryInput()
+                                    }
+                                    .onChange(of: isMaxHistoryFieldFocused) { focused in
+                                        if !focused {
+                                            commitMaxHistoryInput()
+                                        }
+                                    }
+                                Text("条")
+                                    .foregroundStyle(.secondary)
+
+                                Stepper(
+                                    "",
+                                    value: $configStore.config.clipboard.maxHistoryCount,
+                                    in: 0...10_000,
+                                    step: 10
+                                )
+                                .labelsHidden()
+
+                                Menu("预设") {
+                                    ForEach([50, 100, 200, 500, 1000, 0], id: \.self) { count in
+                                        Button(count == 0 ? "不限制" : "\(count) 条") {
+                                            applyMaxHistoryCount(count)
+                                        }
+                                    }
+                                }
+                                .frame(width: 68)
+                            }
                         }
 
                         HStack {
@@ -299,10 +336,34 @@ public struct ClipboardSettingsView: View {
         }
         .onAppear {
             isAccessibilityTrusted = ClipboardStore.isAccessibilityTrusted
+            maxHistoryInput = "\(configStore.config.clipboard.maxHistoryCount)"
+        }
+        .onChange(of: configStore.config.clipboard.maxHistoryCount) { newValue in
+            let text = "\(newValue)"
+            if maxHistoryInput != text && !isMaxHistoryFieldFocused {
+                maxHistoryInput = text
+            }
+            clipboardStore.enforceHistoryLimit()
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             isAccessibilityTrusted = ClipboardStore.isAccessibilityTrusted
         }
+    }
+
+    private func commitMaxHistoryInput() {
+        let trimmed = maxHistoryInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let parsed = Int(trimmed) {
+            let clamped = min(max(0, parsed), 10_000)
+            applyMaxHistoryCount(clamped)
+        } else {
+            maxHistoryInput = "\(configStore.config.clipboard.maxHistoryCount)"
+        }
+    }
+
+    private func applyMaxHistoryCount(_ count: Int) {
+        configStore.config.clipboard.maxHistoryCount = count
+        maxHistoryInput = "\(count)"
+        clipboardStore.enforceHistoryLimit()
     }
 
     private func shortcutRow(_ keys: String, _ desc: String) -> some View {

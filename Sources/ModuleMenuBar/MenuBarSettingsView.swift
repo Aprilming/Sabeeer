@@ -131,9 +131,9 @@ public struct MenuBarSettingsView: View {
             Image(systemName: "exclamationmark.triangle.fill")
                 .foregroundStyle(.orange)
             VStack(alignment: .leading, spacing: 2) {
-                Text("需要「辅助功能」权限以自动拖动和点击隐藏图标")
+                Text("需要「辅助功能」权限以从下方面板点击隐藏图标")
                     .font(.subheadline.weight(.medium))
-                Text("未授权时仍可手动按住 ⌘ 拖动菜单栏图标到收纳图标左侧。")
+                Text("未授权时仍可正常隐藏与本行展开菜单栏图标。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -162,14 +162,60 @@ public struct MenuBarSettingsView: View {
         )
     }
 
+    private var spacerModeGuideBanner: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "menubar.arrow.up.rectangle")
+                .foregroundStyle(Color.accentColor)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("在菜单栏按住 ⌘ 直接拖动图标分组")
+                    .font(.subheadline.weight(.medium))
+                Text("点击「展开分隔线」后，将需要隐藏的图标按住 ⌘ 拖到菜单栏分隔线「|」左侧，常显图标放在右侧。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            Spacer()
+            Button(controller.isInlineExpanded ? "收起分隔线" : "展开分隔线") {
+                controller.toggleInlineExpand()
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.small)
+            .disabled(!configStore.config.menuBar.enabled)
+
+            Button("刷新列表") {
+                controller.refreshItems()
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+        }
+        .padding(12)
+        .background(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(Color.accentColor.opacity(0.08))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .stroke(Color.accentColor.opacity(0.25), lineWidth: 1)
+        )
+    }
+
+    private var visibleSections: [MenuBarItemSection] {
+        controller.usesNativeVisibilityControl
+            ? MenuBarItemSection.allCases
+            : [.alwaysShow, .hidden]
+    }
+
     // MARK: - Tab 1: Icons (Matching Image 1)
 
     private var iconsTabContent: some View {
         VStack(alignment: .leading, spacing: 20) {
-            // Three Section Buckets: 常显 / 隐藏 / 永久隐藏
+            if !controller.usesNativeVisibilityControl {
+                spacerModeGuideBanner
+            }
+
+            // Section Buckets
             ZStack(alignment: .topLeading) {
                 VStack(alignment: .leading, spacing: 20) {
-                    ForEach(MenuBarItemSection.allCases, id: \.self) { section in
+                    ForEach(visibleSections, id: \.self) { section in
                         sectionCard(for: section)
                     }
                 }
@@ -257,7 +303,13 @@ public struct MenuBarSettingsView: View {
                     )
 
                 if items.isEmpty {
-                    Text("将图标拖到此处，或右键图标移入「\(section.displayName)」")
+                    Text(
+                        controller.usesNativeVisibilityControl
+                            ? "将图标拖到此处，或右键图标移入「\(section.displayName)」"
+                            : (section == .hidden
+                                ? "展开分隔线后，在菜单栏按住 ⌘ 将图标拖到分隔线左侧即可归入隐藏"
+                                : "暂无常显图标")
+                    )
                         .font(.caption)
                         .foregroundStyle(.tertiary)
                         .frame(maxWidth: .infinity, minHeight: 74)
@@ -338,10 +390,10 @@ public struct MenuBarSettingsView: View {
         return MenuBarDropTarget(section: targetSection, insertionIndex: lastOnRow.index + 1, indicatorRect: bar)
     }
 
+    @ViewBuilder
     private func iconTile(item: MenuBarStatusItemInfo) -> some View {
         let isDraggingThis = draggingItem?.id == item.id
-
-        return VStack(spacing: 6) {
+        let tile = VStack(spacing: 6) {
             Image(nsImage: item.appIcon)
                 .resizable()
                 .interpolation(.high)
@@ -368,46 +420,53 @@ public struct MenuBarSettingsView: View {
             }
         )
         .contentShape(Rectangle())
-        .gesture(
-            DragGesture(minimumDistance: 4, coordinateSpace: .named("menuBarBuckets"))
-                .onChanged { value in
-                    if draggingItem == nil {
-                        draggingItem = item
-                    }
-                    let dragged = draggingItem ?? item
-                    dragLocation = value.location
-                    let target = computeDropTarget(at: value.location, dragging: dragged)
-                    currentDropTarget = target
-                    targetedSection = target?.section
-                }
-                .onEnded { value in
-                    let dragged = draggingItem ?? item
-                    let target = computeDropTarget(at: value.location, dragging: dragged)
-                    draggingItem = nil
-                    targetedSection = nil
-                    currentDropTarget = nil
-                    if let target {
-                        withAnimation(.easeInOut(duration: 0.18)) {
-                            controller.moveItem(dragged, to: target.section, at: target.insertionIndex)
+
+        if controller.usesNativeVisibilityControl {
+            tile
+                .gesture(
+                    DragGesture(minimumDistance: 4, coordinateSpace: .named("menuBarBuckets"))
+                        .onChanged { value in
+                            if draggingItem == nil {
+                                draggingItem = item
+                            }
+                            let dragged = draggingItem ?? item
+                            dragLocation = value.location
+                            let target = computeDropTarget(at: value.location, dragging: dragged)
+                            currentDropTarget = target
+                            targetedSection = target?.section
                         }
+                        .onEnded { value in
+                            let dragged = draggingItem ?? item
+                            let target = computeDropTarget(at: value.location, dragging: dragged)
+                            draggingItem = nil
+                            targetedSection = nil
+                            currentDropTarget = nil
+                            if let target {
+                                withAnimation(.easeInOut(duration: 0.18)) {
+                                    controller.moveItem(dragged, to: target.section, at: target.insertionIndex)
+                                }
+                            }
+                        }
+                )
+                .contextMenu {
+                    ForEach(MenuBarItemSection.allCases, id: \.self) { target in
+                        Button {
+                            controller.moveItem(item, to: target)
+                        } label: {
+                            if item.section == target {
+                                Label("移至「\(target.displayName)」", systemImage: "checkmark")
+                            } else {
+                                Text("移至「\(target.displayName)」")
+                            }
+                        }
+                        .disabled(item.section == target)
                     }
                 }
-        )
-        .contextMenu {
-            ForEach(MenuBarItemSection.allCases, id: \.self) { target in
-                Button {
-                    controller.moveItem(item, to: target)
-                } label: {
-                    if item.section == target {
-                        Label("移至「\(target.displayName)」", systemImage: "checkmark")
-                    } else {
-                        Text("移至「\(target.displayName)」")
-                    }
-                }
-                .disabled(item.section == target)
-            }
+                .help("\(item.displayName) — 拖动或右键切换分组")
+        } else {
+            tile
+                .help("\(item.displayName) — 请在菜单栏按住 ⌘ 拖到分隔线左右来切换常显/隐藏")
         }
-        .help("\(item.displayName) — 拖动或右键切换分组")
     }
 
     // MARK: - Tab 2: General Settings (Matching Image 2)
@@ -468,26 +527,28 @@ public struct MenuBarSettingsView: View {
                         iconStyleSelector
                     }
 
-                    Divider()
+                    if controller.usesNativeVisibilityControl {
+                        Divider()
 
-                    // Default Section for New Icons
-                    HStack(alignment: .center) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("新出现的图标归入")
-                                .font(.body)
-                            Text("以后新出现的图标默认进这一组。")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                        Spacer()
-                        Picker("", selection: $configStore.config.menuBar.defaultSectionForNewIcons) {
-                            ForEach(MenuBarItemSection.allCases, id: \.self) { sec in
-                                Text(sec.displayName).tag(sec)
+                        // Default Section for New Icons
+                        HStack(alignment: .center) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("新出现的图标归入")
+                                    .font(.body)
+                                Text("以后新出现的图标默认进这一组。")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
                             }
+                            Spacer()
+                            Picker("", selection: $configStore.config.menuBar.defaultSectionForNewIcons) {
+                                ForEach(MenuBarItemSection.allCases, id: \.self) { sec in
+                                    Text(sec.displayName).tag(sec)
+                                }
+                            }
+                            .labelsHidden()
+                            .pickerStyle(.segmented)
+                            .frame(width: 230)
                         }
-                        .labelsHidden()
-                        .pickerStyle(.segmented)
-                        .frame(width: 230)
                     }
 
                     Divider()
