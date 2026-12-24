@@ -116,11 +116,128 @@ public final class MenuBarOrganizerController: NSObject, ObservableObject {
     private var backgroundScanGeneration: UInt64 = 0
     /// Completions registered by superseded refreshItems calls; drained once the latest refresh applies.
     private var pendingRefreshCompletions: [() -> Void] = []
+    struct HiddenProbeTracker {
+        struct State: Equatable {
+            var attempts: Int = 0
+            var lastAttemptTime: Date = .distantPast
+        }
+
+        let maxAttempts: Int
+        let minInterval: TimeInterval
+        private(set) var statesByPID: [pid_t: State] = [:]
+
+        init(maxAttempts: Int = 5, minInterval: TimeInterval = 4.0) {
+            self.maxAttempts = maxAttempts
+            self.minInterval = minInterval
+        }
+
+        func shouldProbe(pid: pid_t, now: Date, userInitiated: Bool) -> Bool {
+            guard !userInitiated, let state = statesByPID[pid] else { return true }
+            guard state.attempts < maxAttempts else { return false }
+            return now.timeIntervalSince(state.lastAttemptTime) >= minInterval
+        }
+
+        mutating func recordCompleted(
+            foundPIDs: Set<pid_t>,
+            unfoundPIDs: Set<pid_t>,
+            now: Date,
+            userInitiated: Bool
+        ) {
+            for pid in foundPIDs {
+                statesByPID.removeValue(forKey: pid)
+            }
+            guard !userInitiated else { return }
+            for pid in unfoundPIDs {
+                var state = statesByPID[pid] ?? State()
+                state.attempts += 1
+                state.lastAttemptTime = now
+                statesByPID[pid] = state
+            }
+        }
+
+        mutating func reset(pid: pid_t) {
+            statesByPID.removeValue(forKey: pid)
+        }
+
+        mutating func resetAll() {
+            statesByPID.removeAll()
+        }
+    }
+
+    struct NoAXReapplyCoalescer {
+        let debounceInterval: TimeInterval
+        let maxWaitInterval: TimeInterval
+        let cooldownInterval: TimeInterval
+
+        private(set) var pendingPIDs: Set<pid_t> = []
+        private(set) var handledPIDs: Set<pid_t> = []
+        private var firstPendingTime: Date?
+        private var lastReapplyTime: Date = .distantPast
+
+        init(
+            debounceInterval: TimeInterval = 2.5,
+            maxWaitInterval: TimeInterval = 5.0,
+            cooldownInterval: TimeInterval = 3.0
+        ) {
+            self.debounceInterval = debounceInterval
+            self.maxWaitInterval = maxWaitInterval
+            self.cooldownInterval = cooldownInterval
+        }
+
+        /// Records a newly launched hidden app when Accessibility is unavailable.
+        /// Returns the coalesced delay (seconds) until a single merged reapply should fire,
+        /// or `nil` if this PID was already handled.
+        mutating func recordHiddenLaunch(pid: pid_t, now: Date) -> TimeInterval? {
+            guard !handledPIDs.contains(pid) else { return nil }
+            if firstPendingTime == nil {
+                firstPendingTime = now
+            }
+            pendingPIDs.insert(pid)
+            return nextDelay(now: now)
+        }
+
+        func nextDelay(now: Date) -> TimeInterval? {
+            guard !pendingPIDs.isEmpty, let first = firstPendingTime else { return nil }
+            let maxDeadline = first.addingTimeInterval(maxWaitInterval)
+            let debounceDeadline = now.addingTimeInterval(debounceInterval)
+            let cooldownDeadline = lastReapplyTime.addingTimeInterval(cooldownInterval)
+            let target = max(min(debounceDeadline, maxDeadline), cooldownDeadline)
+            return max(0, target.timeIntervalSince(now))
+        }
+
+        /// Consumes all pending hidden launches if a coalesced reapply is allowed at `now`.
+        mutating func consumeIfDue(now: Date) -> Bool {
+            guard !pendingPIDs.isEmpty else { return false }
+            guard now.timeIntervalSince(lastReapplyTime) >= cooldownInterval else { return false }
+            handledPIDs.formUnion(pendingPIDs)
+            pendingPIDs.removeAll()
+            firstPendingTime = nil
+            lastReapplyTime = now
+            return true
+        }
+
+        mutating func removePID(_ pid: pid_t) {
+            pendingPIDs.remove(pid)
+            handledPIDs.remove(pid)
+            if pendingPIDs.isEmpty {
+                firstPendingTime = nil
+            }
+        }
+
+        mutating func reset() {
+            pendingPIDs.removeAll()
+            handledPIDs.removeAll()
+            firstPendingTime = nil
+            lastReapplyTime = .distantPast
+        }
+    }
+
     private var hasAppliedInitialVisibility = false
     private var startupDiscoveryTask: Task<Void, Never>?
-    private var hiddenProbeAttemptsByPID: [pid_t: Int] = [:]
+    private var noAXForceReapplyTask: Task<Void, Never>?
+    private var hiddenProbeTracker = HiddenProbeTracker()
+    private var noAXReapplyCoalescer = NoAXReapplyCoalescer()
     private var isProbingHiddenApps = false
-    private static let maxAutoHiddenProbeAttempts = 3
 
     public override init() {
         super.init()
@@ -135,7 +252,10 @@ public final class MenuBarOrganizerController: NSObject, ObservableObject {
         guard !isStarted else { return }
         isStarted = true
         hasAppliedInitialVisibility = false
-        hiddenProbeAttemptsByPID.removeAll()
+        hiddenProbeTracker.resetAll()
+        noAXReapplyCoalescer.reset()
+        noAXForceReapplyTask?.cancel()
+        noAXForceReapplyTask = nil
 
         setupStatusItems()
         observeConfig()
@@ -171,7 +291,7 @@ public final class MenuBarOrganizerController: NSObject, ObservableObject {
         guard usesNativeVisibilityControl else { return }
         startupDiscoveryTask?.cancel()
         startupDiscoveryTask = Task { @MainActor [weak self] in
-            for delayNs: UInt64 in [1_100_000_000, 2_800_000_000] {
+            for delayNs: UInt64 in [1_100_000_000, 3_000_000_000, 5_000_000_000] {
                 try? await Task.sleep(nanoseconds: delayNs)
                 guard let self, self.isStarted, !Task.isCancelled else { return }
                 if !self.isExpanded && !self.isReorganizing {
@@ -189,12 +309,15 @@ public final class MenuBarOrganizerController: NSObject, ObservableObject {
         moveWorkerTask = nil
         startupDiscoveryTask?.cancel()
         startupDiscoveryTask = nil
+        noAXForceReapplyTask?.cancel()
+        noAXForceReapplyTask = nil
         refreshTask?.cancel()
         refreshTask = nil
         backgroundScanTask?.cancel()
         backgroundScanTask = nil
         pendingRefreshCompletions.removeAll()
-        hiddenProbeAttemptsByPID.removeAll()
+        hiddenProbeTracker.resetAll()
+        noAXReapplyCoalescer.reset()
         isProbingHiddenApps = false
         refreshGeneration &+= 1
         backgroundScanGeneration &+= 1
@@ -566,36 +689,118 @@ public final class MenuBarOrganizerController: NSObject, ObservableObject {
     private func observeWorkspace() {
         let nc = NSWorkspace.shared.notificationCenter
         let launchObs = nc.addObserver(forName: NSWorkspace.didLaunchApplicationNotification, object: nil, queue: .main) { [weak self] note in
-            let launchedPID = (note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)?.processIdentifier
+            let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+            let launchedPID = app?.processIdentifier
+            let launchedBundleID = app?.bundleIdentifier
             Task { @MainActor [weak self] in
                 guard let self, self.isStarted else { return }
                 if let launchedPID {
-                    self.hiddenProbeAttemptsByPID.removeValue(forKey: launchedPID)
+                    self.hiddenProbeTracker.reset(pid: launchedPID)
                 }
                 // Immediately refresh the native visibility allowlist so newly launched non-hidden
                 // apps are never suppressed while creating their NSStatusItem.
                 if self.usesNativeVisibilityControl, self.hasAppliedInitialVisibility, !self.isReorganizing {
                     self.applyVisibilityForCurrentState()
                 }
-                try? await Task.sleep(nanoseconds: 1_000_000_000)
-                guard self.isStarted else { return }
-                self.scanForNewItemsIfNeeded()
-                try? await Task.sleep(nanoseconds: 2_500_000_000)
-                guard self.isStarted else { return }
-                self.scanForNewItemsIfNeeded()
+                // Without Accessibility permission, AX cannot observe late-launching hidden apps;
+                // coalesce concurrent launches into a single debounced/cooldown-guarded reapply.
+                if self.usesNativeVisibilityControl,
+                   !MenuBarWindowService.isAccessibilityTrusted,
+                   let launchedPID,
+                   let launchedBundleID, !launchedBundleID.isEmpty {
+                    let plan = Self.computeNativeVisibilityPlan(
+                        runningBundleIDs: self.currentRunningBundleIDs(),
+                        managedItems: self.managedItems,
+                        savedAssignments: ConfigStore.shared.config.menuBar.itemAssignments,
+                        inlineExpanded: self.isInlineExpanded
+                    )
+                    if plan.hiddenBundleIDs.contains(launchedBundleID) {
+                        self.scheduleCoalescedNoAXForceReapply(for: launchedPID)
+                    }
+                    return
+                }
+                for delayNs: UInt64 in [1_000_000_000, 2_500_000_000] {
+                    try? await Task.sleep(nanoseconds: delayNs)
+                    guard self.isStarted else { return }
+                    self.scanForNewItemsIfNeeded()
+                }
             }
         }
         let termObs = nc.addObserver(forName: NSWorkspace.didTerminateApplicationNotification, object: nil, queue: .main) { [weak self] note in
             let terminatedPID = (note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)?.processIdentifier
             Task { @MainActor [weak self] in
                 if let terminatedPID {
-                    self?.hiddenProbeAttemptsByPID.removeValue(forKey: terminatedPID)
+                    self?.hiddenProbeTracker.reset(pid: terminatedPID)
+                    self?.noAXReapplyCoalescer.removePID(terminatedPID)
                 }
                 try? await Task.sleep(nanoseconds: 500_000_000)
                 self?.refreshItems(captureSnapshots: false)
             }
         }
         workspaceObservers = [launchObs, termObs]
+    }
+
+    private func scheduleCoalescedNoAXForceReapply(for pid: pid_t) {
+        guard let delay = noAXReapplyCoalescer.recordHiddenLaunch(pid: pid, now: Date()) else {
+            return
+        }
+        noAXForceReapplyTask?.cancel()
+        noAXForceReapplyTask = Task { @MainActor [weak self] in
+            let delayNs = UInt64(max(0, delay) * 1_000_000_000)
+            if delayNs > 0 {
+                try? await Task.sleep(nanoseconds: delayNs)
+            }
+            guard let self, self.isStarted, !Task.isCancelled else { return }
+            self.noAXForceReapplyTask = nil
+            guard self.usesNativeVisibilityControl,
+                  self.hasAppliedInitialVisibility,
+                  !self.isReorganizing,
+                  !MenuBarWindowService.isAccessibilityTrusted
+            else { return }
+            let now = Date()
+            guard self.noAXReapplyCoalescer.consumeIfDue(now: now) else {
+                if let remaining = self.noAXReapplyCoalescer.nextDelay(now: now), remaining > 0 {
+                    self.rescheduleCoalescedNoAXForceReapply(after: remaining)
+                }
+                return
+            }
+            let plan = Self.computeNativeVisibilityPlan(
+                runningBundleIDs: self.currentRunningBundleIDs(),
+                managedItems: self.managedItems,
+                savedAssignments: ConfigStore.shared.config.menuBar.itemAssignments,
+                inlineExpanded: self.isInlineExpanded
+            )
+            if !plan.hiddenBundleIDs.isEmpty {
+                self.applyVisibilityForCurrentState(forceReapply: true)
+            }
+        }
+    }
+
+    private func rescheduleCoalescedNoAXForceReapply(after delay: TimeInterval) {
+        noAXForceReapplyTask?.cancel()
+        noAXForceReapplyTask = Task { @MainActor [weak self] in
+            let delayNs = UInt64(max(0, delay) * 1_000_000_000)
+            if delayNs > 0 {
+                try? await Task.sleep(nanoseconds: delayNs)
+            }
+            guard let self, self.isStarted, !Task.isCancelled else { return }
+            self.noAXForceReapplyTask = nil
+            guard self.usesNativeVisibilityControl,
+                  self.hasAppliedInitialVisibility,
+                  !self.isReorganizing,
+                  !MenuBarWindowService.isAccessibilityTrusted
+            else { return }
+            guard self.noAXReapplyCoalescer.consumeIfDue(now: Date()) else { return }
+            let plan = Self.computeNativeVisibilityPlan(
+                runningBundleIDs: self.currentRunningBundleIDs(),
+                managedItems: self.managedItems,
+                savedAssignments: ConfigStore.shared.config.menuBar.itemAssignments,
+                inlineExpanded: self.isInlineExpanded
+            )
+            if !plan.hiddenBundleIDs.isEmpty {
+                self.applyVisibilityForCurrentState(forceReapply: true)
+            }
+        }
     }
 
     // MARK: - Control Button Rendering & Events
@@ -884,6 +1089,42 @@ public final class MenuBarOrganizerController: NSObject, ObservableObject {
         return (hiddenBundles, Array(allowed).sorted())
     }
 
+    /// Returns `true` when an un-probed AX scan directly observes a newly appeared status item
+    /// whose bundle should currently be hidden — meaning the already-active `MBAssessmentModeAssertion`
+    /// did not retroactively suppress the late-launching app and must be re-activated even if the
+    /// computed `allowedBundleIDs` set is unchanged.
+    nonisolated static func shouldForceReapplyNativeVisibility(
+        previousManaged: [MenuBarStatusItemInfo],
+        directScanned: [MenuBarStatusItemInfo],
+        updatedManaged: [MenuBarStatusItemInfo],
+        hiddenBundleIDs: Set<String>
+    ) -> Bool {
+        guard !hiddenBundleIDs.isEmpty, !directScanned.isEmpty else { return false }
+
+        struct ItemInstance: Hashable {
+            let id: String
+            let ownerPID: pid_t
+        }
+
+        let previousInstances = Set(previousManaged.map { ItemInstance(id: $0.id, ownerPID: $0.ownerPID) })
+        let updatedByInstance = Dictionary(
+            updatedManaged.map { (ItemInstance(id: $0.id, ownerPID: $0.ownerPID), $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
+
+        for item in directScanned where !item.isSystemFixed {
+            let instance = ItemInstance(id: item.id, ownerPID: item.ownerPID)
+            guard !previousInstances.contains(instance) else { continue }
+            guard let resolved = updatedByInstance[instance],
+                  let bid = resolved.bundleIdentifier,
+                  !bid.isEmpty,
+                  hiddenBundleIDs.contains(bid)
+            else { continue }
+            return true
+        }
+        return false
+    }
+
     private func currentRunningBundleIDs() -> Set<String> {
         Set(NSWorkspace.shared.runningApplications.compactMap(\.bundleIdentifier).filter { !$0.isEmpty })
     }
@@ -893,7 +1134,8 @@ public final class MenuBarOrganizerController: NSObject, ObservableObject {
     /// - macOS 15 and earlier: spacer `NSStatusItem` lengths
     private func applyVisibilityForCurrentState(
         temporarilyAllowing extraBundleID: String? = nil,
-        extraAllowedBundleIDs: Set<String> = []
+        extraAllowedBundleIDs: Set<String> = [],
+        forceReapply: Bool = false
     ) {
         var extra = extraAllowedBundleIDs
         if let extraBundleID, !extraBundleID.isEmpty {
@@ -920,14 +1162,20 @@ public final class MenuBarOrganizerController: NSObject, ObservableObject {
             extraAllowedBundleIDs: extra
         )
         if let allowed = plan.allowedBundleIDs {
-            MenuBarVisibilityAssertion.shared.apply(allowedBundleIdentifiers: allowed)
+            MenuBarVisibilityAssertion.shared.apply(
+                allowedBundleIdentifiers: allowed,
+                forceReapply: forceReapply
+            )
         } else {
             MenuBarVisibilityAssertion.shared.restoreAll()
         }
     }
 
     @discardableResult
-    private func applyVisibilityForCurrentStateAsync(extraAllowedBundleIDs: Set<String> = []) async -> Bool {
+    private func applyVisibilityForCurrentStateAsync(
+        extraAllowedBundleIDs: Set<String> = [],
+        forceReapply: Bool = false
+    ) async -> Bool {
         guard usesNativeVisibilityControl else {
             applyVisibilityForCurrentState(extraAllowedBundleIDs: extraAllowedBundleIDs)
             return true
@@ -940,20 +1188,29 @@ public final class MenuBarOrganizerController: NSObject, ObservableObject {
             extraAllowedBundleIDs: extraAllowedBundleIDs
         )
         if let allowed = plan.allowedBundleIDs {
-            return await MenuBarVisibilityAssertion.shared.applyAsync(allowedBundleIdentifiers: allowed)
+            return await MenuBarVisibilityAssertion.shared.applyAsync(
+                allowedBundleIdentifiers: allowed,
+                forceReapply: forceReapply
+            )
         } else {
             MenuBarVisibilityAssertion.shared.restoreAll()
             return true
         }
     }
 
+    nonisolated static func needsNativeAssertionRecovery(
+        allowedBundleIDs: [String]?,
+        isAssertionActive: Bool
+    ) -> Bool {
+        allowedBundleIDs != nil && !isAssertionActive
+    }
+
     /// Ensures any newly-started non-hidden running apps are included in the active visibility assertion
     /// before scanning AX, so MenuBarAgent exposes their `AXExtrasMenuBar` immediately.
+    /// Also retries activation if an earlier boot-time activation failed (`!isActive`).
     private func syncAllowedNonHiddenRunningAppsIfNeeded() async {
         guard usesNativeVisibilityControl,
-              hasAppliedInitialVisibility,
-              MenuBarVisibilityAssertion.shared.isActive,
-              let currentAllowed = MenuBarVisibilityAssertion.shared.currentAllowedBundleIDs
+              hasAppliedInitialVisibility
         else { return }
 
         let plan = Self.computeNativeVisibilityPlan(
@@ -962,7 +1219,17 @@ public final class MenuBarOrganizerController: NSObject, ObservableObject {
             savedAssignments: ConfigStore.shared.config.menuBar.itemAssignments,
             inlineExpanded: isInlineExpanded
         )
-        if let targetAllowed = plan.allowedBundleIDs,
+        guard let targetAllowed = plan.allowedBundleIDs else { return }
+
+        if Self.needsNativeAssertionRecovery(
+            allowedBundleIDs: targetAllowed,
+            isAssertionActive: MenuBarVisibilityAssertion.shared.isActive
+        ) {
+            _ = await MenuBarVisibilityAssertion.shared.applyAsync(allowedBundleIdentifiers: targetAllowed)
+            return
+        }
+
+        if let currentAllowed = MenuBarVisibilityAssertion.shared.currentAllowedBundleIDs,
            !Set(targetAllowed).isSubset(of: currentAllowed) {
             _ = await MenuBarVisibilityAssertion.shared.applyAsync(allowedBundleIdentifiers: targetAllowed)
         }
@@ -999,6 +1266,7 @@ public final class MenuBarOrganizerController: NSObject, ObservableObject {
         let knownPIDs = Set(alreadyScanned.map(\.ownerPID)).union(liveManaged.map(\.ownerPID))
         let knownBundles = Set(alreadyScanned.compactMap(\.bundleIdentifier)).union(liveManaged.compactMap(\.bundleIdentifier))
 
+        let now = Date()
         var candidatePIDs = Set<pid_t>()
         var candidateBundles = Set<String>()
         for app in runningApps {
@@ -1011,17 +1279,14 @@ public final class MenuBarOrganizerController: NSObject, ObservableObject {
                   !knownBundles.contains(bid)
             else { continue }
 
-            let attempts = hiddenProbeAttemptsByPID[pid, default: 0]
-            guard userInitiated || attempts < Self.maxAutoHiddenProbeAttempts else { continue }
+            guard hiddenProbeTracker.shouldProbe(pid: pid, now: now, userInitiated: userInitiated) else {
+                continue
+            }
             candidatePIDs.insert(pid)
             candidateBundles.insert(bid)
         }
 
         guard !candidatePIDs.isEmpty, !candidateBundles.isEmpty else { return [] }
-
-        for pid in candidatePIDs where !userInitiated {
-            hiddenProbeAttemptsByPID[pid, default: 0] += 1
-        }
 
         isProbingHiddenApps = true
         defer {
@@ -1039,7 +1304,7 @@ public final class MenuBarOrganizerController: NSObject, ObservableObject {
             excludingFrames: excludedFrames
         )
         let foundPIDs = Set(discovered.map(\.ownerPID))
-        let remainingPIDs = candidatePIDs.subtracting(foundPIDs)
+        var remainingPIDs = candidatePIDs.subtracting(foundPIDs)
         if !remainingPIDs.isEmpty && !Task.isCancelled {
             try? await Task.sleep(nanoseconds: 25_000_000)
             if !Task.isCancelled {
@@ -1048,7 +1313,17 @@ public final class MenuBarOrganizerController: NSObject, ObservableObject {
                     excludingFrames: excludedFrames
                 )
                 discovered.append(contentsOf: secondPass)
+                remainingPIDs.subtract(secondPass.map(\.ownerPID))
             }
+        }
+
+        if !Task.isCancelled {
+            hiddenProbeTracker.recordCompleted(
+                foundPIDs: Set(discovered.map(\.ownerPID)),
+                unfoundPIDs: remainingPIDs,
+                now: Date(),
+                userInitiated: userInitiated
+            )
         }
         return discovered
     }
@@ -1580,7 +1855,7 @@ public final class MenuBarOrganizerController: NSObject, ObservableObject {
             await self?.syncAllowedNonHiddenRunningAppsIfNeeded()
             guard let self, !Task.isCancelled, self.refreshGeneration == gen else { return }
 
-            var scanned = await MenuBarWindowService.scanMenuBarItemsAsync(
+            let directScanned = await MenuBarWindowService.scanMenuBarItemsAsync(
                 excludingWindowNumbers: excludedWindowIDs,
                 excludingFrames: excludedFrames,
                 captureSnapshots: captureSnapshots,
@@ -1588,21 +1863,35 @@ public final class MenuBarOrganizerController: NSObject, ObservableObject {
             )
             guard !Task.isCancelled, self.refreshGeneration == gen else { return }
 
+            var scanned = directScanned
             if self.usesNativeVisibilityControl && self.hasAppliedInitialVisibility {
                 let probed = await self.probeSuppressedHiddenAppsIfNeeded(
-                    alreadyScanned: scanned,
+                    alreadyScanned: directScanned,
                     excludedFrames: excludedFrames,
                     userInitiated: userInitiated
                 )
                 guard !Task.isCancelled, self.refreshGeneration == gen else { return }
-                scanned = Self.mergeScannedItems(base: scanned, additional: probed)
+                scanned = Self.mergeScannedItems(base: directScanned, additional: probed)
             }
 
             self.refreshTask = nil
             if self.isReorganizing && !force { return }
+            let previousManaged = self.managedItems
             self.applyScannedItems(scanned)
             if self.usesNativeVisibilityControl && self.hasAppliedInitialVisibility {
-                self.applyVisibilityForCurrentState()
+                let plan = Self.computeNativeVisibilityPlan(
+                    runningBundleIDs: self.currentRunningBundleIDs(),
+                    managedItems: self.managedItems,
+                    savedAssignments: ConfigStore.shared.config.menuBar.itemAssignments,
+                    inlineExpanded: self.isInlineExpanded
+                )
+                let forceReapply = Self.shouldForceReapplyNativeVisibility(
+                    previousManaged: previousManaged,
+                    directScanned: directScanned,
+                    updatedManaged: self.managedItems,
+                    hiddenBundleIDs: plan.hiddenBundleIDs
+                )
+                self.applyVisibilityForCurrentState(forceReapply: forceReapply)
             }
             self.drainPendingRefreshCompletions()
         }
@@ -1814,7 +2103,7 @@ public final class MenuBarOrganizerController: NSObject, ObservableObject {
                   self.refreshTask == nil
             else { return }
 
-            var scanned = await MenuBarWindowService.scanMenuBarItemsAsync(
+            let directScanned = await MenuBarWindowService.scanMenuBarItemsAsync(
                 excludingWindowNumbers: excludedWindowIDs,
                 excludingFrames: excludedFrames,
                 captureSnapshots: false,
@@ -1827,7 +2116,7 @@ public final class MenuBarOrganizerController: NSObject, ObservableObject {
             else { return }
 
             let probed = await self.probeSuppressedHiddenAppsIfNeeded(
-                alreadyScanned: scanned,
+                alreadyScanned: directScanned,
                 excludedFrames: excludedFrames,
                 userInitiated: false
             )
@@ -1838,12 +2127,28 @@ public final class MenuBarOrganizerController: NSObject, ObservableObject {
             else { return }
             self.backgroundScanTask = nil
 
-            scanned = Self.mergeScannedItems(base: scanned, additional: probed)
+            let scanned = Self.mergeScannedItems(base: directScanned, additional: probed)
 
             let previousManaged = self.managedItems
             self.applyScannedItems(scanned)
-            if !Self.itemsMatch(previousManaged, self.managedItems) || !probed.isEmpty {
-                self.applyVisibilityForCurrentState()
+            let plan = Self.computeNativeVisibilityPlan(
+                runningBundleIDs: self.currentRunningBundleIDs(),
+                managedItems: self.managedItems,
+                savedAssignments: ConfigStore.shared.config.menuBar.itemAssignments,
+                inlineExpanded: self.isInlineExpanded
+            )
+            let forceReapply = Self.shouldForceReapplyNativeVisibility(
+                previousManaged: previousManaged,
+                directScanned: directScanned,
+                updatedManaged: self.managedItems,
+                hiddenBundleIDs: plan.hiddenBundleIDs
+            )
+            let needsAssertionActivation = Self.needsNativeAssertionRecovery(
+                allowedBundleIDs: plan.allowedBundleIDs,
+                isAssertionActive: MenuBarVisibilityAssertion.shared.isActive
+            )
+            if !Self.itemsMatch(previousManaged, self.managedItems) || !probed.isEmpty || forceReapply || needsAssertionActivation {
+                self.applyVisibilityForCurrentState(forceReapply: forceReapply)
                 self.refreshFloatingPanelIfVisible()
             }
         }
