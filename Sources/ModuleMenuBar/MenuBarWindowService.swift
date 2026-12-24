@@ -15,6 +15,9 @@ public enum MenuBarWindowService {
     private static let axScanTimeoutSeconds: Float = 0.5
     /// Slightly more generous timeout for user-initiated AX press actions so slow/Electron apps don't drop clicks.
     private static let axPressTimeoutSeconds: Float = 1.0
+    /// Upper width bound for legitimate menu bar items (wide enough for lyrics/MeetingBar/combined monitors,
+    /// while still excluding 10,000pt spacer items created by menu bar organizers).
+    private static let maxStatusItemWidth: CGFloat = 800
 
     private final class ScanCancellationFlag: @unchecked Sendable {
         private let lock = NSLock()
@@ -52,6 +55,7 @@ public enum MenuBarWindowService {
         let apps: [RunningAppSnapshot]
         let badgeIcons: [String: NSImage]
         let fallbackBadgeIcon: NSImage
+        let prefersDirectAccessibilityScan: Bool
     }
 
     @MainActor private static var cachedAppIcons: [String: NSImage] = [:]
@@ -206,6 +210,32 @@ public enum MenuBarWindowService {
         }
     }
 
+    /// Fast targeted AX scan restricted to specific PIDs (used during 0ms micro-probes of newly
+    /// launched hidden apps on macOS 26/27 so probing finishes in a few milliseconds).
+    @MainActor
+    public static func scanMenuBarItemsForPIDsAsync(
+        _ targetPIDs: Set<pid_t>,
+        excludingFrames: [CGRect] = []
+    ) async -> [MenuBarStatusItemInfo] {
+        guard !targetPIDs.isEmpty else { return [] }
+        let context = makeScanContext(onlyPIDs: targetPIDs)
+        let cancelFlag = ScanCancellationFlag()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                scanQueue.async {
+                    let items = scanMenuBarItemsViaAccessibility(
+                        excludingFrames: excludingFrames,
+                        context: context,
+                        isCancelled: { cancelFlag.isCancelled }
+                    )
+                    continuation.resume(returning: items)
+                }
+            }
+        } onCancel: {
+            cancelFlag.cancel()
+        }
+    }
+
     /// Scans all macOS status bar windows (`kCGStatusWindowLevel`), falling back to
     /// Accessibility (`kAXExtrasMenuBarAttribute`) on macOS versions where CGWindowList
     /// no longer exposes status bar item windows.
@@ -227,7 +257,7 @@ public enum MenuBarWindowService {
     }
 
     @MainActor
-    private static func makeScanContext() -> ScanContext {
+    private static func makeScanContext(onlyPIDs: Set<pid_t>? = nil) -> ScanContext {
         let badgeSet: BadgeIconSet
         if let cached = cachedBadgeIcons {
             badgeSet = cached
@@ -241,12 +271,15 @@ public enum MenuBarWindowService {
         var apps: [RunningAppSnapshot] = []
         for app in NSWorkspace.shared.runningApplications {
             let pid = app.processIdentifier
+            if let onlyPIDs, !onlyPIDs.contains(pid) {
+                continue
+            }
             let bundleID = app.bundleIdentifier
             let cacheKey = bundleID ?? "pid:\(pid)"
             var icon = cachedAppIcons[cacheKey]
             // Only regular/accessory apps can own visible menu bar status items; skip expensive icon
-            // lookups for background agents (.prohibited).
-            if icon == nil, app.activationPolicy != .prohibited {
+            // lookups for background agents (.prohibited) unless specifically targeted.
+            if icon == nil, app.activationPolicy != .prohibited || onlyPIDs != nil {
                 icon = app.icon
                 if let icon {
                     cachedAppIcons[cacheKey] = icon
@@ -268,7 +301,8 @@ public enum MenuBarWindowService {
             appsByPID: appsByPID,
             apps: apps,
             badgeIcons: badgeSet.icons,
-            fallbackBadgeIcon: badgeSet.fallback
+            fallbackBadgeIcon: badgeSet.fallback,
+            prefersDirectAccessibilityScan: MenuBarVisibilityAssertion.shared.isSupported
         )
     }
 
@@ -302,17 +336,22 @@ public enum MenuBarWindowService {
         isCancelled: () -> Bool
     ) -> [MenuBarStatusItemInfo] {
         if isCancelled() { return [] }
-        let cgResults = scanMenuBarItemsViaCGWindowList(
-            excludingWindowNumbers: excludingWindowNumbers,
-            captureSnapshots: captureSnapshots,
-            screenWidth: screenWidth,
-            context: context,
-            isCancelled: isCancelled
-        )
-        if !cgResults.isEmpty {
-            return cgResults
+        // On macOS 26/27 (MenuBarClientCore), status bar items are hosted by MenuBarAgent scenes rather
+        // than per-item kCGStatusWindowLevel CGWindows. Scanning via AX directly avoids letting any stray
+        // status-level floating/overlay window short-circuit and discard real menu bar items.
+        if !context.prefersDirectAccessibilityScan {
+            let cgResults = scanMenuBarItemsViaCGWindowList(
+                excludingWindowNumbers: excludingWindowNumbers,
+                captureSnapshots: captureSnapshots,
+                screenWidth: screenWidth,
+                context: context,
+                isCancelled: isCancelled
+            )
+            if !cgResults.isEmpty {
+                return cgResults
+            }
+            if isCancelled() { return [] }
         }
-        if isCancelled() { return [] }
         return scanMenuBarItemsViaAccessibility(
             excludingFrames: excludingFrames,
             context: context,
@@ -364,7 +403,7 @@ public enum MenuBarWindowService {
             for child in children {
                 if isCancelled() { return map }
                 let frame = axFrame(of: child)
-                guard frame.width >= 4, frame.width <= 320, frame.height >= 10, frame.height <= 48 else { continue }
+                guard frame.width >= 4, frame.width <= maxStatusItemWidth, frame.height >= 10, frame.height <= 48 else { continue }
                 entries.append(AXExtraMetadata(
                     frame: frame,
                     identifier: axString(child, kAXIdentifierAttribute) ?? "",
@@ -416,7 +455,7 @@ public enum MenuBarWindowService {
             else { continue }
 
             // Filter out non-menu-bar status windows or huge spacer windows from other organizers
-            guard bounds.width >= 2, bounds.width <= 320,
+            guard bounds.width >= 2, bounds.width <= maxStatusItemWidth,
                   bounds.height >= 10, bounds.height <= 48,
                   bounds.minY >= -5, bounds.minY <= 60
             else { continue }
@@ -549,7 +588,7 @@ public enum MenuBarWindowService {
                 if isCancelled() { return [] }
                 let bounds = axFrame(of: child)
                 // Skip spacer windows or tiny invisible 0-4px placeholders
-                guard bounds.width >= 6, bounds.width <= 320,
+                guard bounds.width >= 6, bounds.width <= maxStatusItemWidth,
                       bounds.height >= 10, bounds.height <= 48
                 else { continue }
 
@@ -675,7 +714,7 @@ public enum MenuBarWindowService {
         let prefix = stablePrefix(bundleID: item.bundleIdentifier, ownerName: item.ownerName)
         for child in orderedChildren {
             let bounds = axFrame(of: child)
-            guard bounds.width >= 6, bounds.width <= 320, bounds.height >= 10, bounds.height <= 48 else { continue }
+            guard bounds.width >= 6, bounds.width <= maxStatusItemWidth, bounds.height >= 10, bounds.height <= 48 else { continue }
             let count = counts[prefix, default: 0]
             counts[prefix] = count + 1
             let stableID = "\(prefix)::item\(count)"
@@ -768,6 +807,9 @@ public enum MenuBarWindowService {
         }
         if bundleID == "com.apple.TextInputMenuAgent" || ownerName == "TextInputMenuAgent" {
             return "输入法"
+        }
+        if bundleID == "com.apple.weather.menu" || ownerName == "WeatherMenu" {
+            return "天气"
         }
         if let localized = localizedName, !localized.isEmpty {
             return localized
@@ -921,7 +963,7 @@ public enum MenuBarWindowService {
             var bestDist = CGFloat.greatestFiniteMagnitude
             for child in children {
                 let f = axFrame(of: child)
-                guard f.width >= 4, f.width <= 320, f.height >= 10, f.height <= 48 else { continue }
+                guard f.width >= 4, f.width <= maxStatusItemWidth, f.height >= 10, f.height <= 48 else { continue }
                 let dist = abs(f.midX - liveFrame.midX)
                 if dist < bestDist {
                     bestDist = dist
@@ -938,7 +980,7 @@ public enum MenuBarWindowService {
         var counts: [String: Int] = [:]
         for child in orderedChildren {
             let bounds = axFrame(of: child)
-            guard bounds.width >= 6, bounds.width <= 320, bounds.height >= 10, bounds.height <= 48 else { continue }
+            guard bounds.width >= 6, bounds.width <= maxStatusItemWidth, bounds.height >= 10, bounds.height <= 48 else { continue }
             let count = counts[prefix, default: 0]
             counts[prefix] = count + 1
             guard "\(prefix)::item\(count)" == item.id else { continue }

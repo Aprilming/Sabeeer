@@ -77,6 +77,21 @@ public struct MenuBarSettingsView: View {
                         .controlSize(.small)
                 }
 
+                if controller.usesNativeVisibilityControl {
+                    Button {
+                        controller.refreshItems(
+                            captureSnapshots: selectedTab == .icons,
+                            force: true,
+                            userInitiated: true
+                        )
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                    }
+                    .buttonStyle(.bordered)
+                    .help("刷新菜单栏图标列表")
+                    .disabled(controller.isReorganizing)
+                }
+
                 Button(controller.isExpanded ? "收起图标" : "展开预览") {
                     controller.toggleExpand()
                 }
@@ -121,7 +136,7 @@ public struct MenuBarSettingsView: View {
         }
         .onAppear {
             isAccessibilityTrusted = MenuBarWindowService.isAccessibilityTrusted
-            controller.refreshItems(captureSnapshots: selectedTab == .icons)
+            controller.refreshItems(captureSnapshots: selectedTab == .icons, userInitiated: true)
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             // Settings window stays alive when closed (isReleasedWhenClosed = false);
@@ -129,7 +144,7 @@ public struct MenuBarSettingsView: View {
             guard Self.isSettingsWindowActuallyVisible() else { return }
             isAccessibilityTrusted = MenuBarWindowService.isAccessibilityTrusted
             if selectedTab == .icons && !controller.isReorganizing {
-                controller.refreshItems(captureSnapshots: false)
+                controller.refreshItems(captureSnapshots: false, userInitiated: true)
             }
         }
     }
@@ -174,7 +189,7 @@ public struct MenuBarSettingsView: View {
 
             Button("刷新状态") {
                 isAccessibilityTrusted = MenuBarWindowService.isAccessibilityTrusted
-                controller.refreshItems()
+                controller.refreshItems(userInitiated: true)
             }
             .buttonStyle(.link)
             .controlSize(.small)
@@ -217,7 +232,7 @@ public struct MenuBarSettingsView: View {
             .disabled(!configStore.config.menuBar.enabled || controller.isReorganizing)
 
             Button("刷新列表") {
-                controller.refreshItems()
+                controller.refreshItems(userInitiated: true)
             }
             .buttonStyle(.bordered)
             .controlSize(.small)

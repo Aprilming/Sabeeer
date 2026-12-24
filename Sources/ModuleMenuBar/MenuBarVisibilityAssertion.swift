@@ -15,6 +15,7 @@ public final class MenuBarVisibilityAssertion {
     private var assertionClass: AnyClass?
     private var activeAssertion: AnyObject?
     private var lastAppliedBundleIDs: Set<String>?
+    private var applyGeneration: UInt64 = 0
 
     private typealias AllocIMP = @convention(c) (AnyClass, Selector) -> Unmanaged<AnyObject>
     private typealias InitCfgIMP = @convention(c) (Unmanaged<AnyObject>, Selector, NSArray, NSArray) -> Unmanaged<AnyObject>
@@ -29,6 +30,14 @@ public final class MenuBarVisibilityAssertion {
         configClass != nil && assertionClass != nil
     }
 
+    public var isActive: Bool {
+        activeAssertion != nil
+    }
+
+    public var currentAllowedBundleIDs: Set<String>? {
+        lastAppliedBundleIDs
+    }
+
     private func loadIfAvailable() {
         guard !isLoaded else { return }
         isLoaded = true
@@ -39,13 +48,20 @@ public final class MenuBarVisibilityAssertion {
 
     /// Hides all third-party menu bar icons except those in `allowedBundleIdentifiers`
     /// (plus Sabeeer itself and all standard macOS system menu bar items).
-    public func apply(allowedBundleIdentifiers: [String]) {
-        guard let cfgCls = configClass, let assertCls = assertionClass else { return }
+    public func apply(
+        allowedBundleIdentifiers: [String],
+        completion: ((Bool) -> Void)? = nil
+    ) {
+        guard let cfgCls = configClass, let assertCls = assertionClass else {
+            completion?(false)
+            return
+        }
 
         var allowed = Set(allowedBundleIdentifiers.filter { !$0.isEmpty })
         allowed.insert(MacSaberConstants.appBundleID)
 
         if activeAssertion != nil && lastAppliedBundleIDs == allowed {
+            completion?(true)
             return
         }
 
@@ -56,7 +72,10 @@ public final class MenuBarVisibilityAssertion {
         guard let allocMethod = class_getClassMethod(cfgCls, allocSel),
               let initCfgMethod = class_getInstanceMethod(cfgCls, initCfgSel),
               let activateMethod = class_getInstanceMethod(assertCls, activateSel)
-        else { return }
+        else {
+            completion?(false)
+            return
+        }
 
         let allocImp = unsafeBitCast(method_getImplementation(allocMethod), to: AllocIMP.self)
         let initCfgImp = unsafeBitCast(method_getImplementation(initCfgMethod), to: InitCfgIMP.self)
@@ -69,30 +88,51 @@ public final class MenuBarVisibilityAssertion {
         let rawAlloc = allocImp(cfgCls, allocSel)
         let cfg = initCfgImp(rawAlloc, initCfgSel, allSystemItems, bundleIDsArray).takeRetainedValue()
 
+        // IMPORTANT: Invalidate any existing assertion BEFORE activating the replacement assertion.
+        // On macOS 27, activating a new MBAssessmentModeAssertion while an older assertion is still
+        // active causes MenuBarAgent to keep suppressing newly added bundle identifiers.
+        if let prev = activeAssertion {
+            invalidateObject(prev)
+            activeAssertion = nil
+        }
+
+        applyGeneration &+= 1
+        let generation = applyGeneration
         let newAssertion = (assertCls as! NSObject.Type).init()
-        let previousAssertion = activeAssertion
         activeAssertion = newAssertion
         lastAppliedBundleIDs = allowed
 
         activateImp(newAssertion, activateSel, cfg) { [weak self] error in
             Task { @MainActor in
-                if error != nil {
-                    // Roll back if activation failed
-                    if self?.activeAssertion === newAssertion {
-                        self?.activeAssertion = previousAssertion
-                        self?.lastAppliedBundleIDs = nil
-                    }
+                guard let self else {
+                    completion?(false)
                     return
                 }
-                if let prev = previousAssertion, prev !== newAssertion {
-                    self?.invalidateObject(prev)
+                if error != nil {
+                    if self.applyGeneration == generation && self.activeAssertion === newAssertion {
+                        self.activeAssertion = nil
+                        self.lastAppliedBundleIDs = nil
+                    }
+                    completion?(false)
+                    return
                 }
+                completion?(true)
+            }
+        }
+    }
+
+    @discardableResult
+    public func applyAsync(allowedBundleIdentifiers: [String]) async -> Bool {
+        await withCheckedContinuation { continuation in
+            apply(allowedBundleIdentifiers: allowedBundleIdentifiers) { ok in
+                continuation.resume(returning: ok)
             }
         }
     }
 
     /// Releases the visibility assertion so all menu bar icons return to normal.
     public func restoreAll() {
+        applyGeneration &+= 1
         if let prev = activeAssertion {
             invalidateObject(prev)
             activeAssertion = nil

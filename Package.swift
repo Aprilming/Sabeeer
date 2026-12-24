@@ -121,5 +121,10 @@ let package = Package(
             dependencies: ["ModuleScreenshot", "MacSaberShared", "MacSaberCore"],
             path: "Tests/ModuleScreenshotTests"
         ),
+        .testTarget(
+            name: "ModuleMenuBarTests",
+            dependencies: ["ModuleMenuBar", "MacSaberShared", "MacSaberCore"],
+            path: "Tests/ModuleMenuBarTests"
+        ),
     ]
 )
