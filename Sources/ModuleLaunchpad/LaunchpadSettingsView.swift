@@ -247,12 +247,22 @@ private struct LaunchpadSettingsSidebarMaterial: NSViewRepresentable {
 
 private struct LaunchpadSettingsTabContent: View {
     let selectedTab: LaunchpadSettingsTab
-    let module: LaunchpadModule
+    @ObservedObject private var module: LaunchpadModule
     let isInOverlayModal: Bool
 
     @ObservedObject private var configStore = ConfigStore.shared
     @ObservedObject private var store = LaunchpadStore.shared
     @ObservedObject private var widgetStore = LaunchpadWidgetStore.shared
+
+    init(
+        selectedTab: LaunchpadSettingsTab,
+        module: LaunchpadModule,
+        isInOverlayModal: Bool
+    ) {
+        self.selectedTab = selectedTab
+        self._module = ObservedObject(wrappedValue: module)
+        self.isInOverlayModal = isInOverlayModal
+    }
 
     @State private var feedbackMessage: String?
     @State private var errorMessage: String?
@@ -291,6 +301,11 @@ private struct LaunchpadSettingsTabContent: View {
                 if let err = errorMessage {
                     statusBanner(text: err, icon: "exclamationmark.triangle.fill", color: .orange) {
                         errorMessage = nil
+                    }
+                }
+                if let dockError = module.dockIconErrorMessage {
+                    statusBanner(text: dockError, icon: "exclamationmark.triangle.fill", color: .orange) {
+                        module.dockIconErrorMessage = nil
                     }
                 }
 
@@ -410,6 +425,23 @@ private struct LaunchpadSettingsTabContent: View {
                     Toggle("", isOn: $configStore.config.launchpad.showInMenuBar)
                         .labelsHidden()
                         .toggleStyle(.switch)
+                }
+
+                Divider()
+
+                settingsRow(
+                    title: "在程序坞（Dock）显示图标",
+                    subtitle: "在 Dock 栏添加独立启动台图标，点击即可快速打开或关闭（切换时会短暂重启程序坞）"
+                ) {
+                    Toggle("", isOn: Binding(
+                        get: { configStore.config.launchpad.showInDock },
+                        set: { newValue in
+                            module.setShowInDock(newValue)
+                        }
+                    ))
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                    .disabled(!cfg.enabled)
                 }
 
                 Divider()
@@ -572,6 +604,9 @@ private struct LaunchpadSettingsTabContent: View {
                     }
                 }
             }
+        }
+        .onAppear {
+            module.syncDockIconWithSystem()
         }
     }
 

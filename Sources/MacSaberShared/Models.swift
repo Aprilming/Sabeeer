@@ -1340,6 +1340,8 @@ public struct LaunchpadHiddenApp: Codable, Identifiable, Equatable, Hashable {
 public struct LaunchpadConfig: Codable, Equatable {
     public var enabled: Bool
     public var showInMenuBar: Bool
+    /// Whether to install the standalone classic Launchpad icon into the macOS Dock.
+    public var showInDock: Bool
     public var displayLocation: LaunchpadDisplayLocation
     public var openBehavior: LaunchpadOpenBehavior
     public var hotkey: HotkeyConfig?
@@ -1391,6 +1393,7 @@ public struct LaunchpadConfig: Codable, Equatable {
     public init(
         enabled: Bool = true,
         showInMenuBar: Bool = false,
+        showInDock: Bool = false,
         displayLocation: LaunchpadDisplayLocation = .dockScreen,
         openBehavior: LaunchpadOpenBehavior = .retainLastState,
         hotkey: HotkeyConfig? = .defaultLaunchpad,
@@ -1430,6 +1433,7 @@ public struct LaunchpadConfig: Codable, Equatable {
     ) {
         self.enabled = enabled
         self.showInMenuBar = showInMenuBar
+        self.showInDock = showInDock
         self.displayLocation = displayLocation
         self.openBehavior = openBehavior
         self.hotkey = hotkey
@@ -1469,7 +1473,7 @@ public struct LaunchpadConfig: Codable, Equatable {
     }
 
     enum CodingKeys: String, CodingKey {
-        case enabled, showInMenuBar, displayLocation, openBehavior
+        case enabled, showInMenuBar, showInDock, displayLocation, openBehavior
         case hotkey, previousPageHotkey, nextPageHotkey
         case optionKeyGrouping, hotCorner, trackpadGesture
         case autoDisableSystemPinch
@@ -1487,6 +1491,7 @@ public struct LaunchpadConfig: Codable, Equatable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         self.enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
         self.showInMenuBar = try c.decodeIfPresent(Bool.self, forKey: .showInMenuBar) ?? false
+        self.showInDock = try c.decodeIfPresent(Bool.self, forKey: .showInDock) ?? false
         self.displayLocation = try c.decodeIfPresent(LaunchpadDisplayLocation.self, forKey: .displayLocation) ?? .dockScreen
         self.openBehavior = try c.decodeIfPresent(LaunchpadOpenBehavior.self, forKey: .openBehavior) ?? .retainLastState
         if c.contains(.hotkey) {

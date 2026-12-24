@@ -9,6 +9,7 @@ let package = Package(
     products: [
         .executable(name: "Sabeeer", targets: ["MacSaberApp"]),
         .executable(name: "SabeeerBatteryHelper", targets: ["SabeeerBatteryHelper"]),
+        .executable(name: "SabeeerLaunchpadHelper", targets: ["SabeeerLaunchpadHelper"]),
         .library(name: "MacSaberShared", targets: ["MacSaberShared"]),
         .library(name: "MacSaberCore", targets: ["MacSaberCore"]),
         .library(name: "ModuleQuickShelf", targets: ["ModuleQuickShelf"]),
@@ -89,6 +90,11 @@ let package = Package(
             path: "Sources/SabeeerBatteryHelper"
         ),
         .executableTarget(
+            name: "SabeeerLaunchpadHelper",
+            dependencies: ["MacSaberShared"],
+            path: "Sources/SabeeerLaunchpadHelper"
+        ),
+        .executableTarget(
             name: "MacSaberApp",
             dependencies: [
                 "MacSaberShared",
@@ -125,6 +131,11 @@ let package = Package(
             name: "ModuleMenuBarTests",
             dependencies: ["ModuleMenuBar", "MacSaberShared", "MacSaberCore"],
             path: "Tests/ModuleMenuBarTests"
+        ),
+        .testTarget(
+            name: "ModuleLaunchpadTests",
+            dependencies: ["ModuleLaunchpad", "MacSaberShared", "MacSaberCore"],
+            path: "Tests/ModuleLaunchpadTests"
         ),
     ]
 )

@@ -31,6 +31,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     private var statusItem: NSStatusItem?
     private var settingsWindow: NSWindow?
     private var cancellables = Set<AnyCancellable>()
+    private var launchpadModule: LaunchpadModule?
+    private var pendingLaunchpadURLAction: String?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
@@ -75,14 +77,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                 self?.rebuildMenu()
             }
         ))
-        registry.register(LaunchpadModule(
+        let launchpad = LaunchpadModule(
             onOpenSettings: { [weak self] in
                 self?.openSettingsWindow(selectingModuleID: "launchpad")
             },
             onOpenBatterySettings: { [weak self] in
                 self?.openSettingsWindow(selectingModuleID: "battery")
             }
-        ))
+        )
+        launchpadModule = launchpad
+        registry.register(launchpad)
         registry.register(CalendarModule(
             onOpenSettings: { [weak self] in
                 self?.openSettingsWindow(selectingModuleID: "menu_bar_calendar")
@@ -134,8 +138,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             }
             .store(in: &cancellables)
 
-        // Open Settings window on launch so user can configure folders & verify Finder extension
-        openSettingsWindow()
+        if CommandLine.arguments.contains("--open-launchpad") {
+            // Cold-launched from the Dock Launchpad icon: skip the settings window and go
+            // straight into the classic Launchpad.
+            launchpadModule?.openLaunchpad()
+        } else if let pendingAction = pendingLaunchpadURLAction {
+            pendingLaunchpadURLAction = nil
+            performLaunchpadURLAction(pendingAction)
+        } else {
+            // Open Settings window on launch so user can configure folders & verify Finder extension
+            openSettingsWindow()
+        }
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -173,8 +186,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
     func application(_ application: NSApplication, open urls: [URL]) {
         for url in urls {
-            guard url.scheme == MacSaberConstants.urlScheme,
-                  url.host == "action",
+            guard url.scheme == MacSaberConstants.urlScheme else { continue }
+
+            if url.host == "launchpad" {
+                let action = url.path.trimmingCharacters(in: CharacterSet(charactersIn: "/")).lowercased()
+                guard action == "toggle" || action == "open" else { continue }
+                if launchpadModule != nil {
+                    performLaunchpadURLAction(action)
+                } else {
+                    // URL delivered before module registration completes on cold launch.
+                    pendingLaunchpadURLAction = action
+                }
+                continue
+            }
+
+            guard url.host == "action",
                   let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
                   let encoded = components.queryItems?.first(where: { $0.name == "p" })?.value
             else { continue }
@@ -192,6 +218,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                let payload = try? JSONDecoder().decode(FinderActionPayload.self, from: data) {
                 SuperRightClickExecutor.shared.execute(payload)
             }
+        }
+    }
+
+    private func performLaunchpadURLAction(_ action: String) {
+        switch action {
+        case "toggle":
+            launchpadModule?.windowController.toggle()
+        case "open":
+            launchpadModule?.openLaunchpad()
+        default:
+            break
         }
     }
 

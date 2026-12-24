@@ -14,6 +14,7 @@ CODESIGN_IDENTITY="${CODESIGN_IDENTITY:-$LOCAL_SIGN_IDENTITY}"
 DIST_DIR="$ROOT_DIR/dist"
 APP_BUNDLE="$DIST_DIR/Sabeeer.app"
 APPEX_BUNDLE="$APP_BUNDLE/Contents/PlugIns/MacSaberFinderSync.appex"
+LAUNCHPAD_HELPER_APP="$APP_BUNDLE/Contents/Helpers/SabeeerLaunchpad.app"
 
 # Per-arch builds use --triple (no xcbuild needed, works with Command Line Tools only)
 APPEX_ARCHS=()
@@ -42,24 +43,30 @@ if [[ "$ARCH_MODE" == "host" ]]; then
   BIN_DIR="$(swift build -c "$CONFIG" --show-bin-path)"
   HOST_BIN="$BIN_DIR/Sabeeer"
   HELPER_BIN="$BIN_DIR/SabeeerBatteryHelper"
+  LAUNCHPAD_HELPER_BIN="$BIN_DIR/SabeeerLaunchpadHelper"
 else
   HOST_SLICES=()
   HELPER_SLICES=()
+  LAUNCHPAD_HELPER_SLICES=()
   for ARCH in "${APPEX_ARCHS[@]}"; do
     echo "   -> swift build for $ARCH"
     swift build -c "$CONFIG" --triple "${ARCH}-apple-macosx13.0"
     SLICE_DIR="$(swift build -c "$CONFIG" --triple "${ARCH}-apple-macosx13.0" --show-bin-path)"
     HOST_SLICES+=("$SLICE_DIR/Sabeeer")
     HELPER_SLICES+=("$SLICE_DIR/SabeeerBatteryHelper")
+    LAUNCHPAD_HELPER_SLICES+=("$SLICE_DIR/SabeeerLaunchpadHelper")
   done
   HOST_BIN="$MERGED_BIN_DIR/Sabeeer"
   HELPER_BIN="$MERGED_BIN_DIR/SabeeerBatteryHelper"
+  LAUNCHPAD_HELPER_BIN="$MERGED_BIN_DIR/SabeeerLaunchpadHelper"
   if (( ${#APPEX_ARCHS[@]} == 1 )); then
     cp "${HOST_SLICES[1]}" "$HOST_BIN"
     cp "${HELPER_SLICES[1]}" "$HELPER_BIN"
+    cp "${LAUNCHPAD_HELPER_SLICES[1]}" "$LAUNCHPAD_HELPER_BIN"
   else
     lipo -create "${HOST_SLICES[@]}" -output "$HOST_BIN"
     lipo -create "${HELPER_SLICES[@]}" -output "$HELPER_BIN"
+    lipo -create "${LAUNCHPAD_HELPER_SLICES[@]}" -output "$LAUNCHPAD_HELPER_BIN"
   fi
 fi
 
@@ -69,6 +76,8 @@ mkdir -p "$APP_BUNDLE/Contents/MacOS"
 mkdir -p "$APP_BUNDLE/Contents/Helpers"
 mkdir -p "$APP_BUNDLE/Contents/Resources"
 mkdir -p "$APPEX_BUNDLE/Contents/MacOS"
+mkdir -p "$LAUNCHPAD_HELPER_APP/Contents/MacOS"
+mkdir -p "$LAUNCHPAD_HELPER_APP/Contents/Resources"
 
 cp "$HOST_BIN" "$APP_BUNDLE/Contents/MacOS/Sabeeer"
 if [[ -f "$HELPER_BIN" ]]; then
@@ -80,6 +89,18 @@ if [[ -f "$ROOT_DIR/Resources/AppIcon.icns" ]]; then
   cp "$ROOT_DIR/Resources/AppIcon.icns" "$APP_BUNDLE/Contents/Resources/AppIcon.icns"
 fi
 echo -n "APPL????" > "$APP_BUNDLE/Contents/PkgInfo"
+
+if [[ ! -f "$LAUNCHPAD_HELPER_BIN" ]]; then
+  echo "❌ Missing SabeeerLaunchpadHelper binary: $LAUNCHPAD_HELPER_BIN" >&2
+  exit 1
+fi
+cp "$LAUNCHPAD_HELPER_BIN" "$LAUNCHPAD_HELPER_APP/Contents/MacOS/SabeeerLaunchpadHelper"
+chmod +x "$LAUNCHPAD_HELPER_APP/Contents/MacOS/SabeeerLaunchpadHelper"
+cp "$ROOT_DIR/Resources/LaunchpadHelperInfo.plist" "$LAUNCHPAD_HELPER_APP/Contents/Info.plist"
+if [[ -f "$ROOT_DIR/Resources/LaunchpadIcon.icns" ]]; then
+  cp "$ROOT_DIR/Resources/LaunchpadIcon.icns" "$LAUNCHPAD_HELPER_APP/Contents/Resources/LaunchpadIcon.icns"
+fi
+echo -n "APPL????" > "$LAUNCHPAD_HELPER_APP/Contents/PkgInfo"
 
 echo "==> [3/4] Compiling MacSaberFinderSync.appex (${APPEX_ARCHS[*]})..."
 SDK_PATH="$(xcrun --show-sdk-path)"
@@ -132,10 +153,12 @@ cp "$ROOT_DIR/Resources/FinderSyncInfo.plist" "$APPEX_BUNDLE/Contents/Info.plist
 if [[ -n "$APP_VERSION" ]]; then
   /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $APP_VERSION" "$APP_BUNDLE/Contents/Info.plist"
   /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $APP_VERSION" "$APPEX_BUNDLE/Contents/Info.plist"
+  /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $APP_VERSION" "$LAUNCHPAD_HELPER_APP/Contents/Info.plist"
 fi
 if [[ -n "$BUILD_NUMBER" ]]; then
   /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $BUILD_NUMBER" "$APP_BUNDLE/Contents/Info.plist"
   /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $BUILD_NUMBER" "$APPEX_BUNDLE/Contents/Info.plist"
+  /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $BUILD_NUMBER" "$LAUNCHPAD_HELPER_APP/Contents/Info.plist"
 fi
 
 SIGN_EXTRA_ARGS=()
@@ -192,6 +215,10 @@ fi
 
 if [[ -f "$APP_BUNDLE/Contents/Helpers/SabeeerBatteryHelper" ]]; then
   codesign --force "${SIGN_EXTRA_ARGS[@]}" "${SIGN_KEYCHAIN_ARGS[@]}" --sign "$SIGN_TARGET_IDENTITY" "$APP_BUNDLE/Contents/Helpers/SabeeerBatteryHelper"
+fi
+# Sign embedded Launchpad helper app from the inside out before signing the host bundle.
+if [[ -d "$LAUNCHPAD_HELPER_APP" ]]; then
+  codesign --force "${SIGN_EXTRA_ARGS[@]}" "${SIGN_KEYCHAIN_ARGS[@]}" --sign "$SIGN_TARGET_IDENTITY" "$LAUNCHPAD_HELPER_APP"
 fi
 codesign --force "${SIGN_EXTRA_ARGS[@]}" "${SIGN_KEYCHAIN_ARGS[@]}" --sign "$SIGN_TARGET_IDENTITY" --entitlements "$ROOT_DIR/Resources/FinderSync.entitlements" "$APPEX_BUNDLE"
 codesign --force "${SIGN_EXTRA_ARGS[@]}" "${SIGN_KEYCHAIN_ARGS[@]}" --sign "$SIGN_TARGET_IDENTITY" "$APP_BUNDLE"

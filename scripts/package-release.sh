@@ -24,6 +24,9 @@ lipo -info "$APP_BUNDLE/Contents/MacOS/Sabeeer"
 if [[ -f "$APP_BUNDLE/Contents/Helpers/SabeeerBatteryHelper" ]]; then
   lipo -info "$APP_BUNDLE/Contents/Helpers/SabeeerBatteryHelper"
 fi
+if [[ -f "$APP_BUNDLE/Contents/Helpers/SabeeerLaunchpad.app/Contents/MacOS/SabeeerLaunchpadHelper" ]]; then
+  lipo -info "$APP_BUNDLE/Contents/Helpers/SabeeerLaunchpad.app/Contents/MacOS/SabeeerLaunchpadHelper"
+fi
 lipo -info "$APP_BUNDLE/Contents/PlugIns/MacSaberFinderSync.appex/Contents/MacOS/MacSaberFinderSync"
 
 mkdir -p "$RELEASE_DIR"
