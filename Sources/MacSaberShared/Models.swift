@@ -2326,6 +2326,7 @@ public struct AIQuotaConfig: Codable, Equatable {
 
 public struct AppConfig: Codable, Equatable {
     public var launchAtLogin: Bool
+    public var openMainWindowOnLaunch: Bool
     public var showMenuBarIcon: Bool
     public var confirmBeforeQuit: Bool
     public var superRightClick: SuperRightClickConfig
@@ -2341,6 +2342,7 @@ public struct AppConfig: Codable, Equatable {
 
     public init(
         launchAtLogin: Bool = false,
+        openMainWindowOnLaunch: Bool = false,
         showMenuBarIcon: Bool = true,
         confirmBeforeQuit: Bool = true,
         superRightClick: SuperRightClickConfig = SuperRightClickConfig(),
@@ -2355,6 +2357,7 @@ public struct AppConfig: Codable, Equatable {
         aiQuota: AIQuotaConfig = AIQuotaConfig()
     ) {
         self.launchAtLogin = launchAtLogin
+        self.openMainWindowOnLaunch = openMainWindowOnLaunch
         self.showMenuBarIcon = showMenuBarIcon
         self.confirmBeforeQuit = confirmBeforeQuit
         self.superRightClick = superRightClick
@@ -2370,12 +2373,13 @@ public struct AppConfig: Codable, Equatable {
     }
 
     enum CodingKeys: String, CodingKey {
-        case launchAtLogin, showMenuBarIcon, confirmBeforeQuit, superRightClick, quickShelf, clipboard, menuBar, screenshot, battery, fanControl, launchpad, menuBarCalendar, aiQuota
+        case launchAtLogin, openMainWindowOnLaunch, showMenuBarIcon, confirmBeforeQuit, superRightClick, quickShelf, clipboard, menuBar, screenshot, battery, fanControl, launchpad, menuBarCalendar, aiQuota
     }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         self.launchAtLogin = try c.decodeIfPresent(Bool.self, forKey: .launchAtLogin) ?? false
+        self.openMainWindowOnLaunch = try c.decodeIfPresent(Bool.self, forKey: .openMainWindowOnLaunch) ?? false
         self.showMenuBarIcon = try c.decodeIfPresent(Bool.self, forKey: .showMenuBarIcon) ?? true
         self.confirmBeforeQuit = try c.decodeIfPresent(Bool.self, forKey: .confirmBeforeQuit) ?? true
         self.superRightClick = try c.decodeIfPresent(SuperRightClickConfig.self, forKey: .superRightClick) ?? SuperRightClickConfig()

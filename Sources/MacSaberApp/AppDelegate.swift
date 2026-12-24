@@ -145,8 +145,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         } else if let pendingAction = pendingLaunchpadURLAction {
             pendingLaunchpadURLAction = nil
             performLaunchpadURLAction(pendingAction)
-        } else {
-            // Open Settings window on launch so user can configure folders & verify Finder extension
+        } else if ConfigStore.shared.config.openMainWindowOnLaunch {
             openSettingsWindow()
         }
     }

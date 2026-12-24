@@ -132,12 +132,14 @@ struct GeneralSettingsView: View {
                             }
                         ))
 
+                        Toggle("启动时自动打开主面板", isOn: $store.config.openMainWindowOnLaunch)
+
                         Toggle("在菜单栏显示 Sabeeer 图标", isOn: $store.config.showMenuBarIcon)
 
                         Toggle("退出前二次确认（⌘Q）", isOn: $store.config.confirmBeforeQuit)
 
                         if !store.config.showMenuBarIcon {
-                            Text("图标已隐藏。之后重新启动 Sabeeer 会打开本窗口，可在此重新开启。")
+                            Text("图标已隐藏。在访达或聚焦搜索中再次打开 Sabeeer 即可唤出主面板，可在此重新开启。")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
