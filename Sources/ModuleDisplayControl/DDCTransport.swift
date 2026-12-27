@@ -133,6 +133,89 @@ enum DDCTransportFactory {
     }
 }
 
+/// Detailed I2C failure classification used to produce `blocked` probe results with a
+/// human-readable reason.
+enum DDCTransportFailure: Error, Equatable {
+    case noChannel
+    case writeFailed(IOReturn)
+    case readFailed(IOReturn)
+    case timeout
+
+    var detail: String {
+        switch self {
+        case .noChannel:
+            return "无匹配 IOAVService/I2C 通道"
+        case .writeFailed(let code):
+            return String(format: "I2C 写入失败（IOReturn 0x%08X）", UInt32(bitPattern: code))
+        case .readFailed(let code):
+            return String(format: "I2C 读取失败（IOReturn 0x%08X）", UInt32(bitPattern: code))
+        case .timeout:
+            return "等待显示器 DDC 回包超时"
+        }
+    }
+}
+
+enum DDCTransportProbeSupport {
+    static func classifyFailure(_ code: IOReturn, isRead: Bool) -> DDCTransportFailure {
+        if code == kIOReturnTimeout || code == kIOReturnNotResponding {
+            return .timeout
+        }
+        return isRead ? .readFailed(code) : .writeFailed(code)
+    }
+
+    static func makeResult(
+        command: UInt8,
+        reply: [UInt8],
+        probedAt: Date = Date()
+    ) -> DDCFeatureProbeResult {
+        let name = DDCVCP.displayName(for: command)
+        switch DDCWire.parseFeatureReply(reply, command: command) {
+        case .supported(let reading):
+            return DDCFeatureProbeResult(
+                vcpCode: command,
+                name: name,
+                state: .supported,
+                reading: reading,
+                detail: String(format: "VCP 0x%02X 读取成功", command),
+                probedAt: probedAt
+            )
+        case .unsupported(let resultCode):
+            return DDCFeatureProbeResult(
+                vcpCode: command,
+                name: name,
+                state: .unsupported,
+                reading: nil,
+                detail: String(format: "显示器返回不支持该 VCP（结果码 0x%02X）", resultCode),
+                probedAt: probedAt
+            )
+        case .corrupt:
+            return DDCFeatureProbeResult(
+                vcpCode: command,
+                name: name,
+                state: .blocked,
+                reading: nil,
+                detail: "DDC 回包损坏、校验和错误或全零",
+                probedAt: probedAt
+            )
+        }
+    }
+
+    static func blockedResult(
+        command: UInt8,
+        failure: DDCTransportFailure,
+        probedAt: Date = Date()
+    ) -> DDCFeatureProbeResult {
+        DDCFeatureProbeResult(
+            vcpCode: command,
+            name: DDCVCP.displayName(for: command),
+            state: .blocked,
+            reading: nil,
+            detail: failure.detail,
+            probedAt: probedAt
+        )
+    }
+}
+
 #if arch(arm64)
 
 /// Apple Silicon DDC/CI transport backed by the private `IOAVService` symbols,
@@ -286,89 +369,6 @@ final class AppleSiliconDDCProvider {
             return nil
         }
         return unmanaged.takeRetainedValue()
-    }
-}
-
-/// Detailed I2C failure classification used to produce `blocked` probe results with a
-/// human-readable reason.
-enum DDCTransportFailure: Error, Equatable {
-    case noChannel
-    case writeFailed(IOReturn)
-    case readFailed(IOReturn)
-    case timeout
-
-    var detail: String {
-        switch self {
-        case .noChannel:
-            return "无匹配 IOAVService/I2C 通道"
-        case .writeFailed(let code):
-            return String(format: "I2C 写入失败（IOReturn 0x%08X）", UInt32(bitPattern: code))
-        case .readFailed(let code):
-            return String(format: "I2C 读取失败（IOReturn 0x%08X）", UInt32(bitPattern: code))
-        case .timeout:
-            return "等待显示器 DDC 回包超时"
-        }
-    }
-}
-
-enum DDCTransportProbeSupport {
-    static func classifyFailure(_ code: IOReturn, isRead: Bool) -> DDCTransportFailure {
-        if code == kIOReturnTimeout || code == kIOReturnNotResponding {
-            return .timeout
-        }
-        return isRead ? .readFailed(code) : .writeFailed(code)
-    }
-
-    static func makeResult(
-        command: UInt8,
-        reply: [UInt8],
-        probedAt: Date = Date()
-    ) -> DDCFeatureProbeResult {
-        let name = DDCVCP.displayName(for: command)
-        switch DDCWire.parseFeatureReply(reply, command: command) {
-        case .supported(let reading):
-            return DDCFeatureProbeResult(
-                vcpCode: command,
-                name: name,
-                state: .supported,
-                reading: reading,
-                detail: String(format: "VCP 0x%02X 读取成功", command),
-                probedAt: probedAt
-            )
-        case .unsupported(let resultCode):
-            return DDCFeatureProbeResult(
-                vcpCode: command,
-                name: name,
-                state: .unsupported,
-                reading: nil,
-                detail: String(format: "显示器返回不支持该 VCP（结果码 0x%02X）", resultCode),
-                probedAt: probedAt
-            )
-        case .corrupt:
-            return DDCFeatureProbeResult(
-                vcpCode: command,
-                name: name,
-                state: .blocked,
-                reading: nil,
-                detail: "DDC 回包损坏、校验和错误或全零",
-                probedAt: probedAt
-            )
-        }
-    }
-
-    static func blockedResult(
-        command: UInt8,
-        failure: DDCTransportFailure,
-        probedAt: Date = Date()
-    ) -> DDCFeatureProbeResult {
-        DDCFeatureProbeResult(
-            vcpCode: command,
-            name: DDCVCP.displayName(for: command),
-            state: .blocked,
-            reading: nil,
-            detail: failure.detail,
-            probedAt: probedAt
-        )
     }
 }
 
