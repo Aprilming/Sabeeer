@@ -550,7 +550,6 @@ public struct QuickShelfConfig: Codable, Equatable {
         if FileManager.default.fileExists(atPath: desktop) {
             items.append(ShelfFolderItem(alias: "桌面", path: desktop))
         }
-        items.append(ShelfFolderItem(alias: "tmp", path: "/tmp"))
         return items
     }
 }
