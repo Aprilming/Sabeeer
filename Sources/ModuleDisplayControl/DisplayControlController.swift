@@ -164,7 +164,12 @@ public final class DisplayControlController: ObservableObject {
                     scheduleApply(for: state)
                 }
             } else {
-                probeExternalDisplay(state.descriptor, generation: generation)
+                // An explicit rescan must not reuse potentially stale IOAVService handles.
+                probeExternalDisplay(
+                    state.descriptor,
+                    generation: generation,
+                    refreshTransport: true
+                )
             }
         }
     }
@@ -176,7 +181,11 @@ public final class DisplayControlController: ObservableObject {
         guard !state.isBuiltin else { return }
         displays[index].isProbing = true
         displays[index].lastError = nil
-        probeExternalDisplay(state.descriptor, generation: probeGeneration)
+        probeExternalDisplay(
+            state.descriptor,
+            generation: probeGeneration,
+            refreshTransport: true
+        )
     }
 
     /// Sends the configured sleep power mode (0x04 standby or 0x05 off) to test the
@@ -203,8 +212,12 @@ public final class DisplayControlController: ObservableObject {
         }
     }
 
-    private func probeExternalDisplay(_ descriptor: DisplayDescriptor, generation: Int) {
-        hardware.probe(descriptor: descriptor) { [weak self] result in
+    private func probeExternalDisplay(
+        _ descriptor: DisplayDescriptor,
+        generation: Int,
+        refreshTransport: Bool = false
+    ) {
+        hardware.probe(descriptor: descriptor, refreshTransport: refreshTransport) { [weak self] result in
             Task { @MainActor [weak self] in
                 guard let self, self.isStarted, self.probeGeneration == generation else { return }
                 self.handleProbeResult(result)
