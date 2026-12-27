@@ -10,12 +10,24 @@ public final class DisplayControlController: ObservableObject {
     @Published public private(set) var displays: [DisplayControlState] = []
     @Published public private(set) var lastError: String?
 
-    private let hardware = DisplayHardwareService()
+    private let hardware: DisplayHardwareService
     private var screenObserver: NSObjectProtocol?
     private var isStarted = false
     private var probeGeneration = 0
+    /// Monotonically increasing per-display operation generation. Incremented whenever a new
+    /// apply/reset operation is issued or the display list is rebuilt, so stale callbacks can
+    /// never overwrite newer state or errors.
+    private var operationSequence = 0
+    private var displayGenerations: [String: Int] = [:]
 
-    public init() {}
+    public init() {
+        self.hardware = DisplayHardwareService()
+    }
+
+    init(hardware: DisplayHardwareService, displays: [DisplayControlState] = []) {
+        self.hardware = hardware
+        self.displays = displays
+    }
 
     public var builtinDisplays: [DisplayControlState] {
         displays.filter(\.isBuiltin)
@@ -46,6 +58,7 @@ public final class DisplayControlController: ObservableObject {
         guard isStarted else { return }
         isStarted = false
         probeGeneration += 1
+        displayGenerations.removeAll()
         if let screenObserver {
             NotificationCenter.default.removeObserver(screenObserver)
             self.screenObserver = nil
@@ -55,9 +68,14 @@ public final class DisplayControlController: ObservableObject {
 
     public func rescan() {
         guard isStarted else { return }
+        rescan(with: DisplayDiscovery.currentDisplays())
+    }
+
+    func rescan(with descriptors: [DisplayDescriptor]) {
         probeGeneration += 1
         let generation = probeGeneration
-        let descriptors = DisplayDiscovery.currentDisplays()
+        // A rescan replaces the display list; invalidate all in-flight apply/reset callbacks.
+        displayGenerations.removeAll()
         let cfg = ConfigStore.shared.config.displayControl
         let previousByStableID = Dictionary(uniqueKeysWithValues: displays.map { ($0.stableID, $0) })
 
@@ -184,52 +202,36 @@ public final class DisplayControlController: ObservableObject {
         scheduleApply(for: state)
     }
 
-    /// Resets software Gamma adjustments for this display and removes its local profile,
-    /// while preserving hardware brightness/contrast (native or DDC) and reading those
-    /// values back so the UI reflects what the display is actually using.
+    /// Resets this display to the fixed defaults: native/DDC hardware dimensions go to 50%
+    /// (written to hardware) and software/unavailable dimensions go to 100% (restoring the
+    /// original Gamma table when software Gamma was involved). Cancels any pending debounced
+    /// apply and removes the local profile.
     public func resetDisplay(_ displayID: CGDirectDisplayID) {
         guard let index = displays.firstIndex(where: { $0.descriptor.displayID == displayID }) else { return }
         let state = displays[index]
         let plan = DisplayResetPolicy.plan(for: state)
+        let generation = nextOperationGeneration(for: state.stableID)
 
         hardware.cancelPendingApply(for: state.stableID)
         ConfigStore.shared.config.displayControl.profiles.removeValue(forKey: state.stableID)
 
         var updated = state
-        updated.brightness = plan.brightness
-        updated.contrast = plan.contrast
+        updated.setBrightness(plan.brightness)
+        updated.setContrast(plan.contrast)
         updated.lastError = nil
         displays[index] = updated
 
-        if plan.restoreSoftwareGamma {
-            hardware.restoreSoftwareGamma(
-                displayID: state.descriptor.displayID,
-                stableID: state.stableID
-            )
+        hardware.reset(descriptor: state.descriptor, plan: plan) { [weak self] outcome in
+            self?.handleResetOutcome(outcome, generation: generation)
         }
+    }
 
-        if plan.needsNativeBrightnessReadBack,
-           let nativeValue = DisplayServicesBridge.shared.getBrightness(state.descriptor.displayID) {
-            if let currentIndex = displays.firstIndex(where: { $0.stableID == state.stableID }) {
-                displays[currentIndex].setBrightness(Double(nativeValue) * 100.0)
-            }
-        }
-
-        if plan.needsDDCBrightnessReadBack || plan.needsDDCContrastReadBack {
-            hardware.readDDCValues(descriptor: state.descriptor) { [weak self] brightness, contrast in
-                Task { @MainActor [weak self] in
-                    guard let self,
-                          let currentIndex = self.displays.firstIndex(where: { $0.stableID == state.stableID })
-                    else { return }
-                    if plan.needsDDCBrightnessReadBack, let brightness {
-                        self.displays[currentIndex].setBrightness(brightness.percent)
-                    }
-                    if plan.needsDDCContrastReadBack, let contrast {
-                        self.displays[currentIndex].setContrast(contrast.percent)
-                    }
-                }
-            }
-        }
+    private func handleResetOutcome(_ outcome: DisplayResetOutcome, generation: Int) {
+        guard isCurrentOperation(generation, for: outcome.stableID) else { return }
+        guard let index = displays.firstIndex(where: { $0.stableID == outcome.stableID }) else { return }
+        lastError = outcome.error
+        guard displays[index].lastError != outcome.error else { return }
+        displays[index].lastError = outcome.error
     }
 
     public func resetAllDisplays() {
@@ -299,6 +301,7 @@ public final class DisplayControlController: ObservableObject {
     private func scheduleApply(for state: DisplayControlState) {
         let cfg = ConfigStore.shared.config.displayControl
         let allowFallback = cfg.effectiveAllowSoftwareFallback(for: state.stableID)
+        let generation = nextOperationGeneration(for: state.stableID)
         hardware.apply(
             descriptor: state.descriptor,
             brightness: state.brightness,
@@ -307,11 +310,12 @@ public final class DisplayControlController: ObservableObject {
             contrastTransport: state.contrastTransport,
             allowSoftwareFallback: allowFallback
         ) { [weak self] outcome in
-            self?.handleApplyOutcome(outcome)
+            self?.handleApplyOutcome(outcome, generation: generation)
         }
     }
 
-    private func handleApplyOutcome(_ outcome: DisplayApplyOutcome) {
+    private func handleApplyOutcome(_ outcome: DisplayApplyOutcome, generation: Int) {
+        guard isCurrentOperation(generation, for: outcome.stableID) else { return }
         guard let index = displays.firstIndex(where: { $0.stableID == outcome.stableID }) else { return }
         var state = displays[index]
         var changed = false
@@ -335,5 +339,19 @@ public final class DisplayControlController: ObservableObject {
             displays[index] = state
         }
         lastError = outcome.error
+    }
+
+    @discardableResult
+    private func nextOperationGeneration(for stableID: String) -> Int {
+        operationSequence += 1
+        displayGenerations[stableID] = operationSequence
+        return operationSequence
+    }
+
+    /// A callback is valid only if it belongs to the latest operation for a display that is
+    /// still present in `displays`.
+    private func isCurrentOperation(_ generation: Int, for stableID: String) -> Bool {
+        guard displayGenerations[stableID] == generation else { return false }
+        return displays.contains { $0.stableID == stableID }
     }
 }

@@ -137,61 +137,58 @@ public struct DisplayControlState: Identifiable, Equatable {
     }
 }
 
-/// Pure plan describing how a reset should treat each display without overwriting
-/// hardware brightness/contrast that the user already tuned on the monitor itself.
+/// Pure plan describing how a reset should treat each display: hardware dimensions
+/// (native/DDC) reset to 50% and are written to the hardware, while software/unavailable
+/// dimensions reset to 100% and restore their original Gamma table when needed.
 public struct DisplayResetPlan: Equatable {
     public let brightness: Double
     public let contrast: Double
     public let restoreSoftwareGamma: Bool
-    public let needsNativeBrightnessReadBack: Bool
-    public let needsDDCBrightnessReadBack: Bool
-    public let needsDDCContrastReadBack: Bool
+    public let needsNativeBrightnessWrite: Bool
+    public let needsDDCBrightnessWrite: Bool
+    public let needsDDCContrastWrite: Bool
 
     public init(
         brightness: Double,
         contrast: Double,
         restoreSoftwareGamma: Bool,
-        needsNativeBrightnessReadBack: Bool,
-        needsDDCBrightnessReadBack: Bool,
-        needsDDCContrastReadBack: Bool
+        needsNativeBrightnessWrite: Bool,
+        needsDDCBrightnessWrite: Bool,
+        needsDDCContrastWrite: Bool
     ) {
         self.brightness = brightness
         self.contrast = contrast
         self.restoreSoftwareGamma = restoreSoftwareGamma
-        self.needsNativeBrightnessReadBack = needsNativeBrightnessReadBack
-        self.needsDDCBrightnessReadBack = needsDDCBrightnessReadBack
-        self.needsDDCContrastReadBack = needsDDCContrastReadBack
+        self.needsNativeBrightnessWrite = needsNativeBrightnessWrite
+        self.needsDDCBrightnessWrite = needsDDCBrightnessWrite
+        self.needsDDCContrastWrite = needsDDCContrastWrite
     }
 }
 
 public enum DisplayResetPolicy {
-    /// Software-controlled dimensions reset to neutral 100% and restore their Gamma table;
-    /// native/DDC dimensions keep the current hardware values and request a read-back.
+    /// Fixed reset target for hardware-controlled dimensions (native brightness, DDC brightness/contrast).
+    public static let hardwareResetPercent: Double = 50
+    /// Fixed reset target for software-controlled and unavailable dimensions.
+    public static let softwareResetPercent: Double = 100
+
     public static func plan(for state: DisplayControlState) -> DisplayResetPlan {
+        let brightnessUsesNative = state.brightnessTransport == .native
+        let brightnessUsesDDC = state.brightnessTransport == .ddc
+        let contrastUsesDDC = state.contrastTransport == .ddc
         let brightnessUsesSoftware = state.brightnessTransport == .software
         let contrastUsesSoftware = state.contrastTransport == .software
 
-        let brightness: Double
-        if brightnessUsesSoftware || state.brightnessTransport == .unavailable {
-            brightness = 100
-        } else {
-            brightness = state.brightness
-        }
-
-        let contrast: Double
-        if contrastUsesSoftware || state.contrastTransport == .unavailable {
-            contrast = 100
-        } else {
-            contrast = state.contrast
-        }
-
         return DisplayResetPlan(
-            brightness: brightness,
-            contrast: contrast,
+            brightness: brightnessUsesNative || brightnessUsesDDC
+                ? hardwareResetPercent
+                : softwareResetPercent,
+            contrast: contrastUsesDDC
+                ? hardwareResetPercent
+                : softwareResetPercent,
             restoreSoftwareGamma: brightnessUsesSoftware || contrastUsesSoftware,
-            needsNativeBrightnessReadBack: state.brightnessTransport == .native,
-            needsDDCBrightnessReadBack: state.brightnessTransport == .ddc,
-            needsDDCContrastReadBack: state.contrastTransport == .ddc
+            needsNativeBrightnessWrite: brightnessUsesNative,
+            needsDDCBrightnessWrite: brightnessUsesDDC,
+            needsDDCContrastWrite: contrastUsesDDC
         )
     }
 }
