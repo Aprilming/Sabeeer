@@ -2355,6 +2355,28 @@ public struct DisplayProfile: Codable, Equatable, Hashable {
     }
 }
 
+/// Power mode used when putting external DDC-controlled displays to sleep.
+public enum DisplaySleepPowerMode: String, Codable, Equatable, Hashable, CaseIterable {
+    /// VCP 0xD6 value 0x04 (Standby).
+    case standby
+    /// VCP 0xD6 value 0x05 (Off).
+    case off
+
+    public var ddcValue: UInt16 {
+        switch self {
+        case .standby: return 0x04
+        case .off: return 0x05
+        }
+    }
+
+    public var displayName: String {
+        switch self {
+        case .standby: return "待机 (0x04)"
+        case .off: return "断电 (0x05)"
+        }
+    }
+}
+
 public struct DisplayControlConfig: Codable, Equatable {
     public var enabled: Bool
     public var showInMenuBar: Bool
@@ -2362,21 +2384,34 @@ public struct DisplayControlConfig: Codable, Equatable {
     public var allowSoftwareFallback: Bool
     /// Per-display settings keyed by a stable display identifier.
     public var profiles: [String: DisplayProfile]
+    /// Whether external displays supporting VCP 0xD6 should be powered off before sleep.
+    public var sleepPowerOffEnabled: Bool
+    /// Power mode sent to VCP 0xD6 when sleeping.
+    public var sleepPowerOffMode: DisplaySleepPowerMode
+    /// Whether to keep polling VCP 0xD6 while the screens are off to re-send power-off.
+    public var sleepPollingEnabled: Bool
 
     public init(
         enabled: Bool = true,
         showInMenuBar: Bool = true,
         allowSoftwareFallback: Bool = true,
-        profiles: [String: DisplayProfile] = [:]
+        profiles: [String: DisplayProfile] = [:],
+        sleepPowerOffEnabled: Bool = true,
+        sleepPowerOffMode: DisplaySleepPowerMode = .standby,
+        sleepPollingEnabled: Bool = true
     ) {
         self.enabled = enabled
         self.showInMenuBar = showInMenuBar
         self.allowSoftwareFallback = allowSoftwareFallback
         self.profiles = profiles
+        self.sleepPowerOffEnabled = sleepPowerOffEnabled
+        self.sleepPowerOffMode = sleepPowerOffMode
+        self.sleepPollingEnabled = sleepPollingEnabled
     }
 
     enum CodingKeys: String, CodingKey {
         case enabled, showInMenuBar, allowSoftwareFallback, profiles
+        case sleepPowerOffEnabled, sleepPowerOffMode, sleepPollingEnabled
     }
 
     public init(from decoder: Decoder) throws {
@@ -2385,6 +2420,9 @@ public struct DisplayControlConfig: Codable, Equatable {
         self.showInMenuBar = try c.decodeIfPresent(Bool.self, forKey: .showInMenuBar) ?? true
         self.allowSoftwareFallback = try c.decodeIfPresent(Bool.self, forKey: .allowSoftwareFallback) ?? true
         self.profiles = try c.decodeIfPresent([String: DisplayProfile].self, forKey: .profiles) ?? [:]
+        self.sleepPowerOffEnabled = try c.decodeIfPresent(Bool.self, forKey: .sleepPowerOffEnabled) ?? true
+        self.sleepPowerOffMode = try c.decodeIfPresent(DisplaySleepPowerMode.self, forKey: .sleepPowerOffMode) ?? .standby
+        self.sleepPollingEnabled = try c.decodeIfPresent(Bool.self, forKey: .sleepPollingEnabled) ?? true
     }
 
     public func profile(for stableID: String) -> DisplayProfile {

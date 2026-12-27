@@ -289,6 +289,89 @@ final class AppleSiliconDDCProvider {
     }
 }
 
+/// Detailed I2C failure classification used to produce `blocked` probe results with a
+/// human-readable reason.
+enum DDCTransportFailure: Error, Equatable {
+    case noChannel
+    case writeFailed(IOReturn)
+    case readFailed(IOReturn)
+    case timeout
+
+    var detail: String {
+        switch self {
+        case .noChannel:
+            return "无匹配 IOAVService/I2C 通道"
+        case .writeFailed(let code):
+            return String(format: "I2C 写入失败（IOReturn 0x%08X）", UInt32(bitPattern: code))
+        case .readFailed(let code):
+            return String(format: "I2C 读取失败（IOReturn 0x%08X）", UInt32(bitPattern: code))
+        case .timeout:
+            return "等待显示器 DDC 回包超时"
+        }
+    }
+}
+
+enum DDCTransportProbeSupport {
+    static func classifyFailure(_ code: IOReturn, isRead: Bool) -> DDCTransportFailure {
+        if code == kIOReturnTimeout || code == kIOReturnNotResponding {
+            return .timeout
+        }
+        return isRead ? .readFailed(code) : .writeFailed(code)
+    }
+
+    static func makeResult(
+        command: UInt8,
+        reply: [UInt8],
+        probedAt: Date = Date()
+    ) -> DDCFeatureProbeResult {
+        let name = DDCVCP.displayName(for: command)
+        switch DDCWire.parseFeatureReply(reply, command: command) {
+        case .supported(let reading):
+            return DDCFeatureProbeResult(
+                vcpCode: command,
+                name: name,
+                state: .supported,
+                reading: reading,
+                detail: String(format: "VCP 0x%02X 读取成功", command),
+                probedAt: probedAt
+            )
+        case .unsupported(let resultCode):
+            return DDCFeatureProbeResult(
+                vcpCode: command,
+                name: name,
+                state: .unsupported,
+                reading: nil,
+                detail: String(format: "显示器返回不支持该 VCP（结果码 0x%02X）", resultCode),
+                probedAt: probedAt
+            )
+        case .corrupt:
+            return DDCFeatureProbeResult(
+                vcpCode: command,
+                name: name,
+                state: .blocked,
+                reading: nil,
+                detail: "DDC 回包损坏、校验和错误或全零",
+                probedAt: probedAt
+            )
+        }
+    }
+
+    static func blockedResult(
+        command: UInt8,
+        failure: DDCTransportFailure,
+        probedAt: Date = Date()
+    ) -> DDCFeatureProbeResult {
+        DDCFeatureProbeResult(
+            vcpCode: command,
+            name: DDCVCP.displayName(for: command),
+            state: .blocked,
+            reading: nil,
+            detail: failure.detail,
+            probedAt: probedAt
+        )
+    }
+}
+
 final class AppleSiliconDDCTransport: DDCTransport {
     private static let ddcAddress7Bit: UInt32 = 0x37
     private static let ddcDataAddress: UInt32 = 0x51
@@ -319,23 +402,36 @@ final class AppleSiliconDDCTransport: DDCTransport {
     }
 
     func readVCP(_ command: UInt8) -> DDCReading? {
-        guard service != nil else { return nil }
-        let packet = DDCWire.appleSiliconReadPacket(command: command)
-        var reply = [UInt8](repeating: 0, count: 11)
-        guard perform(packet: packet, reply: &reply, expectsReply: true) else { return nil }
-        return DDCWire.parseReply(reply, command: command)
+        let result = probeVCP(command)
+        return result.state == .supported ? result.reading : nil
     }
 
     func writeVCP(_ command: UInt8, value: UInt16) -> Bool {
         guard service != nil else { return false }
         let packet = DDCWire.appleSiliconWritePacket(command: command, value: value)
-        var empty: [UInt8] = []
-        return perform(packet: packet, reply: &empty, expectsReply: false)
+        if case .success = perform(packet: packet, expectsReply: false) {
+            return true
+        }
+        return false
     }
 
-    private func perform(packet: [UInt8], reply: inout [UInt8], expectsReply: Bool) -> Bool {
-        guard let service else { return false }
+    func probeVCP(_ command: UInt8) -> DDCFeatureProbeResult {
+        guard service != nil else {
+            return DDCTransportProbeSupport.blockedResult(command: command, failure: .noChannel)
+        }
+        let packet = DDCWire.appleSiliconReadPacket(command: command)
+        switch perform(packet: packet, expectsReply: true) {
+        case .failure(let failure):
+            return DDCTransportProbeSupport.blockedResult(command: command, failure: failure)
+        case .success(let reply):
+            return DDCTransportProbeSupport.makeResult(command: command, reply: reply)
+        }
+    }
+
+    private func perform(packet: [UInt8], expectsReply: Bool) -> Result<[UInt8], DDCTransportFailure> {
+        guard let service else { return .failure(.noChannel) }
         var packet = packet
+        var lastFailure: DDCTransportFailure = .timeout
         for attempt in 0..<3 {
             usleep(10_000)
             let writeResult = packet.withUnsafeMutableBufferPointer { buffer in
@@ -348,21 +444,24 @@ final class AppleSiliconDDCTransport: DDCTransport {
                 )
             }
             if writeResult != kIOReturnSuccess {
-                if attempt == 2 { return false }
+                lastFailure = DDCTransportProbeSupport.classifyFailure(writeResult, isRead: false)
+                if attempt == 2 { return .failure(lastFailure) }
                 usleep(15_000)
                 continue
             }
-            guard expectsReply else { return true }
+            guard expectsReply else { return .success([]) }
             usleep(35_000)
+            var reply = [UInt8](repeating: 0, count: 11)
             let readResult = reply.withUnsafeMutableBufferPointer { buffer in
                 readFn(service, Self.ddcAddress7Bit, 0, buffer.baseAddress, UInt32(buffer.count))
             }
             if readResult == kIOReturnSuccess {
-                return true
+                return .success(reply)
             }
+            lastFailure = DDCTransportProbeSupport.classifyFailure(readResult, isRead: true)
             usleep(15_000)
         }
-        return false
+        return .failure(lastFailure)
     }
 }
 
@@ -441,18 +540,30 @@ final class IntelDDCTransport: DDCTransport {
     }
 
     func readVCP(_ command: UInt8) -> DDCReading? {
-        let packet = DDCWire.standardReadPacket(command: command)
-        guard let reply = perform(packet: packet, replyCount: 11) else { return nil }
-        return DDCWire.parseReply(reply, command: command)
+        let result = probeVCP(command)
+        return result.state == .supported ? result.reading : nil
     }
 
     func writeVCP(_ command: UInt8, value: UInt16) -> Bool {
         let packet = DDCWire.standardWritePacket(command: command, value: value)
-        return perform(packet: packet, replyCount: 0) != nil
+        if case .success = perform(packet: packet, replyCount: 0) {
+            return true
+        }
+        return false
     }
 
-    private func perform(packet: [UInt8], replyCount: Int) -> [UInt8]? {
-        guard let connect else { return nil }
+    func probeVCP(_ command: UInt8) -> DDCFeatureProbeResult {
+        let packet = DDCWire.standardReadPacket(command: command)
+        switch perform(packet: packet, replyCount: 11) {
+        case .failure(let failure):
+            return DDCTransportProbeSupport.blockedResult(command: command, failure: failure)
+        case .success(let reply):
+            return DDCTransportProbeSupport.makeResult(command: command, reply: reply)
+        }
+    }
+
+    private func perform(packet: [UInt8], replyCount: Int) -> Result<[UInt8], DDCTransportFailure> {
+        guard let connect else { return .failure(.noChannel) }
         var sendBuffer = packet
         var replyBuffer = [UInt8](repeating: 0, count: max(replyCount, 1))
         var request = IOI2CRequest()
@@ -472,8 +583,15 @@ final class IntelDDCTransport: DDCTransport {
                 return IOI2CSendRequest(connect, 0, &request)
             }
         }
-        guard result == kIOReturnSuccess, request.result == kIOReturnSuccess else { return nil }
-        return replyCount > 0 ? replyBuffer : []
+        let effectiveResult = result == kIOReturnSuccess ? request.result : result
+        guard result == kIOReturnSuccess, effectiveResult == kIOReturnSuccess else {
+            let failure = DDCTransportProbeSupport.classifyFailure(
+                effectiveResult,
+                isRead: replyCount > 0
+            )
+            return .failure(failure)
+        }
+        return .success(replyCount > 0 ? replyBuffer : [])
     }
 }
 

@@ -9,11 +9,15 @@ import MacSaberShared
 public final class DisplayControlController: ObservableObject {
     @Published public private(set) var displays: [DisplayControlState] = []
     @Published public private(set) var lastError: String?
+    @Published public private(set) var powerState: DisplayPowerState = .awake
+    @Published public private(set) var powerEvents: [DisplayPowerEvent] = []
 
     private let hardware = DisplayHardwareService()
     private var screenObserver: NSObjectProtocol?
     private var isStarted = false
     private var probeGeneration = 0
+    private var powerStateMachine: DisplayPowerStateMachine?
+    private var powerHardwareBridge: DisplayPowerHardwareBridge?
 
     public init() {}
 
@@ -25,9 +29,21 @@ public final class DisplayControlController: ObservableObject {
         displays.filter { !$0.isBuiltin }
     }
 
+    public var diagnosticsByStableID: [String: DisplayDDCDiagnostics] {
+        var result: [String: DisplayDDCDiagnostics] = [:]
+        for state in displays {
+            if let diagnostics = state.diagnostics {
+                result[state.stableID] = diagnostics
+            }
+        }
+        return result
+    }
+
     public func start() {
         guard !isStarted else { return }
         isStarted = true
+        setupPowerStateMachineIfNeeded()
+        powerStateMachine?.startObserving()
         screenObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.didChangeScreenParametersNotification,
             object: nil,
@@ -46,6 +62,7 @@ public final class DisplayControlController: ObservableObject {
         guard isStarted else { return }
         isStarted = false
         probeGeneration += 1
+        powerStateMachine?.stop()
         if let screenObserver {
             NotificationCenter.default.removeObserver(screenObserver)
             self.screenObserver = nil
@@ -100,19 +117,23 @@ public final class DisplayControlController: ObservableObject {
                     contrastTransport: contrastTransport,
                     supportsDDC: false,
                     isProbing: false,
-                    lastError: nil
+                    lastError: nil,
+                    diagnostics: nil
                 )
                 newStates.append(state)
             } else {
+                // Never pretend DDC support before probing finishes: show a probing
+                // placeholder and unavailable transports until the probe result arrives.
                 let state = DisplayControlState(
                     descriptor: descriptor,
                     brightness: initialBrightness,
                     contrast: initialContrast,
-                    brightnessTransport: allowFallback ? .software : .unavailable,
-                    contrastTransport: allowFallback ? .software : .unavailable,
-                    supportsDDC: previous?.supportsDDC ?? false,
+                    brightnessTransport: .unavailable,
+                    contrastTransport: .unavailable,
+                    supportsDDC: false,
                     isProbing: true,
-                    lastError: nil
+                    lastError: nil,
+                    diagnostics: nil
                 )
                 newStates.append(state)
             }
@@ -126,6 +147,40 @@ public final class DisplayControlController: ObservableObject {
                 }
             } else {
                 probeExternalDisplay(state.descriptor, generation: generation)
+            }
+        }
+    }
+
+    /// Re-probes one external display's DDC capabilities without rescanning all displays.
+    public func reprobeDisplay(_ displayID: CGDirectDisplayID) {
+        guard let index = displays.firstIndex(where: { $0.descriptor.displayID == displayID }) else { return }
+        let state = displays[index]
+        guard !state.isBuiltin else { return }
+        displays[index].isProbing = true
+        displays[index].lastError = nil
+        probeExternalDisplay(state.descriptor, generation: probeGeneration)
+    }
+
+    /// Sends the configured sleep power mode (0x04 standby or 0x05 off) to test the
+    /// display, then sends On (0x01) shortly after so the test does not leave it dark.
+    public func testPowerAction(for displayID: CGDirectDisplayID) {
+        guard let state = displays.first(where: { $0.descriptor.displayID == displayID }) else { return }
+        guard state.supportsPowerControl else {
+            lastError = "该显示器不支持 DDC 电源控制（0xD6）"
+            return
+        }
+        let cfg = ConfigStore.shared.config.displayControl
+        let mode = DDCPowerMode(rawValue: cfg.sleepPowerOffMode.ddcValue) ?? .standby
+        let descriptor = state.descriptor
+        hardware.writePowerMode(mode, descriptor: descriptor) { [weak self] success in
+            guard let self else { return }
+            if success {
+                self.lastError = nil
+                DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
+                    self?.hardware.writePowerMode(.on, descriptor: descriptor) { _ in }
+                }
+            } else {
+                self.lastError = String(format: "测试发送 0xD6=0x%02X 失败", mode.rawValue)
             }
         }
     }
@@ -147,23 +202,47 @@ public final class DisplayControlController: ObservableObject {
 
         var state = displays[index]
         state.isProbing = false
-        let hasDDCBrightness = result.brightness != nil
-        let hasDDCContrast = result.contrast != nil
-        state.supportsDDC = hasDDCBrightness || hasDDCContrast
-        state.brightnessTransport = hasDDCBrightness ? .ddc : (allowFallback ? .software : .unavailable)
-        state.contrastTransport = hasDDCContrast ? .ddc : (allowFallback ? .software : .unavailable)
+        let diagnostics = result.diagnostics
+        state.diagnostics = diagnostics
+
+        let brightnessState = diagnostics?.state(for: DDCVCP.brightness)
+            ?? (result.brightness != nil ? .supported : .blocked)
+        let contrastState = diagnostics?.state(for: DDCVCP.contrast)
+            ?? (result.contrast != nil ? .supported : .blocked)
+        let powerState = diagnostics?.state(for: DDCVCP.powerMode) ?? .blocked
+        let inputState = diagnostics?.state(for: DDCVCP.inputSource) ?? .blocked
+
+        let hasDDCBrightness = brightnessState == .supported
+        let hasDDCContrast = contrastState == .supported
+        state.supportsDDC = hasDDCBrightness || hasDDCContrast || powerState == .supported || inputState == .supported
+
+        if state.isBuiltin {
+            // Built-in displays keep native/software behavior; this path is defensive.
+            if !hasDDCBrightness && state.brightnessTransport == .ddc {
+                state.brightnessTransport = allowFallback ? .software : .unavailable
+            }
+        } else {
+            // Brightness: DDC when 0x10 is supported; otherwise software Gamma fallback
+            // when allowed. Contrast: only DDC when 0x12 is explicitly supported.
+            state.brightnessTransport = hasDDCBrightness
+                ? .ddc
+                : (allowFallback ? .software : .unavailable)
+            state.contrastTransport = hasDDCContrast ? .ddc : .unavailable
+        }
 
         if profile == nil {
-            if let brightness = result.brightness {
+            if hasDDCBrightness,
+               let brightness = result.brightness ?? diagnostics?.result(for: DDCVCP.brightness)?.reading {
                 state.setBrightness(brightness.percent)
             }
-            if let contrast = result.contrast {
+            if hasDDCContrast,
+               let contrast = result.contrast ?? diagnostics?.result(for: DDCVCP.contrast)?.reading {
                 state.setContrast(contrast.percent)
             }
         }
         displays[index] = state
 
-        if profile != nil {
+        if profile != nil || (!state.isBuiltin && state.brightnessTransport == .software) {
             scheduleApply(for: state)
         }
     }
@@ -178,6 +257,7 @@ public final class DisplayControlController: ObservableObject {
 
     public func setContrast(_ value: Double, for displayID: CGDirectDisplayID) {
         guard let index = displays.firstIndex(where: { $0.descriptor.displayID == displayID }) else { return }
+        guard displays[index].showsContrastSlider else { return }
         displays[index].setContrast(value)
         let state = displays[index]
         persistProfile(for: state)
@@ -254,10 +334,22 @@ public final class DisplayControlController: ObservableObject {
         ConfigStore.shared.config.displayControl.profiles[state.stableID] = profile
 
         if state.brightnessTransport == .software || state.brightnessTransport == .unavailable {
-            state.brightnessTransport = enabled ? .software : .unavailable
+            if !state.isBuiltin, state.diagnostics?.state(for: DDCVCP.brightness) == .supported {
+                state.brightnessTransport = .ddc
+            } else {
+                state.brightnessTransport = enabled ? .software : .unavailable
+            }
         }
         if state.contrastTransport == .software || state.contrastTransport == .unavailable {
-            state.contrastTransport = enabled ? .software : .unavailable
+            if !state.isBuiltin {
+                if state.diagnostics?.state(for: DDCVCP.contrast) == .supported {
+                    state.contrastTransport = .ddc
+                } else {
+                    state.contrastTransport = .unavailable
+                }
+            } else {
+                state.contrastTransport = enabled ? .software : .unavailable
+            }
         }
         displays[index] = state
         scheduleApply(for: state)
@@ -273,10 +365,20 @@ public final class DisplayControlController: ObservableObject {
             var updated = state
             let fallbackTransport: DisplayControlTransport = cfg.allowSoftwareFallback ? .software : .unavailable
             if updated.brightnessTransport == .software || updated.brightnessTransport == .unavailable {
-                updated.brightnessTransport = fallbackTransport
+                if !updated.isBuiltin, updated.diagnostics?.state(for: DDCVCP.brightness) == .supported {
+                    updated.brightnessTransport = .ddc
+                } else {
+                    updated.brightnessTransport = fallbackTransport
+                }
             }
             if updated.contrastTransport == .software || updated.contrastTransport == .unavailable {
-                updated.contrastTransport = fallbackTransport
+                if !updated.isBuiltin {
+                    updated.contrastTransport = updated.diagnostics?.state(for: DDCVCP.contrast) == .supported
+                        ? .ddc
+                        : .unavailable
+                } else {
+                    updated.contrastTransport = fallbackTransport
+                }
             }
             if updated != state {
                 displays[index] = updated
@@ -335,5 +437,92 @@ public final class DisplayControlController: ObservableObject {
             displays[index] = state
         }
         lastError = outcome.error
+    }
+
+    // MARK: - Power state machine integration
+
+    private func setupPowerStateMachineIfNeeded() {
+        guard powerStateMachine == nil else { return }
+        let bridge = DisplayPowerHardwareBridge(controller: self, hardware: hardware)
+        powerHardwareBridge = bridge
+        let machine = DisplayPowerStateMachine(
+            hardware: bridge,
+            scheduler: MainQueueDisplayPowerScheduler(),
+            targetProvider: { [weak self] in
+                guard let self else { return [] }
+                return self.displays.compactMap { state -> DisplayDescriptor? in
+                    guard !state.isBuiltin,
+                          !state.isProbing,
+                          state.diagnostics?.state(for: DDCVCP.powerMode) == .supported
+                    else { return nil }
+                    return state.descriptor
+                }
+            },
+            configProvider: {
+                ConfigStore.shared.config.displayControl
+            },
+            onStateChange: { [weak self] newState in
+                self?.powerState = newState
+            },
+            onEventsChange: { [weak self] events in
+                self?.powerEvents = events
+            }
+        )
+        powerStateMachine = machine
+    }
+
+    fileprivate func applyProbeResultForPowerRecovery(_ result: DDCProbeResult) {
+        handleProbeResult(result)
+    }
+
+    fileprivate func restoreAfterWake(for descriptor: DisplayDescriptor) {
+        guard let state = displays.first(where: { $0.stableID == descriptor.stableID }) else { return }
+        scheduleApply(for: state)
+    }
+}
+
+/// Bridges `DisplayPowerStateMachine` hardware calls to `DisplayHardwareService` and the
+/// main-actor controller.
+private final class DisplayPowerHardwareBridge: DisplayPowerHardware {
+    weak var controller: DisplayControlController?
+    let hardware: DisplayHardwareService
+
+    init(controller: DisplayControlController?, hardware: DisplayHardwareService) {
+        self.controller = controller
+        self.hardware = hardware
+    }
+
+    func writePowerMode(_ mode: DDCPowerMode, to display: DisplayDescriptor, completion: @escaping (Bool) -> Void) {
+        hardware.writePowerMode(mode, descriptor: display) { success in
+            completion(success)
+        }
+    }
+
+    func probePowerMode(of display: DisplayDescriptor, completion: @escaping (DDCFeatureProbeResult) -> Void) {
+        hardware.probeVCP(DDCVCP.powerMode, descriptor: display) { result in
+            completion(result)
+        }
+    }
+
+    func probeInputSource(of display: DisplayDescriptor, completion: @escaping (DDCFeatureProbeResult) -> Void) {
+        hardware.probeVCP(DDCVCP.inputSource, descriptor: display) { result in
+            completion(result)
+        }
+    }
+
+    func reprobeDisplay(_ display: DisplayDescriptor, completion: @escaping () -> Void) {
+        hardware.probe(descriptor: display) { [weak self] result in
+            Task { @MainActor [weak self] in
+                self?.controller?.applyProbeResultForPowerRecovery(result)
+                completion()
+            }
+        }
+    }
+
+    func restoreDisplayState(_ display: DisplayDescriptor, completion: @escaping () -> Void) {
+        Task { @MainActor [weak self] in
+            self?.controller?.restoreAfterWake(for: display)
+            completion()
+        }
     }
 }
