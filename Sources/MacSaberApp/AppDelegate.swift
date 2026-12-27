@@ -5,6 +5,7 @@ import MacSaberShared
 import ModuleAIQuota
 import ModuleBattery
 import ModuleClipboard
+import ModuleDisplayControl
 import ModuleFanControl
 import ModuleLaunchpad
 import ModuleMenuBar
@@ -103,6 +104,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                 self?.rebuildMenu()
             }
         ))
+        registry.register(DisplayControlModule(
+            onOpenSettings: { [weak self] in
+                self?.openSettingsWindow(selectingModuleID: "display_control")
+            },
+            onMenuChanged: { [weak self] in
+                self?.rebuildMenu()
+            },
+            onEnableRequested: { [weak self] in
+                self?.registry.setEnabled(true, for: "display_control")
+                self?.rebuildMenu()
+            }
+        ))
 
         rebuildMenu()
 
@@ -127,6 +140,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                     cfg.launchpad.enabled,
                     cfg.menuBarCalendar.enabled,
                     cfg.aiQuota.enabled,
+                    cfg.displayControl.enabled,
                 ]
             }
             .removeDuplicates()

@@ -2324,6 +2324,83 @@ public struct AIQuotaConfig: Codable, Equatable {
     }
 }
 
+public struct DisplayProfile: Codable, Equatable, Hashable {
+    /// Software/native/DDC brightness percentage (0...100).
+    public var brightness: Int
+    /// Contrast percentage (0...100).
+    public var contrast: Int
+    /// Optional per-display override for the global software Gamma fallback policy.
+    public var allowSoftwareFallback: Bool?
+
+    public init(
+        brightness: Int = 100,
+        contrast: Int = 100,
+        allowSoftwareFallback: Bool? = nil
+    ) {
+        self.brightness = min(max(brightness, 0), 100)
+        self.contrast = min(max(contrast, 0), 100)
+        self.allowSoftwareFallback = allowSoftwareFallback
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case brightness, contrast, allowSoftwareFallback
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let rawBrightness = try c.decodeIfPresent(Int.self, forKey: .brightness) ?? 100
+        let rawContrast = try c.decodeIfPresent(Int.self, forKey: .contrast) ?? 100
+        self.brightness = min(max(rawBrightness, 0), 100)
+        self.contrast = min(max(rawContrast, 0), 100)
+        self.allowSoftwareFallback = try c.decodeIfPresent(Bool.self, forKey: .allowSoftwareFallback)
+    }
+}
+
+public struct DisplayControlConfig: Codable, Equatable {
+    public var enabled: Bool
+    public var showInMenuBar: Bool
+    /// Whether software Gamma dimming/contrast fallback is allowed by default.
+    public var allowSoftwareFallback: Bool
+    /// Per-display settings keyed by a stable display identifier.
+    public var profiles: [String: DisplayProfile]
+
+    public init(
+        enabled: Bool = true,
+        showInMenuBar: Bool = true,
+        allowSoftwareFallback: Bool = true,
+        profiles: [String: DisplayProfile] = [:]
+    ) {
+        self.enabled = enabled
+        self.showInMenuBar = showInMenuBar
+        self.allowSoftwareFallback = allowSoftwareFallback
+        self.profiles = profiles
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case enabled, showInMenuBar, allowSoftwareFallback, profiles
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
+        self.showInMenuBar = try c.decodeIfPresent(Bool.self, forKey: .showInMenuBar) ?? true
+        self.allowSoftwareFallback = try c.decodeIfPresent(Bool.self, forKey: .allowSoftwareFallback) ?? true
+        self.profiles = try c.decodeIfPresent([String: DisplayProfile].self, forKey: .profiles) ?? [:]
+    }
+
+    public func profile(for stableID: String) -> DisplayProfile {
+        profiles[stableID] ?? DisplayProfile()
+    }
+
+    public func effectiveAllowSoftwareFallback(for stableID: String) -> Bool {
+        profiles[stableID]?.allowSoftwareFallback ?? allowSoftwareFallback
+    }
+
+    public mutating func setProfile(_ profile: DisplayProfile, for stableID: String) {
+        profiles[stableID] = profile
+    }
+}
+
 public struct AppConfig: Codable, Equatable {
     public var launchAtLogin: Bool
     public var openMainWindowOnLaunch: Bool
@@ -2339,6 +2416,7 @@ public struct AppConfig: Codable, Equatable {
     public var launchpad: LaunchpadConfig
     public var menuBarCalendar: CalendarConfig
     public var aiQuota: AIQuotaConfig
+    public var displayControl: DisplayControlConfig
 
     public init(
         launchAtLogin: Bool = false,
@@ -2354,7 +2432,8 @@ public struct AppConfig: Codable, Equatable {
         fanControl: FanControlConfig = FanControlConfig(),
         launchpad: LaunchpadConfig = LaunchpadConfig(),
         menuBarCalendar: CalendarConfig = CalendarConfig(),
-        aiQuota: AIQuotaConfig = AIQuotaConfig()
+        aiQuota: AIQuotaConfig = AIQuotaConfig(),
+        displayControl: DisplayControlConfig = DisplayControlConfig()
     ) {
         self.launchAtLogin = launchAtLogin
         self.openMainWindowOnLaunch = openMainWindowOnLaunch
@@ -2370,10 +2449,11 @@ public struct AppConfig: Codable, Equatable {
         self.launchpad = launchpad
         self.menuBarCalendar = menuBarCalendar
         self.aiQuota = aiQuota
+        self.displayControl = displayControl
     }
 
     enum CodingKeys: String, CodingKey {
-        case launchAtLogin, openMainWindowOnLaunch, showMenuBarIcon, confirmBeforeQuit, superRightClick, quickShelf, clipboard, menuBar, screenshot, battery, fanControl, launchpad, menuBarCalendar, aiQuota
+        case launchAtLogin, openMainWindowOnLaunch, showMenuBarIcon, confirmBeforeQuit, superRightClick, quickShelf, clipboard, menuBar, screenshot, battery, fanControl, launchpad, menuBarCalendar, aiQuota, displayControl
     }
 
     public init(from decoder: Decoder) throws {
@@ -2392,5 +2472,6 @@ public struct AppConfig: Codable, Equatable {
         self.launchpad = try c.decodeIfPresent(LaunchpadConfig.self, forKey: .launchpad) ?? LaunchpadConfig()
         self.menuBarCalendar = try c.decodeIfPresent(CalendarConfig.self, forKey: .menuBarCalendar) ?? CalendarConfig()
         self.aiQuota = try c.decodeIfPresent(AIQuotaConfig.self, forKey: .aiQuota) ?? AIQuotaConfig()
+        self.displayControl = try c.decodeIfPresent(DisplayControlConfig.self, forKey: .displayControl) ?? DisplayControlConfig()
     }
 }
