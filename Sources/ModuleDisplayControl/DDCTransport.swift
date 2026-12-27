@@ -254,7 +254,8 @@ final class AppleSiliconDDCProvider {
 
     private struct ServiceCandidate {
         let info: DDCServiceCandidate
-        let service: UnsafeMutableRawPointer?
+        /// Strongly retained by ARC for the lifetime of the candidate/transport.
+        let service: CFTypeRef?
     }
 
     func makeTransports(for descriptors: [DisplayDescriptor]) -> [String: DDCTransport] {
@@ -270,21 +271,14 @@ final class AppleSiliconDDCProvider {
         )
 
         var result: [String: DDCTransport] = [:]
-        var usedCandidates = Set<Int>()
         for descriptor in externals {
             guard let candidateIndex = mapping[descriptor.stableID],
                   candidateIndex < candidates.count,
                   let service = candidates[candidateIndex].service else { continue }
             let transport = AppleSiliconDDCTransport(service: service, writeFn: writeFn, readFn: readFn)
             result[descriptor.stableID] = transport
-            usedCandidates.insert(candidateIndex)
         }
-
-        for (index, candidate) in candidates.enumerated() where !usedCandidates.contains(index) {
-            if let service = candidate.service {
-                Unmanaged<CFTypeRef>.fromOpaque(UnsafeRawPointer(service)).release()
-            }
-        }
+        // Unmatched candidates fall out of scope here and are released by ARC.
         return result
     }
 
@@ -345,11 +339,9 @@ final class AppleSiliconDDCProvider {
                 displayID: displayID
             )
 
-            var service: UnsafeMutableRawPointer?
-            if let unmanaged = createFn(kCFAllocatorDefault, entry) {
-                let serviceRef = unmanaged.takeRetainedValue()
-                service = Unmanaged<CFTypeRef>.passUnretained(serviceRef).toOpaque()
-            }
+            // `takeRetainedValue()` transfers ownership to ARC; the strong reference keeps
+            // the IOAVService alive for as long as the candidate/transport holds it.
+            let service = createFn(kCFAllocatorDefault, entry)?.takeRetainedValue()
             candidates.append(ServiceCandidate(info: info, service: service))
         }
         return candidates
@@ -376,12 +368,12 @@ final class AppleSiliconDDCTransport: DDCTransport {
     private static let ddcAddress7Bit: UInt32 = 0x37
     private static let ddcDataAddress: UInt32 = 0x51
 
-    private var service: UnsafeMutableRawPointer?
+    private var service: CFTypeRef?
     private let writeFn: AppleSiliconDDCProvider.WriteFn
     private let readFn: AppleSiliconDDCProvider.ReadFn
 
     init(
-        service: UnsafeMutableRawPointer,
+        service: CFTypeRef,
         writeFn: @escaping AppleSiliconDDCProvider.WriteFn,
         readFn: @escaping AppleSiliconDDCProvider.ReadFn
     ) {
@@ -395,10 +387,8 @@ final class AppleSiliconDDCTransport: DDCTransport {
     }
 
     func close() {
-        if let service {
-            self.service = nil
-            Unmanaged<CFTypeRef>.fromOpaque(UnsafeRawPointer(service)).release()
-        }
+        // ARC releases the retained IOAVService when the last strong reference drops.
+        service = nil
     }
 
     func readVCP(_ command: UInt8) -> DDCReading? {
@@ -430,13 +420,14 @@ final class AppleSiliconDDCTransport: DDCTransport {
 
     private func perform(packet: [UInt8], expectsReply: Bool) -> Result<[UInt8], DDCTransportFailure> {
         guard let service else { return .failure(.noChannel) }
+        let rawService = Unmanaged<CFTypeRef>.passUnretained(service).toOpaque()
         var packet = packet
         var lastFailure: DDCTransportFailure = .timeout
         for attempt in 0..<3 {
             usleep(10_000)
             let writeResult = packet.withUnsafeMutableBufferPointer { buffer in
                 writeFn(
-                    service,
+                    rawService,
                     Self.ddcAddress7Bit,
                     Self.ddcDataAddress,
                     buffer.baseAddress,
@@ -453,7 +444,7 @@ final class AppleSiliconDDCTransport: DDCTransport {
             usleep(35_000)
             var reply = [UInt8](repeating: 0, count: 11)
             let readResult = reply.withUnsafeMutableBufferPointer { buffer in
-                readFn(service, Self.ddcAddress7Bit, 0, buffer.baseAddress, UInt32(buffer.count))
+                readFn(rawService, Self.ddcAddress7Bit, 0, buffer.baseAddress, UInt32(buffer.count))
             }
             if readResult == kIOReturnSuccess {
                 return .success(reply)

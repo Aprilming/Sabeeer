@@ -245,6 +245,7 @@ private final class MockDDCTransport: DDCTransport {
     var probedCommands: [UInt8] = []
     var writtenValues: [(command: UInt8, value: UInt16)] = []
     var isClosed = false
+    var closeCount = 0
     var writeSucceeds = true
 
     init(results: [UInt8: DDCFeatureProbeResult]) {
@@ -268,6 +269,7 @@ private final class MockDDCTransport: DDCTransport {
 
     func close() {
         isClosed = true
+        closeCount += 1
     }
 }
 
@@ -391,6 +393,208 @@ struct DDCProbeAggregationTests {
         #expect(service.writeVCP(DDCVCP.powerMode, value: DDCPowerMode.standby.rawValue, descriptor: descriptor))
         #expect(mock.writtenValues.last?.command == 0xD6)
         #expect(mock.writtenValues.last?.value == 0x04)
+    }
+
+    @Test func refreshTransportClosesOldTransportAndRebuildsNewOne() {
+        let descriptor = makeDescriptor()
+        let old = MockDDCTransport(results: [
+            DDCVCP.brightness: .supported(
+                vcpCode: DDCVCP.brightness,
+                reading: DDCReading(current: 30, maximum: 100)
+            ),
+        ])
+        let fresh = MockDDCTransport(results: [
+            DDCVCP.brightness: .supported(
+                vcpCode: DDCVCP.brightness,
+                reading: DDCReading(current: 70, maximum: 100)
+            ),
+        ])
+        var providerCalls = 0
+        let service = DisplayHardwareService(
+            transportProvider: { _ in
+                providerCalls += 1
+                return [descriptor.stableID: providerCalls == 1 ? old : fresh]
+            },
+            interProbeDelay: 0,
+            queue: DispatchQueue(label: "test.probe.refresh")
+        )
+
+        let first = service.probeSynchronously(descriptor: descriptor)
+        #expect(providerCalls == 1)
+        #expect(old.isClosed == false)
+        #expect(first.brightness == DDCReading(current: 30, maximum: 100))
+
+        let refreshed = service.probeSynchronously(
+            descriptor: descriptor,
+            refreshTransport: true
+        )
+        #expect(old.isClosed == true)
+        #expect(providerCalls == 2)
+        #expect(fresh.isClosed == false)
+        #expect(refreshed.brightness == DDCReading(current: 70, maximum: 100))
+        #expect(fresh.probedCommands == [0x10, 0x12, 0xD6, 0x60])
+    }
+
+    @Test func staleCachedTransportIsRebuiltAndRetriedOnce() {
+        let descriptor = makeDescriptor()
+        let stale = MockDDCTransport(results: [
+            DDCVCP.brightness: .supported(
+                vcpCode: DDCVCP.brightness,
+                reading: DDCReading(current: 55, maximum: 100)
+            ),
+            DDCVCP.contrast: .supported(
+                vcpCode: DDCVCP.contrast,
+                reading: DDCReading(current: 65, maximum: 100)
+            ),
+            DDCVCP.powerMode: .supported(
+                vcpCode: DDCVCP.powerMode,
+                reading: DDCReading(current: 1, maximum: 5)
+            ),
+            DDCVCP.inputSource: .supported(
+                vcpCode: DDCVCP.inputSource,
+                reading: DDCReading(current: 1, maximum: 10)
+            ),
+        ])
+        let healthy = MockDDCTransport(results: [
+            DDCVCP.brightness: .supported(
+                vcpCode: DDCVCP.brightness,
+                reading: DDCReading(current: 80, maximum: 100)
+            ),
+            DDCVCP.contrast: .supported(
+                vcpCode: DDCVCP.contrast,
+                reading: DDCReading(current: 70, maximum: 100)
+            ),
+            DDCVCP.powerMode: .supported(
+                vcpCode: DDCVCP.powerMode,
+                reading: DDCReading(current: 1, maximum: 5)
+            ),
+            DDCVCP.inputSource: .supported(
+                vcpCode: DDCVCP.inputSource,
+                reading: DDCReading(current: 3, maximum: 10)
+            ),
+        ])
+        var providerCalls = 0
+        let service = DisplayHardwareService(
+            transportProvider: { _ in
+                providerCalls += 1
+                return [descriptor.stableID: providerCalls == 1 ? stale : healthy]
+            },
+            interProbeDelay: 0,
+            queue: DispatchQueue(label: "test.probe.retry")
+        )
+
+        // First probe caches the working transport.
+        let initial = service.probeSynchronously(descriptor: descriptor)
+        #expect(providerCalls == 1)
+        #expect(initial.brightness == DDCReading(current: 55, maximum: 100))
+        #expect(stale.isClosed == false)
+
+        // The cached handle goes stale and every VCP now comes back blocked.
+        stale.results = Dictionary(uniqueKeysWithValues: DDCVCP.probeOrder.map { vcp in
+            (vcp, DDCFeatureProbeResult.blocked(vcpCode: vcp, detail: "stale handle"))
+        })
+
+        let recovered = service.probeSynchronously(descriptor: descriptor)
+        #expect(stale.isClosed == true)
+        #expect(providerCalls == 2)
+        #expect(healthy.isClosed == false)
+        #expect(healthy.probedCommands == [0x10, 0x12, 0xD6, 0x60])
+        #expect(recovered.brightness == DDCReading(current: 80, maximum: 100))
+        #expect(recovered.contrast == DDCReading(current: 70, maximum: 100))
+        #expect(recovered.powerModeState == .supported)
+        #expect(recovered.inputSourceState == .supported)
+        #expect(recovered.powerModeReading == DDCReading(current: 1, maximum: 5))
+        #expect(recovered.inputSourceReading == DDCReading(current: 3, maximum: 10))
+        #expect(recovered.diagnostics?.results.allSatisfy { $0.state == .supported } == true)
+    }
+
+    @Test func allBlockedProbeOnlyRetriesOnce() {
+        let descriptor = makeDescriptor()
+        let blocked = MockDDCTransport(results: [:])
+        var providerCalls = 0
+        let service = DisplayHardwareService(
+            transportProvider: { _ in
+                providerCalls += 1
+                return [descriptor.stableID: blocked]
+            },
+            interProbeDelay: 0,
+            queue: DispatchQueue(label: "test.probe.retryOnce")
+        )
+
+        let result = service.probeSynchronously(descriptor: descriptor)
+        #expect(providerCalls == 2)
+        #expect(result.diagnostics?.results.allSatisfy { $0.state == .blocked } == true)
+        #expect(blocked.isClosed == true)
+        // The provider returned the same instance twice; it must still be closed only once.
+        #expect(blocked.closeCount == 1)
+    }
+
+    @Test func refreshTransportOnlyClosesAndRebuildsTargetDisplay() {
+        let displayA = makeDescriptor(id: 2, stableID: "EXT-A", name: "Monitor A")
+        let displayB = makeDescriptor(id: 3, stableID: "EXT-B", name: "Monitor B")
+        let transportA1 = MockDDCTransport(results: [
+            DDCVCP.brightness: .supported(
+                vcpCode: DDCVCP.brightness,
+                reading: DDCReading(current: 40, maximum: 100)
+            ),
+        ])
+        let transportA2 = MockDDCTransport(results: [
+            DDCVCP.brightness: .supported(
+                vcpCode: DDCVCP.brightness,
+                reading: DDCReading(current: 75, maximum: 100)
+            ),
+        ])
+        let transportB = MockDDCTransport(results: [
+            DDCVCP.brightness: .supported(
+                vcpCode: DDCVCP.brightness,
+                reading: DDCReading(current: 60, maximum: 100)
+            ),
+        ])
+        var providerCalls = 0
+        let service = DisplayHardwareService(
+            transportProvider: { _ in
+                providerCalls += 1
+                if providerCalls == 1 {
+                    return [
+                        displayA.stableID: transportA1,
+                        displayB.stableID: transportB,
+                    ]
+                }
+                return [displayA.stableID: transportA2]
+            },
+            interProbeDelay: 0,
+            queue: DispatchQueue(label: "test.probe.refreshMulti")
+        )
+
+        service.updateKnownDisplays([displayA, displayB])
+        let firstA = service.probeSynchronously(descriptor: displayA)
+        let firstB = service.probeSynchronously(descriptor: displayB)
+        #expect(providerCalls == 1)
+        #expect(firstA.brightness == DDCReading(current: 40, maximum: 100))
+        #expect(firstB.brightness == DDCReading(current: 60, maximum: 100))
+        #expect(transportA1.closeCount == 0)
+        #expect(transportB.closeCount == 0)
+
+        let refreshedA = service.probeSynchronously(
+            descriptor: displayA,
+            refreshTransport: true
+        )
+        #expect(providerCalls == 2)
+        #expect(transportA1.isClosed == true)
+        #expect(transportA1.closeCount == 1)
+        #expect(transportA2.isClosed == false)
+        #expect(refreshedA.brightness == DDCReading(current: 75, maximum: 100))
+        #expect(transportA2.probedCommands == [0x10, 0x12, 0xD6, 0x60])
+
+        // Display B's cached transport is untouched: still open, same instance, not reprobed.
+        #expect(transportB.isClosed == false)
+        #expect(transportB.closeCount == 0)
+        #expect(transportB.probedCommands == [0x10, 0x12, 0xD6, 0x60])
+        let secondB = service.probeSynchronously(descriptor: displayB)
+        #expect(providerCalls == 2)
+        #expect(secondB.brightness == DDCReading(current: 60, maximum: 100))
+        #expect(transportB.isClosed == false)
+        #expect(transportB.closeCount == 0)
     }
 
     @Test func legacyTransportDefaultProbeDistinguishesReadingAndFailure() {

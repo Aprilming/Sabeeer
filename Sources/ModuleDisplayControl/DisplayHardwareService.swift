@@ -89,6 +89,7 @@ final class DisplayHardwareService {
     private let queue: DispatchQueue
     private let lock = NSLock()
     private let debounceInterval: TimeInterval = 0.06
+    private let interProbeDelay: TimeInterval
     private let gammaTableSize = GammaCompositor.defaultTableSize
     private let transportProvider: DDCTransportMapProvider
 
@@ -119,11 +120,13 @@ final class DisplayHardwareService {
         },
         ddcTransportProvider: DDCTransportProvider? = nil,
         transportProvider: @escaping DDCTransportMapProvider = DDCTransportFactory.makeTransports,
+        interProbeDelay: TimeInterval = 0.03,
         queue: DispatchQueue = DispatchQueue(
             label: "com.ming.sabeeer.display.hardware",
             qos: .userInitiated
         )
     ) {
+        self.interProbeDelay = interProbeDelay
         self.nativeSetBrightness = nativeSetBrightness
         self.gammaCapture = gammaCapture
         self.gammaApply = gammaApply
@@ -140,8 +143,7 @@ final class DisplayHardwareService {
             let validIDs = Set(descriptors.map(\.stableID))
             let removedKeys = self.transports.keys.filter { !validIDs.contains($0) }
             for key in removedKeys {
-                self.transports[key]?.close()
-                self.transports[key] = nil
+                self.closeTransport(for: key)
                 self.ddcMaximums[key] = nil
             }
         }
@@ -257,10 +259,17 @@ final class DisplayHardwareService {
         }
     }
 
-    func probe(descriptor: DisplayDescriptor, completion: @escaping (DDCProbeResult) -> Void) {
+    func probe(
+        descriptor: DisplayDescriptor,
+        refreshTransport: Bool = false,
+        completion: @escaping (DDCProbeResult) -> Void
+    ) {
         queue.async { [weak self] in
             guard let self else { return }
-            let result = self.performProbe(descriptor: descriptor)
+            let result = self.performProbe(
+                descriptor: descriptor,
+                refreshTransport: refreshTransport
+            )
             DispatchQueue.main.async {
                 completion(result)
             }
@@ -268,9 +277,23 @@ final class DisplayHardwareService {
     }
 
     /// Synchronous probe entry point used by unit tests; must not be called from the queue.
-    func probeSynchronously(descriptor: DisplayDescriptor) -> DDCProbeResult {
+    func probeSynchronously(
+        descriptor: DisplayDescriptor,
+        refreshTransport: Bool = false
+    ) -> DDCProbeResult {
         queue.sync {
-            performProbe(descriptor: descriptor)
+            performProbe(descriptor: descriptor, refreshTransport: refreshTransport)
+        }
+    }
+
+    /// Closes and drops cached transports for the given displays so the next probe builds
+    /// fresh IOAVService/I2C handles. Runs in order with other hardware-queue work.
+    func invalidateTransports(for stableIDs: Set<String>) {
+        queue.async { [weak self] in
+            guard let self else { return }
+            for stableID in stableIDs {
+                self.closeTransport(for: stableID)
+            }
         }
     }
 
@@ -450,7 +473,10 @@ final class DisplayHardwareService {
         return 100
     }
 
-    private func performProbe(descriptor: DisplayDescriptor) -> DDCProbeResult {
+    private func performProbe(
+        descriptor: DisplayDescriptor,
+        refreshTransport: Bool = false
+    ) -> DDCProbeResult {
         guard !descriptor.isBuiltin else {
             return DDCProbeResult(
                 stableID: descriptor.stableID,
@@ -460,26 +486,25 @@ final class DisplayHardwareService {
             )
         }
 
-        let transport = transport(for: descriptor)
+        let key = descriptor.stableID
+        // Tracks instances already closed during this probe so a provider that hands back
+        // the same instance after a rebuild never gets `close()` called twice.
+        var closedTransports: [DDCTransport] = []
+        if refreshTransport {
+            closeTransportOnce(for: key, closed: &closedTransports)
+        }
+        var transport = self.transport(for: descriptor)
         let probedAt = Date()
-        var results: [DDCFeatureProbeResult] = []
-        if let transport {
-            // Sequential probing on the serial queue avoids flooding cheap monitor I2C.
-            for vcp in DDCVCP.probeOrder {
-                results.append(transport.probeVCP(vcp))
-            }
-        } else {
-            for vcp in DDCVCP.probeOrder {
-                results.append(
-                    DDCFeatureProbeResult(
-                        vcpCode: vcp,
-                        name: DDCVCP.displayName(for: vcp),
-                        state: .blocked,
-                        reading: nil,
-                        detail: DDCTransportFailure.noChannel.detail,
-                        probedAt: probedAt
-                    )
-                )
+        var results = probeAllVCPs(using: transport, probedAt: probedAt)
+
+        // A cached IOAVService handle can silently go stale after display sleep/wake or
+        // cable events. When every VCP is blocked (nothing supported/unsupported), close it
+        // and rebuild the transport once so one bad handle cannot wipe out all controls.
+        if transport != nil, results.allSatisfy({ $0.state == .blocked }) {
+            closeTransportOnce(for: key, closed: &closedTransports)
+            transport = self.transport(for: descriptor)
+            if let rebuilt = transport {
+                results = probeAllVCPs(using: rebuilt, probedAt: Date())
             }
         }
 
@@ -506,9 +531,8 @@ final class DisplayHardwareService {
 
         // Close the transport only when the monitor exposes no usable VCP at all;
         // a working 0xD6/0x60 channel must stay open for power state management.
-        if !results.contains(where: { $0.state == .supported }), let transport {
-            transport.close()
-            transports[descriptor.stableID] = nil
+        if !results.contains(where: { $0.state == .supported }) {
+            closeTransportOnce(for: key, closed: &closedTransports)
         }
 
         return DDCProbeResult(
@@ -517,6 +541,49 @@ final class DisplayHardwareService {
             contrast: contrast,
             diagnostics: diagnostics
         )
+    }
+
+    private func probeAllVCPs(
+        using transport: DDCTransport?,
+        probedAt: Date
+    ) -> [DDCFeatureProbeResult] {
+        guard let transport else {
+            return DDCVCP.probeOrder.map { vcp in
+                DDCFeatureProbeResult(
+                    vcpCode: vcp,
+                    name: DDCVCP.displayName(for: vcp),
+                    state: .blocked,
+                    reading: nil,
+                    detail: DDCTransportFailure.noChannel.detail,
+                    probedAt: probedAt
+                )
+            }
+        }
+        // Sequential probing on the serial queue avoids flooding cheap monitor I2C.
+        // A short breather between VCP reads keeps flaky panels from dropping packets.
+        var results: [DDCFeatureProbeResult] = []
+        for (index, vcp) in DDCVCP.probeOrder.enumerated() {
+            if index > 0, interProbeDelay > 0 {
+                Thread.sleep(forTimeInterval: interProbeDelay)
+            }
+            results.append(transport.probeVCP(vcp))
+        }
+        return results
+    }
+
+    private func closeTransport(for stableID: String) {
+        transports[stableID]?.close()
+        transports[stableID] = nil
+    }
+
+    /// Drops the cached transport for `stableID` and closes it only if that exact instance
+    /// has not already been closed during the current operation.
+    private func closeTransportOnce(for stableID: String, closed: inout [DDCTransport]) {
+        guard let transport = transports[stableID] else { return }
+        transports[stableID] = nil
+        guard !closed.contains(where: { $0 === transport }) else { return }
+        closed.append(transport)
+        transport.close()
     }
 
     private func performProbeVCP(_ command: UInt8, descriptor: DisplayDescriptor) -> DDCFeatureProbeResult {
