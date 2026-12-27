@@ -60,6 +60,50 @@ public struct DisplayDescriptor: Identifiable, Equatable, Hashable {
     }
 }
 
+/// Pure UI capability decision derived from the three-state DDC diagnostics.
+public struct DisplayCapabilities: Equatable {
+    public let isProbingPlaceholder: Bool
+    public let placeholderText: String
+    public let showsBrightnessSlider: Bool
+    public let showsContrastSlider: Bool
+    public let usesGammaBrightnessFallback: Bool
+    public let brightnessLabel: String
+    public let contrastLabel: String?
+    public let contrastUnavailableReason: String?
+    public let powerState: DDCFeatureSupportState
+    public let powerStateLabel: String
+    public let showsPowerControls: Bool
+    public let powerUnavailableReason: String?
+
+    public init(
+        isProbingPlaceholder: Bool,
+        placeholderText: String,
+        showsBrightnessSlider: Bool,
+        showsContrastSlider: Bool,
+        usesGammaBrightnessFallback: Bool,
+        brightnessLabel: String,
+        contrastLabel: String?,
+        contrastUnavailableReason: String?,
+        powerState: DDCFeatureSupportState,
+        powerStateLabel: String,
+        showsPowerControls: Bool,
+        powerUnavailableReason: String?
+    ) {
+        self.isProbingPlaceholder = isProbingPlaceholder
+        self.placeholderText = placeholderText
+        self.showsBrightnessSlider = showsBrightnessSlider
+        self.showsContrastSlider = showsContrastSlider
+        self.usesGammaBrightnessFallback = usesGammaBrightnessFallback
+        self.brightnessLabel = brightnessLabel
+        self.contrastLabel = contrastLabel
+        self.contrastUnavailableReason = contrastUnavailableReason
+        self.powerState = powerState
+        self.powerStateLabel = powerStateLabel
+        self.showsPowerControls = showsPowerControls
+        self.powerUnavailableReason = powerUnavailableReason
+    }
+}
+
 /// Live per-display state exposed to the UI.
 public struct DisplayControlState: Identifiable, Equatable {
     public let descriptor: DisplayDescriptor
@@ -70,6 +114,8 @@ public struct DisplayControlState: Identifiable, Equatable {
     public var supportsDDC: Bool
     public var isProbing: Bool
     public var lastError: String?
+    /// Latest three-state DDC diagnostics for this display (nil for built-in displays).
+    public var diagnostics: DisplayDDCDiagnostics?
 
     public var id: CGDirectDisplayID { descriptor.displayID }
     public var stableID: String { descriptor.stableID }
@@ -88,7 +134,8 @@ public struct DisplayControlState: Identifiable, Equatable {
         contrastTransport: DisplayControlTransport = .software,
         supportsDDC: Bool = false,
         isProbing: Bool = false,
-        lastError: String? = nil
+        lastError: String? = nil,
+        diagnostics: DisplayDDCDiagnostics? = nil
     ) {
         self.descriptor = descriptor
         self.brightness = Self.clampBrightness(brightness)
@@ -98,6 +145,96 @@ public struct DisplayControlState: Identifiable, Equatable {
         self.supportsDDC = supportsDDC
         self.isProbing = isProbing
         self.lastError = lastError
+        self.diagnostics = diagnostics
+    }
+
+    public func featureState(for vcpCode: UInt8) -> DDCFeatureSupportState? {
+        guard !isBuiltin else { return nil }
+        return diagnostics?.state(for: vcpCode)
+    }
+
+    /// While an external display probe is running we must not pretend any capability.
+    public var isProbingPlaceholder: Bool {
+        !isBuiltin && isProbing
+    }
+
+    public var usesGammaBrightnessFallback: Bool {
+        brightnessTransport == .software
+    }
+
+    public var showsBrightnessSlider: Bool {
+        if isProbingPlaceholder { return false }
+        if isBuiltin { return brightnessTransport != .unavailable }
+        return brightnessTransport == .ddc || brightnessTransport == .software
+    }
+
+    /// External contrast is shown only when VCP 0x12 was explicitly reported `supported`.
+    public var showsContrastSlider: Bool {
+        if isProbingPlaceholder { return false }
+        if isBuiltin { return contrastTransport != .unavailable }
+        if let diagnostics {
+            return diagnostics.state(for: DDCVCP.contrast) == .supported
+        }
+        return contrastTransport == .ddc
+    }
+
+    public var contrastUnavailableReason: String? {
+        guard !isBuiltin, !isProbingPlaceholder, !showsContrastSlider else { return nil }
+        let state = diagnostics?.state(for: DDCVCP.contrast)
+        return "对比度 DDC 不可用（0x12 \(state?.rawValue ?? "blocked")）"
+    }
+
+    public var powerControlState: DDCFeatureSupportState {
+        if isBuiltin || isProbingPlaceholder { return .blocked }
+        return diagnostics?.state(for: DDCVCP.powerMode) ?? .blocked
+    }
+
+    public var supportsPowerControl: Bool {
+        !isBuiltin && !isProbingPlaceholder && powerControlState == .supported
+    }
+
+    public var powerUnavailableReason: String? {
+        guard !isBuiltin, !isProbingPlaceholder, !supportsPowerControl else { return nil }
+        return "电源控制不可用（0xD6 \(powerControlState.rawValue)）"
+    }
+
+    public var capabilities: DisplayCapabilities {
+        let probing = isProbingPlaceholder
+        let brightnessLabel: String
+        if isBuiltin {
+            brightnessLabel = brightnessTransport.displayName
+        } else if probing {
+            brightnessLabel = "探测中"
+        } else if brightnessTransport == .ddc {
+            brightnessLabel = "DDC"
+        } else if brightnessTransport == .software {
+            brightnessLabel = "Gamma 兜底"
+        } else {
+            brightnessLabel = "不可用"
+        }
+
+        let contrastLabel: String?
+        if showsContrastSlider {
+            contrastLabel = isBuiltin ? contrastTransport.displayName : "DDC"
+        } else {
+            contrastLabel = nil
+        }
+
+        let powerState = powerControlState
+        return DisplayCapabilities(
+            isProbingPlaceholder: probing,
+            placeholderText: "正在探测 DDC 能力...",
+            showsBrightnessSlider: showsBrightnessSlider,
+            showsContrastSlider: showsContrastSlider,
+            usesGammaBrightnessFallback: !probing && usesGammaBrightnessFallback,
+            brightnessLabel: brightnessLabel,
+            contrastLabel: contrastLabel,
+            contrastUnavailableReason: contrastUnavailableReason,
+            powerState: powerState,
+            powerStateLabel: isBuiltin ? "内置原生" : (probing ? "探测中" : powerState.rawValue),
+            showsPowerControls: supportsPowerControl,
+            powerUnavailableReason: powerUnavailableReason
+        )
     }
 
     public static func clampPercent(_ value: Double) -> Double {

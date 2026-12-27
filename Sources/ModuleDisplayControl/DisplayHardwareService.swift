@@ -5,11 +5,42 @@ public struct DDCProbeResult: Equatable {
     public let stableID: String
     public let brightness: DDCReading?
     public let contrast: DDCReading?
+    public let diagnostics: DisplayDDCDiagnostics?
 
-    public init(stableID: String, brightness: DDCReading?, contrast: DDCReading?) {
+    public init(
+        stableID: String,
+        brightness: DDCReading?,
+        contrast: DDCReading?,
+        diagnostics: DisplayDDCDiagnostics? = nil
+    ) {
         self.stableID = stableID
         self.brightness = brightness
         self.contrast = contrast
+        self.diagnostics = diagnostics
+    }
+
+    public var brightnessState: DDCFeatureSupportState {
+        diagnostics?.brightnessState ?? (brightness != nil ? .supported : .blocked)
+    }
+
+    public var contrastState: DDCFeatureSupportState {
+        diagnostics?.contrastState ?? (contrast != nil ? .supported : .blocked)
+    }
+
+    public var powerModeState: DDCFeatureSupportState {
+        diagnostics?.powerModeState ?? .blocked
+    }
+
+    public var inputSourceState: DDCFeatureSupportState {
+        diagnostics?.inputSourceState ?? .blocked
+    }
+
+    public var powerModeReading: DDCReading? {
+        diagnostics?.result(for: DDCVCP.powerMode)?.reading
+    }
+
+    public var inputSourceReading: DDCReading? {
+        diagnostics?.result(for: DDCVCP.inputSource)?.reading
     }
 }
 
@@ -53,11 +84,13 @@ final class DisplayHardwareService {
     typealias GammaApply = (CGDirectDisplayID, Double, Double, Int) -> Bool
     typealias GammaRestorer = (CGDirectDisplayID, GammaTableSnapshot) -> Bool
     typealias DDCTransportProvider = (DisplayDescriptor) -> DDCTransport?
+    typealias DDCTransportMapProvider = ([DisplayDescriptor]) -> [String: DDCTransport]
 
-    private let queue = DispatchQueue(label: "com.ming.sabeeer.display.hardware", qos: .userInitiated)
+    private let queue: DispatchQueue
     private let lock = NSLock()
     private let debounceInterval: TimeInterval = 0.06
     private let gammaTableSize = GammaCompositor.defaultTableSize
+    private let transportProvider: DDCTransportMapProvider
 
     private let nativeSetBrightness: NativeBrightnessWriter
     private let gammaCapture: GammaCapture
@@ -84,13 +117,20 @@ final class DisplayHardwareService {
         gammaRestore: @escaping GammaRestorer = {
             GammaCompositor.restore(displayID: $0, snapshot: $1)
         },
-        ddcTransportProvider: DDCTransportProvider? = nil
+        ddcTransportProvider: DDCTransportProvider? = nil,
+        transportProvider: @escaping DDCTransportMapProvider = DDCTransportFactory.makeTransports,
+        queue: DispatchQueue = DispatchQueue(
+            label: "com.ming.sabeeer.display.hardware",
+            qos: .userInitiated
+        )
     ) {
         self.nativeSetBrightness = nativeSetBrightness
         self.gammaCapture = gammaCapture
         self.gammaApply = gammaApply
         self.gammaRestore = gammaRestore
         self.ddcTransportProvider = ddcTransportProvider
+        self.transportProvider = transportProvider
+        self.queue = queue
     }
 
     func updateKnownDisplays(_ descriptors: [DisplayDescriptor]) {
@@ -220,36 +260,38 @@ final class DisplayHardwareService {
     func probe(descriptor: DisplayDescriptor, completion: @escaping (DDCProbeResult) -> Void) {
         queue.async { [weak self] in
             guard let self else { return }
-            guard !descriptor.isBuiltin else {
-                DispatchQueue.main.async {
-                    completion(DDCProbeResult(stableID: descriptor.stableID, brightness: nil, contrast: nil))
-                }
-                return
-            }
-            let transport = self.transport(for: descriptor)
-            let brightness = transport?.readVCP(DDCVCP.brightness)
-            let contrast = transport?.readVCP(DDCVCP.contrast)
-            if let brightness, brightness.maximum > 0 {
-                var existing = self.ddcMaximums[descriptor.stableID] ?? (brightness: nil, contrast: nil)
-                existing.brightness = brightness.maximum
-                self.ddcMaximums[descriptor.stableID] = existing
-            }
-            if let contrast, contrast.maximum > 0 {
-                var existing = self.ddcMaximums[descriptor.stableID] ?? (brightness: nil, contrast: nil)
-                existing.contrast = contrast.maximum
-                self.ddcMaximums[descriptor.stableID] = existing
-            }
-            if brightness == nil && contrast == nil, let transport {
-                transport.close()
-                self.transports[descriptor.stableID] = nil
-            }
+            let result = self.performProbe(descriptor: descriptor)
             DispatchQueue.main.async {
-                completion(DDCProbeResult(
-                    stableID: descriptor.stableID,
-                    brightness: brightness,
-                    contrast: contrast
-                ))
+                completion(result)
             }
+        }
+    }
+
+    /// Synchronous probe entry point used by unit tests; must not be called from the queue.
+    func probeSynchronously(descriptor: DisplayDescriptor) -> DDCProbeResult {
+        queue.sync {
+            performProbe(descriptor: descriptor)
+        }
+    }
+
+    /// Probes a single VCP feature without closing/recreating the transport.
+    func probeVCP(
+        _ command: UInt8,
+        descriptor: DisplayDescriptor,
+        completion: @escaping (DDCFeatureProbeResult) -> Void
+    ) {
+        queue.async { [weak self] in
+            guard let self else { return }
+            let result = self.performProbeVCP(command, descriptor: descriptor)
+            DispatchQueue.main.async {
+                completion(result)
+            }
+        }
+    }
+
+    func probeVCPSynchronously(_ command: UInt8, descriptor: DisplayDescriptor) -> DDCFeatureProbeResult {
+        queue.sync {
+            performProbeVCP(command, descriptor: descriptor)
         }
     }
 
@@ -269,6 +311,42 @@ final class DisplayHardwareService {
             DispatchQueue.main.async {
                 completion(brightness, contrast)
             }
+        }
+    }
+
+    /// Writes an arbitrary VCP value to a display.
+    func writeVCP(
+        _ command: UInt8,
+        value: UInt16,
+        descriptor: DisplayDescriptor,
+        completion: @escaping (Bool, String?) -> Void
+    ) {
+        queue.async { [weak self] in
+            guard let self else { return }
+            let outcome = self.performWriteVCP(command, value: value, descriptor: descriptor)
+            DispatchQueue.main.async {
+                completion(outcome.success, outcome.error)
+            }
+        }
+    }
+
+    func writeVCP(
+        _ command: UInt8,
+        value: UInt16,
+        descriptor: DisplayDescriptor
+    ) -> Bool {
+        queue.sync {
+            performWriteVCP(command, value: value, descriptor: descriptor).success
+        }
+    }
+
+    func writePowerMode(
+        _ mode: DDCPowerMode,
+        descriptor: DisplayDescriptor,
+        completion: @escaping (Bool) -> Void
+    ) {
+        writeVCP(DDCVCP.powerMode, value: mode.rawValue, descriptor: descriptor) { success, _ in
+            completion(success)
         }
     }
 
@@ -372,6 +450,118 @@ final class DisplayHardwareService {
         return 100
     }
 
+    private func performProbe(descriptor: DisplayDescriptor) -> DDCProbeResult {
+        guard !descriptor.isBuiltin else {
+            return DDCProbeResult(
+                stableID: descriptor.stableID,
+                brightness: nil,
+                contrast: nil,
+                diagnostics: nil
+            )
+        }
+
+        let transport = transport(for: descriptor)
+        let probedAt = Date()
+        var results: [DDCFeatureProbeResult] = []
+        if let transport {
+            // Sequential probing on the serial queue avoids flooding cheap monitor I2C.
+            for vcp in DDCVCP.probeOrder {
+                results.append(transport.probeVCP(vcp))
+            }
+        } else {
+            for vcp in DDCVCP.probeOrder {
+                results.append(
+                    DDCFeatureProbeResult(
+                        vcpCode: vcp,
+                        name: DDCVCP.displayName(for: vcp),
+                        state: .blocked,
+                        reading: nil,
+                        detail: DDCTransportFailure.noChannel.detail,
+                        probedAt: probedAt
+                    )
+                )
+            }
+        }
+
+        let diagnostics = DisplayDDCDiagnostics(
+            descriptor: descriptor,
+            results: results,
+            probedAt: Date()
+        )
+        let brightness = diagnostics.brightnessState == .supported
+            ? diagnostics.result(for: DDCVCP.brightness)?.reading
+            : nil
+        let contrast = diagnostics.contrastState == .supported
+            ? diagnostics.result(for: DDCVCP.contrast)?.reading
+            : nil
+
+        if let brightness, brightness.maximum > 0 {
+            let existing = ddcMaximums[descriptor.stableID]?.contrast ?? 100
+            ddcMaximums[descriptor.stableID] = (brightness.maximum, existing)
+        }
+        if let contrast, contrast.maximum > 0 {
+            let existing = ddcMaximums[descriptor.stableID]?.brightness ?? 100
+            ddcMaximums[descriptor.stableID] = (existing, contrast.maximum)
+        }
+
+        // Close the transport only when the monitor exposes no usable VCP at all;
+        // a working 0xD6/0x60 channel must stay open for power state management.
+        if !results.contains(where: { $0.state == .supported }), let transport {
+            transport.close()
+            transports[descriptor.stableID] = nil
+        }
+
+        return DDCProbeResult(
+            stableID: descriptor.stableID,
+            brightness: brightness,
+            contrast: contrast,
+            diagnostics: diagnostics
+        )
+    }
+
+    private func performProbeVCP(_ command: UInt8, descriptor: DisplayDescriptor) -> DDCFeatureProbeResult {
+        let now = Date()
+        guard !descriptor.isBuiltin else {
+            return DDCFeatureProbeResult(
+                vcpCode: command,
+                name: DDCVCP.displayName(for: command),
+                state: .blocked,
+                reading: nil,
+                detail: "内置显示器不走 DDC/CI",
+                probedAt: now
+            )
+        }
+        guard let transport = transport(for: descriptor) else {
+            return DDCFeatureProbeResult(
+                vcpCode: command,
+                name: DDCVCP.displayName(for: command),
+                state: .blocked,
+                reading: nil,
+                detail: DDCTransportFailure.noChannel.detail,
+                probedAt: now
+            )
+        }
+        return transport.probeVCP(command)
+    }
+
+    private func performWriteVCP(
+        _ command: UInt8,
+        value: UInt16,
+        descriptor: DisplayDescriptor
+    ) -> (success: Bool, error: String?) {
+        guard !descriptor.isBuiltin else {
+            return (false, "内置显示器不走 DDC/CI")
+        }
+        guard let transport = transport(for: descriptor) else {
+            return (false, DDCTransportFailure.noChannel.detail)
+        }
+        let success = transport.writeVCP(command, value: value)
+        return (
+            success,
+            success ? nil : String(format: "写入 VCP 0x%02X 失败", command)
+        )
+    }
+
     private func transport(for descriptor: DisplayDescriptor) -> DDCTransport? {
         if let existing = transports[descriptor.stableID] {
             return existing
@@ -381,7 +571,7 @@ final class DisplayHardwareService {
             transports[descriptor.stableID] = created
             return created
         }
-        let mapping = DDCTransportFactory.makeTransports(for: knownDisplays.isEmpty ? [descriptor] : knownDisplays)
+        let mapping = transportProvider(knownDisplays.isEmpty ? [descriptor] : knownDisplays)
         for (key, value) in mapping {
             if transports[key] == nil {
                 transports[key] = value
@@ -498,10 +688,13 @@ final class DisplayHardwareService {
             _ = gammaRestore(descriptor.displayID, snapshot)
         }
 
+        let failedRequestedDimension =
+            (brightnessTransport != .unavailable && effectiveBrightnessTransport == .unavailable)
+            || (contrastTransport != .unavailable && effectiveContrastTransport == .unavailable)
         let error: String?
         if let gammaError {
             error = gammaError
-        } else if effectiveBrightnessTransport == .unavailable || effectiveContrastTransport == .unavailable {
+        } else if failedRequestedDimension {
             error = "软件 Gamma 兜底已禁用"
         } else {
             error = nil

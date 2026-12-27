@@ -76,16 +76,48 @@ struct DisplayAdjustmentCard: View {
                                 .foregroundStyle(.green)
                         }
                     }
-                    HStack(spacing: 4) {
-                        DisplayTransportBadge(title: "亮度", transport: state.brightnessTransport)
-                        DisplayTransportBadge(title: "对比度", transport: state.contrastTransport)
-                        if state.isProbing {
+                    if state.isProbingPlaceholder {
+                        HStack(spacing: 5) {
                             ProgressView()
                                 .controlSize(.mini)
                                 .scaleEffect(0.65)
-                            Text("检测 DDC...")
+                            Text("正在探测 DDC 能力...")
                                 .font(.system(size: 9.5))
                                 .foregroundStyle(.secondary)
+                        }
+                    } else {
+                        HStack(spacing: 4) {
+                            DisplayTransportBadge(
+                                title: state.usesGammaBrightnessFallback && !state.isBuiltin
+                                    ? "亮度·Gamma兜底"
+                                    : "亮度",
+                                transport: state.brightnessTransport
+                            )
+                            if state.showsContrastSlider {
+                                DisplayTransportBadge(
+                                    title: "对比度",
+                                    transport: state.contrastTransport
+                                )
+                            } else if !state.isBuiltin {
+                                Text("对比度 不可用")
+                                    .font(.system(size: 9.5, weight: .medium))
+                                    .foregroundStyle(.secondary)
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 1.5)
+                                    .background(Capsule().fill(Color.secondary.opacity(0.12)))
+                            }
+                            if !state.isBuiltin {
+                                Text(state.supportsPowerControl ? "电源 可用" : "电源 不可用")
+                                    .font(.system(size: 9.5, weight: .medium))
+                                    .foregroundStyle(state.supportsPowerControl ? .green : .secondary)
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 1.5)
+                                    .background(
+                                        Capsule().fill(
+                                            (state.supportsPowerControl ? Color.green : Color.secondary).opacity(0.12)
+                                        )
+                                    )
+                            }
                         }
                     }
                 }
@@ -99,33 +131,68 @@ struct DisplayAdjustmentCard: View {
                 .controlSize(.small)
             }
 
-            sliderRow(
-                title: "亮度",
-                icon: "sun.max.fill",
-                value: state.brightness,
-                range: DisplayControlState.minimumBrightnessPercent...100,
-                tint: .orange,
-                onChange: onBrightnessChange
-            )
-            sliderRow(
-                title: "对比度",
-                icon: "circle.lefthalf.filled",
-                value: state.contrast,
-                range: DisplayControlState.minimumContrastPercent...100,
-                tint: .blue,
-                onChange: onContrastChange
-            )
-
-            if showFallbackToggle {
-                Toggle(
-                    "允许软件 Gamma 兜底调光",
-                    isOn: Binding(
-                        get: { allowSoftwareFallback },
-                        set: { onFallbackChange?($0) }
+            if state.isProbingPlaceholder {
+                HStack(spacing: 8) {
+                    ProgressView()
+                        .controlSize(.small)
+                    Text("正在探测 DDC 能力...")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                }
+                .padding(.vertical, 6)
+            } else {
+                if state.showsBrightnessSlider {
+                    sliderRow(
+                        title: "亮度",
+                        icon: "sun.max.fill",
+                        value: state.brightness,
+                        range: DisplayControlState.minimumBrightnessPercent...100,
+                        tint: .orange,
+                        onChange: onBrightnessChange
                     )
-                )
-                .toggleStyle(.checkbox)
-                .controlSize(.small)
+                    if state.usesGammaBrightnessFallback && !state.isBuiltin {
+                        HStack(spacing: 5) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .font(.system(size: 9))
+                                .foregroundStyle(.orange)
+                            Text("DDC 亮度不可用，当前使用软件 Gamma 兜底（保留 10% 安全下限）")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                } else {
+                    Text("亮度控制不可用")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                if state.showsContrastSlider {
+                    sliderRow(
+                        title: "对比度",
+                        icon: "circle.lefthalf.filled",
+                        value: state.contrast,
+                        range: DisplayControlState.minimumContrastPercent...100,
+                        tint: .blue,
+                        onChange: onContrastChange
+                    )
+                } else if let reason = state.contrastUnavailableReason {
+                    Text(reason)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                if showFallbackToggle {
+                    Toggle(
+                        "允许软件 Gamma 兜底调光",
+                        isOn: Binding(
+                            get: { allowSoftwareFallback },
+                            set: { onFallbackChange?($0) }
+                        )
+                    )
+                    .toggleStyle(.checkbox)
+                    .controlSize(.small)
+                }
             }
 
             if let error = state.lastError {

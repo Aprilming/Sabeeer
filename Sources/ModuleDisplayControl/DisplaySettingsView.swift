@@ -9,6 +9,7 @@ public struct DisplaySettingsView: View {
     public let onMenuStateChanged: () -> Void
     /// 关闭态下由外部（模块注册表）重新开启「显示器管理」模块。
     public let onEnableModule: (() -> Void)?
+    @State private var selectedTab = 0
 
     public init(
         controller: DisplayControlController,
@@ -34,6 +35,14 @@ public struct DisplaySettingsView: View {
                 }
 
                 Spacer()
+
+                Picker("", selection: $selectedTab) {
+                    Text("控制").tag(0)
+                    Text("DDC 诊断").tag(1)
+                }
+                .pickerStyle(.segmented)
+                .frame(width: 170)
+                .labelsHidden()
 
                 if cfg.enabled {
                     Button("重新扫描显示器") {
@@ -66,14 +75,18 @@ public struct DisplaySettingsView: View {
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
-                    sectionHeader(title: "显示器亮度与对比度", symbol: "display.2", badgeColor: .blue)
-                    displaysCard
+                    if selectedTab == 0 {
+                        sectionHeader(title: "显示器亮度与对比度", symbol: "display.2", badgeColor: .blue)
+                        displaysCard
 
-                    sectionHeader(title: "模块与菜单栏", symbol: "menubar.rectangle", badgeColor: .pink)
-                    generalCard
+                        sectionHeader(title: "模块与菜单栏", symbol: "menubar.rectangle", badgeColor: .pink)
+                        generalCard
 
-                    sectionHeader(title: "控制模式说明", symbol: "info.circle.fill", badgeColor: .teal)
-                    infoCard
+                        sectionHeader(title: "控制模式说明", symbol: "info.circle.fill", badgeColor: .teal)
+                        infoCard
+                    } else {
+                        DisplayDiagnosticsView(controller: controller)
+                    }
                 }
                 .padding(20)
             }
