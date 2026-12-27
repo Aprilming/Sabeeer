@@ -35,13 +35,35 @@ public struct DisplayApplyOutcome: Equatable {
     }
 }
 
+public struct DisplayResetOutcome: Equatable {
+    public let stableID: String
+    public let error: String?
+
+    public init(stableID: String, error: String?) {
+        self.stableID = stableID
+        self.error = error
+    }
+}
+
 /// Serializes all DDC/CI I2C transactions, native brightness writes and software Gamma
 /// updates onto one background queue, with trailing debounce for slider drags.
 final class DisplayHardwareService {
+    typealias NativeBrightnessWriter = (CGDirectDisplayID, Float) -> Bool
+    typealias GammaCapture = (CGDirectDisplayID) -> GammaTableSnapshot?
+    typealias GammaApply = (CGDirectDisplayID, Double, Double, Int) -> Bool
+    typealias GammaRestorer = (CGDirectDisplayID, GammaTableSnapshot) -> Bool
+    typealias DDCTransportProvider = (DisplayDescriptor) -> DDCTransport?
+
     private let queue = DispatchQueue(label: "com.ming.sabeeer.display.hardware", qos: .userInitiated)
     private let lock = NSLock()
     private let debounceInterval: TimeInterval = 0.06
     private let gammaTableSize = GammaCompositor.defaultTableSize
+
+    private let nativeSetBrightness: NativeBrightnessWriter
+    private let gammaCapture: GammaCapture
+    private let gammaApply: GammaApply
+    private let gammaRestore: GammaRestorer
+    private let ddcTransportProvider: DDCTransportProvider?
 
     private var pendingTokens: [String: UUID] = [:]
     private var transports: [String: DDCTransport] = [:]
@@ -49,7 +71,27 @@ final class DisplayHardwareService {
     /// Original calibration Gamma tables captured before the first software write.
     /// Presence also marks the display as currently Gamma-modified by this module.
     private var gammaTracker = GammaCalibrationTracker()
-    private var ddcMaximums: [String: (brightness: UInt16, contrast: UInt16)] = [:]
+    private var ddcMaximums: [String: (brightness: UInt16?, contrast: UInt16?)] = [:]
+
+    init(
+        nativeSetBrightness: @escaping NativeBrightnessWriter = {
+            DisplayServicesBridge.shared.setBrightness($0, value: $1)
+        },
+        gammaCapture: @escaping GammaCapture = { GammaCompositor.capture(displayID: $0) },
+        gammaApply: @escaping GammaApply = {
+            GammaCompositor.apply(displayID: $0, brightnessPercent: $1, contrastPercent: $2, tableSize: $3)
+        },
+        gammaRestore: @escaping GammaRestorer = {
+            GammaCompositor.restore(displayID: $0, snapshot: $1)
+        },
+        ddcTransportProvider: DDCTransportProvider? = nil
+    ) {
+        self.nativeSetBrightness = nativeSetBrightness
+        self.gammaCapture = gammaCapture
+        self.gammaApply = gammaApply
+        self.gammaRestore = gammaRestore
+        self.ddcTransportProvider = ddcTransportProvider
+    }
 
     func updateKnownDisplays(_ descriptors: [DisplayDescriptor]) {
         queue.async { [weak self] in
@@ -78,9 +120,7 @@ final class DisplayHardwareService {
         queue.async { [weak self] in
             guard let self else { return }
             for item in removed {
-                if let snapshot = self.gammaTracker.takeOriginal(for: item.displayID) {
-                    _ = GammaCompositor.restore(displayID: item.displayID, snapshot: snapshot)
-                }
+                _ = self.restoreGammaSnapshotIfNeeded(displayID: item.displayID)
             }
         }
     }
@@ -100,8 +140,79 @@ final class DisplayHardwareService {
 
         queue.async { [weak self] in
             guard let self else { return }
-            if let snapshot = self.gammaTracker.takeOriginal(for: displayID) {
-                _ = GammaCompositor.restore(displayID: displayID, snapshot: snapshot)
+            _ = self.restoreGammaSnapshotIfNeeded(displayID: displayID)
+        }
+    }
+
+    /// Applies a reset plan on the hardware queue: restores the original Gamma table for
+    /// software dimensions and writes the fixed 50% value to native/DDC hardware dimensions.
+    /// Every write failure is reported through the outcome instead of being swallowed.
+    func reset(
+        descriptor: DisplayDescriptor,
+        plan: DisplayResetPlan,
+        completion: @escaping (DisplayResetOutcome) -> Void
+    ) {
+        let key = descriptor.stableID
+        let token = UUID()
+        lock.lock()
+        pendingTokens[key] = token
+        lock.unlock()
+
+        queue.async { [weak self] in
+            guard let self, self.hasPendingToken(for: key) else { return }
+            var failures: [String] = []
+
+            if plan.restoreSoftwareGamma,
+               let restored = self.restoreGammaSnapshotIfNeeded(displayID: descriptor.displayID),
+               !restored {
+                failures.append("软件 Gamma 还原失败")
+            }
+
+            if plan.needsNativeBrightnessWrite {
+                let value = Float(plan.brightness / 100.0)
+                if !self.nativeSetBrightness(descriptor.displayID, value) {
+                    failures.append("原生亮度重置失败")
+                }
+            }
+
+            if plan.needsDDCBrightnessWrite || plan.needsDDCContrastWrite {
+                if let transport = self.transport(for: descriptor) {
+                    if plan.needsDDCBrightnessWrite {
+                        let maximum = self.maximum(
+                            for: DDCVCP.brightness,
+                            descriptor: descriptor,
+                            transport: transport
+                        )
+                        let rawValue = Self.scaledDDCValue(percent: plan.brightness, maximum: maximum)
+                        if !transport.writeVCP(DDCVCP.brightness, value: rawValue) {
+                            failures.append("DDC 亮度重置失败")
+                        }
+                    }
+                    if plan.needsDDCContrastWrite {
+                        let maximum = self.maximum(
+                            for: DDCVCP.contrast,
+                            descriptor: descriptor,
+                            transport: transport
+                        )
+                        let rawValue = Self.scaledDDCValue(percent: plan.contrast, maximum: maximum)
+                        if !transport.writeVCP(DDCVCP.contrast, value: rawValue) {
+                            failures.append("DDC 对比度重置失败")
+                        }
+                    }
+                } else {
+                    if plan.needsDDCBrightnessWrite {
+                        failures.append("DDC 亮度重置失败")
+                    }
+                    if plan.needsDDCContrastWrite {
+                        failures.append("DDC 对比度重置失败")
+                    }
+                }
+            }
+
+            let error = failures.isEmpty ? nil : failures.joined(separator: "；")
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.isCurrentToken(token, for: key) else { return }
+                completion(DisplayResetOutcome(stableID: key, error: error))
             }
         }
     }
@@ -119,12 +230,14 @@ final class DisplayHardwareService {
             let brightness = transport?.readVCP(DDCVCP.brightness)
             let contrast = transport?.readVCP(DDCVCP.contrast)
             if let brightness, brightness.maximum > 0 {
-                let existing = self.ddcMaximums[descriptor.stableID]?.contrast ?? 100
-                self.ddcMaximums[descriptor.stableID] = (brightness.maximum, existing)
+                var existing = self.ddcMaximums[descriptor.stableID] ?? (brightness: nil, contrast: nil)
+                existing.brightness = brightness.maximum
+                self.ddcMaximums[descriptor.stableID] = existing
             }
             if let contrast, contrast.maximum > 0 {
-                let existing = self.ddcMaximums[descriptor.stableID]?.brightness ?? 100
-                self.ddcMaximums[descriptor.stableID] = (existing, contrast.maximum)
+                var existing = self.ddcMaximums[descriptor.stableID] ?? (brightness: nil, contrast: nil)
+                existing.contrast = contrast.maximum
+                self.ddcMaximums[descriptor.stableID] = existing
             }
             if brightness == nil && contrast == nil, let transport {
                 transport.close()
@@ -176,10 +289,7 @@ final class DisplayHardwareService {
 
         queue.asyncAfter(deadline: .now() + debounceInterval) { [weak self] in
             guard let self else { return }
-            self.lock.lock()
-            let isCurrent = self.pendingTokens[key] == token
-            self.lock.unlock()
-            guard isCurrent else { return }
+            guard self.isCurrentToken(token, for: key) else { return }
 
             let outcome = self.performApply(
                 descriptor: descriptor,
@@ -189,7 +299,8 @@ final class DisplayHardwareService {
                 contrastTransport: contrastTransport,
                 allowSoftwareFallback: allowSoftwareFallback
             )
-            DispatchQueue.main.async {
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.isCurrentToken(token, for: key) else { return }
                 completion(outcome)
             }
         }
@@ -205,7 +316,7 @@ final class DisplayHardwareService {
 
         queue.sync {
             for (displayID, snapshot) in self.gammaTracker.takeAll() {
-                _ = GammaCompositor.restore(displayID: displayID, snapshot: snapshot)
+                _ = self.gammaRestore(displayID, snapshot)
             }
             for transport in self.transports.values {
                 transport.close()
@@ -218,9 +329,57 @@ final class DisplayHardwareService {
 
     // MARK: - Queue-confined helpers
 
+    private func isCurrentToken(_ token: UUID, for stableID: String) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return pendingTokens[stableID] == token
+    }
+
+    private func hasPendingToken(for stableID: String) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return pendingTokens[stableID] != nil
+    }
+
+    /// Restores the captured calibration Gamma table for a display if this module modified it.
+    /// Returns `nil` when there was nothing to restore.
+    private func restoreGammaSnapshotIfNeeded(displayID: CGDirectDisplayID) -> Bool? {
+        guard let snapshot = gammaTracker.takeOriginal(for: displayID) else { return nil }
+        return gammaRestore(displayID, snapshot)
+    }
+
+    private func maximum(
+        for command: UInt8,
+        descriptor: DisplayDescriptor,
+        transport: DDCTransport
+    ) -> UInt16 {
+        let cached = command == DDCVCP.brightness
+            ? ddcMaximums[descriptor.stableID]?.brightness
+            : ddcMaximums[descriptor.stableID]?.contrast
+        if let cached, cached > 0 {
+            return cached
+        }
+        if let reading = transport.readVCP(command), reading.maximum > 0 {
+            var existing = ddcMaximums[descriptor.stableID] ?? (brightness: nil, contrast: nil)
+            if command == DDCVCP.brightness {
+                existing.brightness = reading.maximum
+            } else {
+                existing.contrast = reading.maximum
+            }
+            ddcMaximums[descriptor.stableID] = existing
+            return reading.maximum
+        }
+        return 100
+    }
+
     private func transport(for descriptor: DisplayDescriptor) -> DDCTransport? {
         if let existing = transports[descriptor.stableID] {
             return existing
+        }
+        if let ddcTransportProvider {
+            guard let created = ddcTransportProvider(descriptor) else { return nil }
+            transports[descriptor.stableID] = created
+            return created
         }
         let mapping = DDCTransportFactory.makeTransports(for: knownDisplays.isEmpty ? [descriptor] : knownDisplays)
         for (key, value) in mapping {
@@ -253,9 +412,9 @@ final class DisplayHardwareService {
 
         switch brightnessTransport {
         case .native:
-            let didSet = DisplayServicesBridge.shared.setBrightness(
+            let didSet = nativeSetBrightness(
                 descriptor.displayID,
-                value: Float(brightnessPercent / 100.0)
+                Float(brightnessPercent / 100.0)
             )
             if !didSet {
                 effectiveBrightnessTransport = allowSoftwareFallback ? .software : .unavailable
@@ -316,18 +475,18 @@ final class DisplayHardwareService {
         var gammaError: String?
         if needsSoftwareGamma && !gammaIsNeutral {
             if gammaTracker.original(for: descriptor.displayID) == nil {
-                if let snapshot = GammaCompositor.capture(displayID: descriptor.displayID) {
+                if let snapshot = gammaCapture(descriptor.displayID) {
                     gammaTracker.recordIfNeeded(snapshot, for: descriptor.displayID)
                 } else {
                     gammaError = "无法读取原始 Gamma 表，未应用软件调节"
                 }
             }
             if gammaError == nil {
-                if !GammaCompositor.apply(
-                    displayID: descriptor.displayID,
-                    brightnessPercent: gammaBrightness,
-                    contrastPercent: gammaContrast,
-                    tableSize: gammaTableSize
+                if !gammaApply(
+                    descriptor.displayID,
+                    gammaBrightness,
+                    gammaContrast,
+                    gammaTableSize
                 ) {
                     _ = gammaTracker.takeOriginal(for: descriptor.displayID)
                     gammaError = "软件 Gamma 写入失败"
@@ -336,7 +495,7 @@ final class DisplayHardwareService {
         } else if let snapshot = gammaTracker.takeOriginal(for: descriptor.displayID) {
             // Neutral software controls (or hardware-only mode): restore the exact original
             // calibration table instead of overwriting it with a synthetic linear table.
-            _ = GammaCompositor.restore(displayID: descriptor.displayID, snapshot: snapshot)
+            _ = gammaRestore(descriptor.displayID, snapshot)
         }
 
         let error: String?

@@ -1,7 +1,8 @@
 import CoreGraphics
 import Foundation
+import MacSaberCore
 import MacSaberShared
-import ModuleDisplayControl
+@testable import ModuleDisplayControl
 import Testing
 
 struct DisplayControlConfigTests {
@@ -193,7 +194,7 @@ struct DisplayControlStateTests {
         #expect(DisplayControlState.clampContrast(200) == 100)
     }
 
-    @Test func resetPolicyPreservesHardwareValuesAndResetsOnlySoftwareDimensions() {
+    @Test func resetPolicyUsesFixedHardwareFiftyAndSoftwareHundredDefaults() {
         let mixed = DisplayControlState(
             descriptor: descriptor(id: 1, stableID: "MIXED", name: "Display", isBuiltin: true),
             brightness: 72,
@@ -202,12 +203,12 @@ struct DisplayControlStateTests {
             contrastTransport: .software
         )
         let mixedPlan = DisplayResetPolicy.plan(for: mixed)
-        #expect(mixedPlan.brightness == 72)
+        #expect(mixedPlan.brightness == 50)
         #expect(mixedPlan.contrast == 100)
         #expect(mixedPlan.restoreSoftwareGamma == true)
-        #expect(mixedPlan.needsNativeBrightnessReadBack == true)
-        #expect(mixedPlan.needsDDCBrightnessReadBack == false)
-        #expect(mixedPlan.needsDDCContrastReadBack == false)
+        #expect(mixedPlan.needsNativeBrightnessWrite == true)
+        #expect(mixedPlan.needsDDCBrightnessWrite == false)
+        #expect(mixedPlan.needsDDCContrastWrite == false)
 
         let ddc = DisplayControlState(
             descriptor: descriptor(id: 2, stableID: "DDC", name: "External", isBuiltin: false),
@@ -218,12 +219,12 @@ struct DisplayControlStateTests {
             supportsDDC: true
         )
         let ddcPlan = DisplayResetPolicy.plan(for: ddc)
-        #expect(ddcPlan.brightness == 55)
-        #expect(ddcPlan.contrast == 45)
+        #expect(ddcPlan.brightness == 50)
+        #expect(ddcPlan.contrast == 50)
         #expect(ddcPlan.restoreSoftwareGamma == false)
-        #expect(ddcPlan.needsNativeBrightnessReadBack == false)
-        #expect(ddcPlan.needsDDCBrightnessReadBack == true)
-        #expect(ddcPlan.needsDDCContrastReadBack == true)
+        #expect(ddcPlan.needsNativeBrightnessWrite == false)
+        #expect(ddcPlan.needsDDCBrightnessWrite == true)
+        #expect(ddcPlan.needsDDCContrastWrite == true)
 
         let software = DisplayControlState(
             descriptor: descriptor(id: 3, stableID: "SOFT", name: "External", isBuiltin: false),
@@ -236,12 +237,27 @@ struct DisplayControlStateTests {
         #expect(softwarePlan.brightness == 100)
         #expect(softwarePlan.contrast == 100)
         #expect(softwarePlan.restoreSoftwareGamma == true)
-        #expect(softwarePlan.needsNativeBrightnessReadBack == false)
-        #expect(softwarePlan.needsDDCBrightnessReadBack == false)
-        #expect(softwarePlan.needsDDCContrastReadBack == false)
+        #expect(softwarePlan.needsNativeBrightnessWrite == false)
+        #expect(softwarePlan.needsDDCBrightnessWrite == false)
+        #expect(softwarePlan.needsDDCContrastWrite == false)
+
+        let unavailable = DisplayControlState(
+            descriptor: descriptor(id: 4, stableID: "NONE", name: "External", isBuiltin: false),
+            brightness: 30,
+            contrast: 35,
+            brightnessTransport: .unavailable,
+            contrastTransport: .unavailable
+        )
+        let unavailablePlan = DisplayResetPolicy.plan(for: unavailable)
+        #expect(unavailablePlan.brightness == 100)
+        #expect(unavailablePlan.contrast == 100)
+        #expect(unavailablePlan.restoreSoftwareGamma == false)
+        #expect(unavailablePlan.needsNativeBrightnessWrite == false)
+        #expect(unavailablePlan.needsDDCBrightnessWrite == false)
+        #expect(unavailablePlan.needsDDCContrastWrite == false)
 
         let mixedExternal = DisplayControlState(
-            descriptor: descriptor(id: 4, stableID: "MIXED2", name: "External", isBuiltin: false),
+            descriptor: descriptor(id: 5, stableID: "MIXED2", name: "External", isBuiltin: false),
             brightness: 33,
             contrast: 66,
             brightnessTransport: .software,
@@ -249,10 +265,24 @@ struct DisplayControlStateTests {
         )
         let mixedExternalPlan = DisplayResetPolicy.plan(for: mixedExternal)
         #expect(mixedExternalPlan.brightness == 100)
-        #expect(mixedExternalPlan.contrast == 66)
+        #expect(mixedExternalPlan.contrast == 50)
         #expect(mixedExternalPlan.restoreSoftwareGamma == true)
-        #expect(mixedExternalPlan.needsDDCBrightnessReadBack == false)
-        #expect(mixedExternalPlan.needsDDCContrastReadBack == true)
+        #expect(mixedExternalPlan.needsDDCBrightnessWrite == false)
+        #expect(mixedExternalPlan.needsDDCContrastWrite == true)
+
+        let mixedExternalReverse = DisplayControlState(
+            descriptor: descriptor(id: 6, stableID: "MIXED3", name: "External", isBuiltin: false),
+            brightness: 33,
+            contrast: 66,
+            brightnessTransport: .ddc,
+            contrastTransport: .software
+        )
+        let mixedExternalReversePlan = DisplayResetPolicy.plan(for: mixedExternalReverse)
+        #expect(mixedExternalReversePlan.brightness == 50)
+        #expect(mixedExternalReversePlan.contrast == 100)
+        #expect(mixedExternalReversePlan.restoreSoftwareGamma == true)
+        #expect(mixedExternalReversePlan.needsDDCBrightnessWrite == true)
+        #expect(mixedExternalReversePlan.needsDDCContrastWrite == false)
     }
 }
 
@@ -562,5 +592,460 @@ struct DDCMatchingPolicyTests {
             DDCServiceCandidate(productName: "DELL U2720Q", manufacturerID: "DEL"),
         ]
         #expect(DDCMatchingPolicy.match(displays: [external], candidates: candidates).isEmpty)
+    }
+}
+
+private final class ResetRecorder {
+    var nativeWrites: [(displayID: CGDirectDisplayID, value: Float)] = []
+    var ddcWrites: [(command: UInt8, value: UInt16)] = []
+    var gammaApplies: [(displayID: CGDirectDisplayID, brightness: Double, contrast: Double)] = []
+    var gammaRestores: [(displayID: CGDirectDisplayID, snapshot: GammaTableSnapshot)] = []
+    var nativeResult = true
+    var ddcWriteResult = true
+    var gammaRestoreResult = true
+    var ddcMaximum: UInt16 = 100
+}
+
+private final class FakeDDCTransport: DDCTransport {
+    private let recorder: ResetRecorder
+    private let maximum: UInt16
+
+    init(recorder: ResetRecorder, maximum: UInt16) {
+        self.recorder = recorder
+        self.maximum = maximum
+    }
+
+    func readVCP(_ command: UInt8) -> DDCReading? {
+        DDCReading(current: 50, maximum: maximum)
+    }
+
+    func writeVCP(_ command: UInt8, value: UInt16) -> Bool {
+        recorder.ddcWrites.append((command: command, value: value))
+        return recorder.ddcWriteResult
+    }
+
+    func close() {}
+}
+
+private let testOriginalGamma = GammaTableSnapshot(
+    red: [0.1, 0.5, 0.9],
+    green: [0.2, 0.4, 0.8],
+    blue: [0.3, 0.6, 0.7]
+)
+
+private func makeResetHardwareService(
+    recorder: ResetRecorder,
+    transport: FakeDDCTransport? = nil
+) -> DisplayHardwareService {
+    let provider: ((DisplayDescriptor) -> DDCTransport?)? = transport.map { transport in
+        { _ in transport as DDCTransport }
+    }
+    return DisplayHardwareService(
+        nativeSetBrightness: { displayID, value in
+            recorder.nativeWrites.append((displayID: displayID, value: value))
+            return recorder.nativeResult
+        },
+        gammaCapture: { _ in testOriginalGamma },
+        gammaApply: { displayID, brightness, contrast, _ in
+            recorder.gammaApplies.append((displayID: displayID, brightness: brightness, contrast: contrast))
+            return true
+        },
+        gammaRestore: { displayID, snapshot in
+            recorder.gammaRestores.append((displayID: displayID, snapshot: snapshot))
+            return recorder.gammaRestoreResult
+        },
+        ddcTransportProvider: provider
+    )
+}
+
+private func awaitApply(
+    _ service: DisplayHardwareService,
+    descriptor: DisplayDescriptor,
+    brightness: Double,
+    contrast: Double,
+    brightnessTransport: DisplayControlTransport,
+    contrastTransport: DisplayControlTransport
+) async {
+    await withCheckedContinuation { continuation in
+        service.apply(
+            descriptor: descriptor,
+            brightness: brightness,
+            contrast: contrast,
+            brightnessTransport: brightnessTransport,
+            contrastTransport: contrastTransport,
+            allowSoftwareFallback: true
+        ) { _ in
+            continuation.resume()
+        }
+    }
+}
+
+private func awaitReset(
+    _ service: DisplayHardwareService,
+    descriptor: DisplayDescriptor,
+    plan: DisplayResetPlan
+) async -> DisplayResetOutcome {
+    await withCheckedContinuation { continuation in
+        service.reset(descriptor: descriptor, plan: plan) { outcome in
+            continuation.resume(returning: outcome)
+        }
+    }
+}
+
+struct DisplayResetExecutionTests {
+    private func descriptor(
+        id: CGDirectDisplayID,
+        stableID: String,
+        isBuiltin: Bool
+    ) -> DisplayDescriptor {
+        DisplayDescriptor(
+            displayID: id,
+            stableID: stableID,
+            name: isBuiltin ? "Built-in Retina Display" : "DELL U2720Q",
+            isBuiltin: isBuiltin,
+            isMain: isBuiltin
+        )
+    }
+
+    @Test func nativeBrightnessWithSoftwareContrastWritesHalfAndRestoresGamma() async {
+        let recorder = ResetRecorder()
+        let service = makeResetHardwareService(recorder: recorder)
+        let display = descriptor(id: 10, stableID: "NATIVE-MIXED", isBuiltin: true)
+
+        await awaitApply(
+            service,
+            descriptor: display,
+            brightness: 40,
+            contrast: 60,
+            brightnessTransport: .software,
+            contrastTransport: .software
+        )
+        #expect(recorder.gammaApplies.count == 1)
+        recorder.gammaApplies.removeAll()
+
+        let state = DisplayControlState(
+            descriptor: display,
+            brightness: 72,
+            contrast: 64,
+            brightnessTransport: .native,
+            contrastTransport: .software
+        )
+        let plan = DisplayResetPolicy.plan(for: state)
+        let outcome = await awaitReset(service, descriptor: display, plan: plan)
+
+        #expect(outcome.error == nil)
+        #expect(recorder.nativeWrites.count == 1)
+        #expect(recorder.nativeWrites.first?.displayID == 10)
+        #expect(recorder.nativeWrites.first?.value == 0.5)
+        #expect(recorder.ddcWrites.isEmpty)
+        #expect(recorder.gammaApplies.isEmpty)
+        #expect(recorder.gammaRestores.count == 1)
+        #expect(recorder.gammaRestores.first?.displayID == 10)
+        #expect(recorder.gammaRestores.first?.snapshot == testOriginalGamma)
+    }
+
+    @Test func ddcDimensionsWriteHalfAsScaledVCPValues() async {
+        let recorder = ResetRecorder()
+        let transport = FakeDDCTransport(recorder: recorder, maximum: 200)
+        let service = makeResetHardwareService(recorder: recorder, transport: transport)
+        let display = descriptor(id: 20, stableID: "DDC-BOTH", isBuiltin: false)
+
+        let state = DisplayControlState(
+            descriptor: display,
+            brightness: 55,
+            contrast: 45,
+            brightnessTransport: .ddc,
+            contrastTransport: .ddc,
+            supportsDDC: true
+        )
+        let outcome = await awaitReset(service, descriptor: display, plan: DisplayResetPolicy.plan(for: state))
+
+        #expect(outcome.error == nil)
+        #expect(recorder.nativeWrites.isEmpty)
+        #expect(recorder.gammaRestores.isEmpty)
+        #expect(recorder.ddcWrites.count == 2)
+        #expect(recorder.ddcWrites[0].command == DDCVCP.brightness)
+        #expect(recorder.ddcWrites[0].value == 100)
+        #expect(recorder.ddcWrites[1].command == DDCVCP.contrast)
+        #expect(recorder.ddcWrites[1].value == 100)
+    }
+
+    @Test func softwareDimensionsRestoreGammaAndResetToHundred() async {
+        let recorder = ResetRecorder()
+        let service = makeResetHardwareService(recorder: recorder)
+        let display = descriptor(id: 30, stableID: "SOFTWARE-BOTH", isBuiltin: false)
+
+        await awaitApply(
+            service,
+            descriptor: display,
+            brightness: 40,
+            contrast: 60,
+            brightnessTransport: .software,
+            contrastTransport: .software
+        )
+        recorder.gammaApplies.removeAll()
+
+        let state = DisplayControlState(
+            descriptor: display,
+            brightness: 40,
+            contrast: 60,
+            brightnessTransport: .software,
+            contrastTransport: .software
+        )
+        let plan = DisplayResetPolicy.plan(for: state)
+        let outcome = await awaitReset(service, descriptor: display, plan: plan)
+
+        #expect(plan.brightness == 100)
+        #expect(plan.contrast == 100)
+        #expect(outcome.error == nil)
+        #expect(recorder.nativeWrites.isEmpty)
+        #expect(recorder.ddcWrites.isEmpty)
+        #expect(recorder.gammaApplies.isEmpty)
+        #expect(recorder.gammaRestores.count == 1)
+        #expect(recorder.gammaRestores.first?.snapshot == testOriginalGamma)
+    }
+
+    @Test func unavailableDimensionsResetToHundredWithoutHardwareWrites() async {
+        let recorder = ResetRecorder()
+        let service = makeResetHardwareService(recorder: recorder)
+        let display = descriptor(id: 40, stableID: "UNAVAILABLE", isBuiltin: false)
+
+        let state = DisplayControlState(
+            descriptor: display,
+            brightness: 30,
+            contrast: 35,
+            brightnessTransport: .unavailable,
+            contrastTransport: .unavailable
+        )
+        let plan = DisplayResetPolicy.plan(for: state)
+        let outcome = await awaitReset(service, descriptor: display, plan: plan)
+
+        #expect(plan.brightness == 100)
+        #expect(plan.contrast == 100)
+        #expect(outcome.error == nil)
+        #expect(recorder.nativeWrites.isEmpty)
+        #expect(recorder.ddcWrites.isEmpty)
+        #expect(recorder.gammaRestores.isEmpty)
+    }
+
+    @Test func mixedDDCBrightnessWithSoftwareContrastWritesHalfAndRestoresGamma() async {
+        let recorder = ResetRecorder()
+        let transport = FakeDDCTransport(recorder: recorder, maximum: 100)
+        let service = makeResetHardwareService(recorder: recorder, transport: transport)
+        let display = descriptor(id: 50, stableID: "DDC-SOFTWARE", isBuiltin: false)
+
+        await awaitApply(
+            service,
+            descriptor: display,
+            brightness: 40,
+            contrast: 60,
+            brightnessTransport: .ddc,
+            contrastTransport: .software
+        )
+        recorder.ddcWrites.removeAll()
+        recorder.gammaApplies.removeAll()
+
+        let state = DisplayControlState(
+            descriptor: display,
+            brightness: 40,
+            contrast: 60,
+            brightnessTransport: .ddc,
+            contrastTransport: .software,
+            supportsDDC: true
+        )
+        let plan = DisplayResetPolicy.plan(for: state)
+        let outcome = await awaitReset(service, descriptor: display, plan: plan)
+
+        #expect(plan.brightness == 50)
+        #expect(plan.contrast == 100)
+        #expect(outcome.error == nil)
+        #expect(recorder.ddcWrites.count == 1)
+        #expect(recorder.ddcWrites.first?.command == DDCVCP.brightness)
+        #expect(recorder.ddcWrites.first?.value == 50)
+        #expect(recorder.gammaApplies.isEmpty)
+        #expect(recorder.gammaRestores.count == 1)
+        #expect(recorder.gammaRestores.first?.snapshot == testOriginalGamma)
+    }
+
+    @Test func mixedSoftwareBrightnessWithDDCContrastWritesHalfAndRestoresGamma() async {
+        let recorder = ResetRecorder()
+        let transport = FakeDDCTransport(recorder: recorder, maximum: 100)
+        let service = makeResetHardwareService(recorder: recorder, transport: transport)
+        let display = descriptor(id: 55, stableID: "SOFTWARE-DDC", isBuiltin: false)
+
+        await awaitApply(
+            service,
+            descriptor: display,
+            brightness: 40,
+            contrast: 60,
+            brightnessTransport: .software,
+            contrastTransport: .ddc
+        )
+        recorder.ddcWrites.removeAll()
+        recorder.gammaApplies.removeAll()
+
+        let state = DisplayControlState(
+            descriptor: display,
+            brightness: 40,
+            contrast: 60,
+            brightnessTransport: .software,
+            contrastTransport: .ddc,
+            supportsDDC: true
+        )
+        let plan = DisplayResetPolicy.plan(for: state)
+        let outcome = await awaitReset(service, descriptor: display, plan: plan)
+
+        #expect(plan.brightness == 100)
+        #expect(plan.contrast == 50)
+        #expect(outcome.error == nil)
+        #expect(recorder.ddcWrites.count == 1)
+        #expect(recorder.ddcWrites.first?.command == DDCVCP.contrast)
+        #expect(recorder.ddcWrites.first?.value == 50)
+        #expect(recorder.gammaApplies.isEmpty)
+        #expect(recorder.gammaRestores.count == 1)
+        #expect(recorder.gammaRestores.first?.snapshot == testOriginalGamma)
+    }
+
+    @Test func resetReportsNativeAndGammaFailures() async {
+        let recorder = ResetRecorder()
+        let service = makeResetHardwareService(recorder: recorder)
+        let display = descriptor(id: 60, stableID: "FAIL-NATIVE", isBuiltin: true)
+
+        await awaitApply(
+            service,
+            descriptor: display,
+            brightness: 40,
+            contrast: 100,
+            brightnessTransport: .software,
+            contrastTransport: .software
+        )
+        recorder.nativeResult = false
+        recorder.gammaRestoreResult = false
+
+        let state = DisplayControlState(
+            descriptor: display,
+            brightness: 70,
+            contrast: 60,
+            brightnessTransport: .native,
+            contrastTransport: .software
+        )
+        let outcome = await awaitReset(service, descriptor: display, plan: DisplayResetPolicy.plan(for: state))
+
+        let error = outcome.error ?? ""
+        #expect(error.contains("原生亮度重置失败"))
+        #expect(error.contains("软件 Gamma 还原失败"))
+    }
+
+    @Test func resetReportsDDCWriteFailures() async {
+        let recorder = ResetRecorder()
+        let transport = FakeDDCTransport(recorder: recorder, maximum: 100)
+        let service = makeResetHardwareService(recorder: recorder, transport: transport)
+        let display = descriptor(id: 70, stableID: "FAIL-DDC", isBuiltin: false)
+        recorder.ddcWriteResult = false
+
+        let state = DisplayControlState(
+            descriptor: display,
+            brightness: 55,
+            contrast: 45,
+            brightnessTransport: .ddc,
+            contrastTransport: .ddc,
+            supportsDDC: true
+        )
+        let outcome = await awaitReset(service, descriptor: display, plan: DisplayResetPolicy.plan(for: state))
+
+        let error = outcome.error ?? ""
+        #expect(error.contains("DDC 亮度重置失败"))
+        #expect(error.contains("DDC 对比度重置失败"))
+    }
+}
+
+@Suite(.serialized)
+@MainActor
+struct DisplayResetControllerTests {
+    private func descriptor(
+        id: CGDirectDisplayID,
+        stableID: String,
+        isBuiltin: Bool
+    ) -> DisplayDescriptor {
+        DisplayDescriptor(
+            displayID: id,
+            stableID: stableID,
+            name: isBuiltin ? "Built-in Retina Display" : "DELL U2720Q",
+            isBuiltin: isBuiltin,
+            isMain: isBuiltin
+        )
+    }
+
+    @Test func resetDisplayUpdatesSlidersImmediatelyRemovesProfileAndCancelsPendingApply() async {
+        let recorder = ResetRecorder()
+        let service = makeResetHardwareService(recorder: recorder)
+        let display = descriptor(id: 101, stableID: "CTRL-NATIVE", isBuiltin: true)
+        let state = DisplayControlState(
+            descriptor: display,
+            brightness: 72,
+            contrast: 64,
+            brightnessTransport: .native,
+            contrastTransport: .software
+        )
+        let controller = DisplayControlController(hardware: service, displays: [state])
+
+        let originalProfile = ConfigStore.shared.config.displayControl.profiles["CTRL-NATIVE"]
+        defer {
+            if let originalProfile {
+                ConfigStore.shared.config.displayControl.profiles["CTRL-NATIVE"] = originalProfile
+            } else {
+                ConfigStore.shared.config.displayControl.profiles.removeValue(forKey: "CTRL-NATIVE")
+            }
+        }
+        ConfigStore.shared.config.displayControl.profiles["CTRL-NATIVE"] = DisplayProfile(brightness: 72, contrast: 64)
+
+        // Simulate a slider drag with a debounced apply still pending, then reset.
+        controller.setBrightness(30, for: 101)
+        controller.resetDisplay(101)
+
+        #expect(controller.displays.first?.brightness == 50)
+        #expect(controller.displays.first?.contrast == 100)
+        #expect(ConfigStore.shared.config.displayControl.profiles["CTRL-NATIVE"] == nil)
+        #expect(controller.displays.first?.lastError == nil)
+
+        try? await Task.sleep(nanoseconds: 200_000_000)
+
+        #expect(recorder.nativeWrites.count == 1)
+        #expect(recorder.nativeWrites.first?.value == 0.5)
+        #expect(recorder.gammaRestores.isEmpty)
+    }
+
+    @Test func resetDisplaySurfacesHardwareWriteFailure() async {
+        let recorder = ResetRecorder()
+        recorder.nativeResult = false
+        let service = makeResetHardwareService(recorder: recorder)
+        let display = descriptor(id: 102, stableID: "CTRL-FAIL", isBuiltin: true)
+        let state = DisplayControlState(
+            descriptor: display,
+            brightness: 80,
+            contrast: 100,
+            brightnessTransport: .native,
+            contrastTransport: .unavailable
+        )
+        let controller = DisplayControlController(hardware: service, displays: [state])
+
+        let originalProfile = ConfigStore.shared.config.displayControl.profiles["CTRL-FAIL"]
+        defer {
+            if let originalProfile {
+                ConfigStore.shared.config.displayControl.profiles["CTRL-FAIL"] = originalProfile
+            } else {
+                ConfigStore.shared.config.displayControl.profiles.removeValue(forKey: "CTRL-FAIL")
+            }
+        }
+
+        controller.resetDisplay(102)
+
+        for _ in 0..<100 where controller.displays.first?.lastError == nil {
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+
+        #expect(controller.displays.first?.brightness == 50)
+        #expect(controller.displays.first?.lastError?.contains("原生亮度重置失败") == true)
+        #expect(controller.lastError?.contains("原生亮度重置失败") == true)
     }
 }
