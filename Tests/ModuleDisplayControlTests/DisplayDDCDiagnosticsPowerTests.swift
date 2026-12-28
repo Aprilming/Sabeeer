@@ -71,9 +71,9 @@ private func powerResult(
 struct DisplaySleepConfigTests {
     @Test func defaultsAreBackwardCompatible() throws {
         let config = DisplayControlConfig()
-        #expect(config.sleepPowerOffEnabled == true)
+        #expect(config.sleepPowerOffEnabled == false)
         #expect(config.sleepPowerOffMode == .standby)
-        #expect(config.sleepPollingEnabled == true)
+        #expect(config.sleepPollingEnabled == false)
 
         let decoded = try JSONDecoder().decode(DisplayControlConfig.self, from: Data("{}".utf8))
         #expect(decoded == config)
@@ -87,30 +87,30 @@ struct DisplaySleepConfigTests {
         #expect(decoded.enabled == false)
         #expect(decoded.showInMenuBar == false)
         #expect(decoded.allowSoftwareFallback == false)
-        #expect(decoded.sleepPowerOffEnabled == true)
+        #expect(decoded.sleepPowerOffEnabled == false)
         #expect(decoded.sleepPowerOffMode == .standby)
-        #expect(decoded.sleepPollingEnabled == true)
+        #expect(decoded.sleepPollingEnabled == false)
     }
 
     @Test func sleepFieldsRoundTripAndDecodePartial() throws {
         var config = DisplayControlConfig()
-        config.sleepPowerOffEnabled = false
+        config.sleepPowerOffEnabled = true
         config.sleepPowerOffMode = .off
-        config.sleepPollingEnabled = false
+        config.sleepPollingEnabled = true
         let data = try JSONEncoder().encode(config)
         let decoded = try JSONDecoder().decode(DisplayControlConfig.self, from: data)
         #expect(decoded == config)
         #expect(decoded.sleepPowerOffMode == .off)
-        #expect(decoded.sleepPowerOffEnabled == false)
-        #expect(decoded.sleepPollingEnabled == false)
+        #expect(decoded.sleepPowerOffEnabled == true)
+        #expect(decoded.sleepPollingEnabled == true)
 
         let partial = try JSONDecoder().decode(
             DisplayControlConfig.self,
             from: Data(#"{ "sleepPowerOffMode": "off" }"#.utf8)
         )
         #expect(partial.sleepPowerOffMode == .off)
-        #expect(partial.sleepPowerOffEnabled == true)
-        #expect(partial.sleepPollingEnabled == true)
+        #expect(partial.sleepPowerOffEnabled == false)
+        #expect(partial.sleepPollingEnabled == false)
     }
 
     @Test func sleepPowerModeMapsToDDCValues() {
@@ -609,6 +609,177 @@ struct DDCProbeAggregationTests {
         #expect(blocked.state == .blocked)
         #expect(blocked.detail?.isEmpty == false)
     }
+
+    @Test func writeIgnoredDDCFallsBackToSoftwareGammaAndCachesIgnoredState() async {
+        let descriptor = makeDescriptor(stableID: "AOC-LOCKED", name: "U2790B")
+        // Monitor reports 0x10=20, 0x12=50 as supported and ACKs writes, but never changes values.
+        let locked = MockDDCTransport(results: [
+            DDCVCP.brightness: .supported(
+                vcpCode: DDCVCP.brightness,
+                reading: DDCReading(current: 20, maximum: 100)
+            ),
+            DDCVCP.contrast: .supported(
+                vcpCode: DDCVCP.contrast,
+                reading: DDCReading(current: 50, maximum: 100)
+            ),
+        ])
+        var gammaApplies: [(brightness: Double, contrast: Double)] = []
+        let snapshot = GammaTableSnapshot(red: [0, 1], green: [0, 1], blue: [0, 1])
+        let service = DisplayHardwareService(
+            gammaCapture: { _ in snapshot },
+            gammaApply: { _, b, c, _ in
+                gammaApplies.append((b, c))
+                return true
+            },
+            gammaRestore: { _, _ in true },
+            transportProvider: { _ in [descriptor.stableID: locked] },
+            interProbeDelay: 0,
+            ddcWriteVerifyDelay: 0,
+            queue: DispatchQueue(label: "test.ddc.writeIgnored")
+        )
+
+        let outcome = await withCheckedContinuation { continuation in
+            service.apply(
+                descriptor: descriptor,
+                brightness: 70,
+                contrast: 80,
+                brightnessTransport: .ddc,
+                contrastTransport: .ddc,
+                allowSoftwareFallback: true
+            ) { outcome in
+                continuation.resume(returning: outcome)
+            }
+        }
+
+        // Retried once per VCP (2 writes each) before declaring write-ignored.
+        #expect(locked.writtenValues.filter { $0.command == DDCVCP.brightness }.count == 2)
+        #expect(locked.writtenValues.filter { $0.command == DDCVCP.contrast }.count == 2)
+        #expect(outcome.brightnessTransport == .software)
+        #expect(outcome.contrastTransport == .software)
+        #expect(outcome.supportsDDC == false)
+        #expect(outcome.error?.contains("忽略 DDC") == true)
+        #expect(gammaApplies.count == 1)
+        #expect(gammaApplies[0].brightness == 70)
+        #expect(gammaApplies[0].contrast == 80)
+
+        // Subsequent apply skips DDC writes immediately once cached as write-ignored.
+        let writesBefore = locked.writtenValues.count
+        let secondOutcome = await withCheckedContinuation { continuation in
+            service.apply(
+                descriptor: descriptor,
+                brightness: 60,
+                contrast: 65,
+                brightnessTransport: .ddc,
+                contrastTransport: .ddc,
+                allowSoftwareFallback: true
+            ) { outcome in
+                continuation.resume(returning: outcome)
+            }
+        }
+        #expect(locked.writtenValues.count == writesBefore)
+        #expect(secondOutcome.brightnessTransport == .software)
+        #expect(secondOutcome.contrastTransport == .software)
+        #expect(gammaApplies.count == 2)
+    }
+
+    @Test func writingSameValueDoesNotFalselyVerifyContrastWhenDraggingBrightnessFirst() async {
+        let descriptor = makeDescriptor(stableID: "AOC-CONTRAST-SAME", name: "U2790B")
+        let locked = MockDDCTransport(results: [
+            DDCVCP.brightness: .supported(
+                vcpCode: DDCVCP.brightness,
+                reading: DDCReading(current: 20, maximum: 100)
+            ),
+            DDCVCP.contrast: .supported(
+                vcpCode: DDCVCP.contrast,
+                reading: DDCReading(current: 50, maximum: 100)
+            ),
+        ])
+        var gammaApplies: [(brightness: Double, contrast: Double)] = []
+        let snapshot = GammaTableSnapshot(red: [0, 1], green: [0, 1], blue: [0, 1])
+        let service = DisplayHardwareService(
+            gammaCapture: { _ in snapshot },
+            gammaApply: { _, b, c, _ in
+                gammaApplies.append((b, c))
+                return true
+            },
+            gammaRestore: { _, _ in true },
+            transportProvider: { _ in [descriptor.stableID: locked] },
+            interProbeDelay: 0,
+            ddcWriteVerifyDelay: 0,
+            queue: DispatchQueue(label: "test.ddc.sameValue")
+        )
+
+        // Probe primes last-known values (brightness=20, contrast=50).
+        _ = service.probeSynchronously(descriptor: descriptor)
+
+        // Step 1: drag brightness to 80 while contrast stays at 50 (same as hardware).
+        let first = await withCheckedContinuation { continuation in
+            service.apply(
+                descriptor: descriptor,
+                brightness: 80,
+                contrast: 50,
+                brightnessTransport: .ddc,
+                contrastTransport: .ddc,
+                allowSoftwareFallback: true
+            ) { continuation.resume(returning: $0) }
+        }
+        #expect(first.brightnessTransport == .software)
+        #expect(first.contrastTransport == .ddc)
+
+        // Step 2: now drag contrast from 50 to 75 -> must still verify and detect write-ignored!
+        let second = await withCheckedContinuation { continuation in
+            service.apply(
+                descriptor: descriptor,
+                brightness: 80,
+                contrast: 75,
+                brightnessTransport: .software,
+                contrastTransport: .ddc,
+                allowSoftwareFallback: true
+            ) { continuation.resume(returning: $0) }
+        }
+        #expect(second.brightnessTransport == .software)
+        #expect(second.contrastTransport == .software)
+        #expect(second.error?.contains("忽略 DDC 对比度写入") == true)
+        #expect(gammaApplies.last?.brightness == 80)
+        #expect(gammaApplies.last?.contrast == 75)
+    }
+
+    @Test func wakePowerOnRefreshesStaleTransportAndRetriesOnce() async {
+        let descriptor = makeDescriptor(stableID: "WAKE-RETRY", name: "External")
+        let stale = MockDDCTransport(results: [
+            DDCVCP.powerMode: .supported(vcpCode: DDCVCP.powerMode, reading: DDCReading(current: 1, maximum: 5)),
+        ])
+        let fresh = MockDDCTransport(results: [
+            DDCVCP.powerMode: .supported(vcpCode: DDCVCP.powerMode, reading: DDCReading(current: 1, maximum: 5)),
+        ])
+        var providerCalls = 0
+        let service = DisplayHardwareService(
+            transportProvider: { _ in
+                providerCalls += 1
+                return [descriptor.stableID: providerCalls == 1 ? stale : fresh]
+            },
+            interProbeDelay: 0,
+            ddcWriteVerifyDelay: 0,
+            queue: DispatchQueue(label: "test.ddc.wakeRetry")
+        )
+
+        // Prime cache with `stale`.
+        _ = service.probeSynchronously(descriptor: descriptor)
+        #expect(providerCalls == 1)
+        stale.writeSucceeds = false
+
+        let succeeded = await withCheckedContinuation { continuation in
+            service.writePowerMode(.on, descriptor: descriptor) { ok in
+                continuation.resume(returning: ok)
+            }
+        }
+
+        #expect(succeeded == true)
+        #expect(stale.isClosed == true)
+        #expect(providerCalls == 2)
+        #expect(fresh.writtenValues.last?.command == DDCVCP.powerMode)
+        #expect(fresh.writtenValues.last?.value == DDCPowerMode.on.rawValue)
+    }
 }
 
 // MARK: - Capability driven UI rules
@@ -887,7 +1058,11 @@ private final class FakePowerHardware: DisplayPowerHardware {
 
 private final class ConfigBox {
     var config: DisplayControlConfig
-    init(_ config: DisplayControlConfig = DisplayControlConfig()) {
+    init(_ config: DisplayControlConfig = DisplayControlConfig(
+        sleepPowerOffEnabled: true,
+        sleepPowerOffMode: .standby,
+        sleepPollingEnabled: true
+    )) {
         self.config = config
     }
 }
@@ -952,6 +1127,7 @@ struct DisplayPowerStateMachineTests {
         let scheduler = FakePowerScheduler()
         let configBox = ConfigBox({
             var cfg = DisplayControlConfig()
+            cfg.sleepPowerOffEnabled = true
             cfg.sleepPowerOffMode = .off
             cfg.sleepPollingEnabled = false
             return cfg

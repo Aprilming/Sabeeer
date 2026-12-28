@@ -90,6 +90,7 @@ final class DisplayHardwareService {
     private let lock = NSLock()
     private let debounceInterval: TimeInterval = 0.06
     private let interProbeDelay: TimeInterval
+    private let ddcWriteVerifyDelay: TimeInterval
     private let gammaTableSize = GammaCompositor.defaultTableSize
     private let transportProvider: DDCTransportMapProvider
 
@@ -106,6 +107,12 @@ final class DisplayHardwareService {
     /// Presence also marks the display as currently Gamma-modified by this module.
     private var gammaTracker = GammaCalibrationTracker()
     private var ddcMaximums: [String: (brightness: UInt16?, contrast: UInt16?)] = [:]
+    private var ddcLastKnownValues: [String: (brightness: UInt16?, contrast: UInt16?)] = [:]
+    /// Per-display DDC write verification cache:
+    /// - `nil`: not yet verified
+    /// - `true`: monitor accepted and reflected a DDC write (or is write-only)
+    /// - `false`: monitor ACKed the I2C write but silently ignored it (e.g. OSD Eco/DCR/sRGB lock)
+    private var ddcWriteVerified: [String: (brightness: Bool?, contrast: Bool?)] = [:]
 
     init(
         nativeSetBrightness: @escaping NativeBrightnessWriter = {
@@ -121,12 +128,14 @@ final class DisplayHardwareService {
         ddcTransportProvider: DDCTransportProvider? = nil,
         transportProvider: @escaping DDCTransportMapProvider = DDCTransportFactory.makeTransports,
         interProbeDelay: TimeInterval = 0.03,
+        ddcWriteVerifyDelay: TimeInterval = 0.08,
         queue: DispatchQueue = DispatchQueue(
             label: "com.ming.sabeeer.display.hardware",
             qos: .userInitiated
         )
     ) {
         self.interProbeDelay = interProbeDelay
+        self.ddcWriteVerifyDelay = ddcWriteVerifyDelay
         self.nativeSetBrightness = nativeSetBrightness
         self.gammaCapture = gammaCapture
         self.gammaApply = gammaApply
@@ -145,6 +154,8 @@ final class DisplayHardwareService {
             for key in removedKeys {
                 self.closeTransport(for: key)
                 self.ddcMaximums[key] = nil
+                self.ddcLastKnownValues[key] = nil
+                self.ddcWriteVerified[key] = nil
             }
         }
     }
@@ -368,8 +379,18 @@ final class DisplayHardwareService {
         descriptor: DisplayDescriptor,
         completion: @escaping (Bool) -> Void
     ) {
-        writeVCP(DDCVCP.powerMode, value: mode.rawValue, descriptor: descriptor) { success, _ in
-            completion(success)
+        queue.async { [weak self] in
+            guard let self else { return }
+            var outcome = self.performWriteVCP(DDCVCP.powerMode, value: mode.rawValue, descriptor: descriptor)
+            // After display sleep, a cached IOAVService handle can become stale; rebuild it
+            // once when attempting to wake the display (0xD6 = 0x01) so wake has the best chance.
+            if !outcome.success, mode == .on, !descriptor.isBuiltin {
+                self.closeTransport(for: descriptor.stableID)
+                outcome = self.performWriteVCP(DDCVCP.powerMode, value: mode.rawValue, descriptor: descriptor)
+            }
+            DispatchQueue.main.async {
+                completion(outcome.success)
+            }
         }
     }
 
@@ -424,6 +445,8 @@ final class DisplayHardwareService {
             }
             self.transports.removeAll()
             self.ddcMaximums.removeAll()
+            self.ddcLastKnownValues.removeAll()
+            self.ddcWriteVerified.removeAll()
             self.knownDisplays.removeAll()
         }
     }
@@ -523,10 +546,14 @@ final class DisplayHardwareService {
         if let brightness, brightness.maximum > 0 {
             let existing = ddcMaximums[descriptor.stableID]?.contrast ?? 100
             ddcMaximums[descriptor.stableID] = (brightness.maximum, existing)
+            let existingVal = ddcLastKnownValues[descriptor.stableID]?.contrast
+            ddcLastKnownValues[descriptor.stableID] = (brightness.current, existingVal)
         }
         if let contrast, contrast.maximum > 0 {
             let existing = ddcMaximums[descriptor.stableID]?.brightness ?? 100
             ddcMaximums[descriptor.stableID] = (existing, contrast.maximum)
+            let existingVal = ddcLastKnownValues[descriptor.stableID]?.brightness
+            ddcLastKnownValues[descriptor.stableID] = (existingVal, contrast.current)
         }
 
         // Close the transport only when the monitor exposes no usable VCP at all;
@@ -574,11 +601,15 @@ final class DisplayHardwareService {
     private func closeTransport(for stableID: String) {
         transports[stableID]?.close()
         transports[stableID] = nil
+        ddcLastKnownValues[stableID] = nil
+        ddcWriteVerified[stableID] = nil
     }
 
     /// Drops the cached transport for `stableID` and closes it only if that exact instance
     /// has not already been closed during the current operation.
     private func closeTransportOnce(for stableID: String, closed: inout [DDCTransport]) {
+        ddcLastKnownValues[stableID] = nil
+        ddcWriteVerified[stableID] = nil
         guard let transport = transports[stableID] else { return }
         transports[stableID] = nil
         guard !closed.contains(where: { $0 === transport }) else { return }
@@ -666,6 +697,7 @@ final class DisplayHardwareService {
         var effectiveBrightnessTransport = brightnessTransport
         var effectiveContrastTransport = contrastTransport
         var supportsDDC = false
+        var ddcWriteIgnoredDimensions: [String] = []
 
         switch brightnessTransport {
         case .native:
@@ -680,9 +712,18 @@ final class DisplayHardwareService {
             if let transport = transport(for: descriptor) {
                 let maximum = ddcMaximums[descriptor.stableID]?.brightness ?? 100
                 let rawValue = Self.scaledDDCValue(percent: brightnessPercent, maximum: maximum)
-                if transport.writeVCP(DDCVCP.brightness, value: rawValue) {
+                switch writeAndVerifyDDC(
+                    command: DDCVCP.brightness,
+                    value: rawValue,
+                    descriptor: descriptor,
+                    transport: transport
+                ) {
+                case .applied:
                     supportsDDC = true
-                } else {
+                case .writeIgnored:
+                    ddcWriteIgnoredDimensions.append("亮度")
+                    effectiveBrightnessTransport = allowSoftwareFallback ? .software : .unavailable
+                case .transportFailed:
                     effectiveBrightnessTransport = allowSoftwareFallback ? .software : .unavailable
                 }
             } else {
@@ -701,9 +742,18 @@ final class DisplayHardwareService {
             if let transport = transport(for: descriptor) {
                 let maximum = ddcMaximums[descriptor.stableID]?.contrast ?? 100
                 let rawValue = Self.scaledDDCValue(percent: contrastPercent, maximum: maximum)
-                if transport.writeVCP(DDCVCP.contrast, value: rawValue) {
+                switch writeAndVerifyDDC(
+                    command: DDCVCP.contrast,
+                    value: rawValue,
+                    descriptor: descriptor,
+                    transport: transport
+                ) {
+                case .applied:
                     supportsDDC = true
-                } else {
+                case .writeIgnored:
+                    ddcWriteIgnoredDimensions.append("对比度")
+                    effectiveContrastTransport = allowSoftwareFallback ? .software : .unavailable
+                case .transportFailed:
                     effectiveContrastTransport = allowSoftwareFallback ? .software : .unavailable
                 }
             } else {
@@ -761,6 +811,13 @@ final class DisplayHardwareService {
         let error: String?
         if let gammaError {
             error = gammaError
+        } else if !ddcWriteIgnoredDimensions.isEmpty {
+            let names = ddcWriteIgnoredDimensions.joined(separator: "/")
+            if allowSoftwareFallback {
+                error = "显示器忽略 DDC \(names)写入（可能被 OSD 节能/Eco/DCR/护眼模式锁定），已自动降级为软件 Gamma 调节"
+            } else {
+                error = "显示器忽略 DDC \(names)写入（可能被 OSD 节能/Eco/DCR/护眼模式锁定），请检查显示器 OSD 设置或开启软件 Gamma 兜底"
+            }
         } else if failedRequestedDimension {
             error = "软件 Gamma 兜底已禁用"
         } else {
@@ -774,6 +831,122 @@ final class DisplayHardwareService {
             supportsDDC: supportsDDC,
             error: error
         )
+    }
+
+    private enum DDCWriteVerificationOutcome {
+        case applied
+        case writeIgnored
+        case transportFailed
+    }
+
+    /// Writes a DDC VCP value and, on the first unverified write that actually requests a
+    /// different value from the monitor's current reading, reads back the value to detect
+    /// monitors whose firmware ACKs I2C writes while silently ignoring them (e.g. AOC
+    /// Eco/DCR/LowBlue/sRGB OSD locks).
+    private func writeAndVerifyDDC(
+        command: UInt8,
+        value: UInt16,
+        descriptor: DisplayDescriptor,
+        transport: DDCTransport
+    ) -> DDCWriteVerificationOutcome {
+        let key = descriptor.stableID
+        let cachedState: Bool? = command == DDCVCP.brightness
+            ? ddcWriteVerified[key]?.brightness
+            : ddcWriteVerified[key]?.contrast
+
+        if cachedState == false {
+            return .writeIgnored
+        }
+
+        if cachedState == true {
+            return transport.writeVCP(command, value: value) ? .applied : .transportFailed
+        }
+
+        // Unverified: determine the monitor's current value before writing so writing the
+        // same value (e.g. contrast already at 50 when dragging brightness) never falsely
+        // marks this VCP as writable.
+        let baseline: UInt16?
+        if let cachedValue = lastKnownDDCValue(for: command, stableID: key) {
+            baseline = cachedValue
+        } else if let beforeRead = transport.readVCP(command) {
+            recordLastKnownDDCValue(beforeRead.current, for: command, stableID: key)
+            baseline = beforeRead.current
+        } else {
+            // Write-only monitor: do not falsely classify as write-ignored.
+            guard transport.writeVCP(command, value: value) else {
+                return .transportFailed
+            }
+            recordDDCWriteVerified(true, for: command, stableID: key)
+            return .applied
+        }
+
+        guard transport.writeVCP(command, value: value) else {
+            return .transportFailed
+        }
+
+        // Target matches the current hardware value: leave verification pending (`nil`) so
+        // the next write to a different value actually tests mutability.
+        if let baseline, abs(Int(baseline) - Int(value)) <= 1 {
+            return .applied
+        }
+
+        // Read back after a short settle delay to verify the value actually changed.
+        if ddcWriteVerifyDelay > 0 {
+            Thread.sleep(forTimeInterval: ddcWriteVerifyDelay)
+        }
+        guard let firstRead = transport.readVCP(command) else {
+            recordDDCWriteVerified(true, for: command, stableID: key)
+            return .applied
+        }
+        if abs(Int(firstRead.current) - Int(value)) <= 1 {
+            recordLastKnownDDCValue(firstRead.current, for: command, stableID: key)
+            recordDDCWriteVerified(true, for: command, stableID: key)
+            return .applied
+        }
+
+        // Some monitors drop a single Set-VCP packet; retry once before declaring ignored.
+        guard transport.writeVCP(command, value: value) else {
+            return .transportFailed
+        }
+        if ddcWriteVerifyDelay > 0 {
+            Thread.sleep(forTimeInterval: ddcWriteVerifyDelay)
+        }
+        if let secondRead = transport.readVCP(command),
+           abs(Int(secondRead.current) - Int(value)) > 1 {
+            recordLastKnownDDCValue(secondRead.current, for: command, stableID: key)
+            recordDDCWriteVerified(false, for: command, stableID: key)
+            return .writeIgnored
+        }
+
+        recordLastKnownDDCValue(value, for: command, stableID: key)
+        recordDDCWriteVerified(true, for: command, stableID: key)
+        return .applied
+    }
+
+    private func lastKnownDDCValue(for command: UInt8, stableID: String) -> UInt16? {
+        command == DDCVCP.brightness
+            ? ddcLastKnownValues[stableID]?.brightness
+            : ddcLastKnownValues[stableID]?.contrast
+    }
+
+    private func recordLastKnownDDCValue(_ value: UInt16, for command: UInt8, stableID: String) {
+        var entry = ddcLastKnownValues[stableID] ?? (brightness: nil, contrast: nil)
+        if command == DDCVCP.brightness {
+            entry.brightness = value
+        } else if command == DDCVCP.contrast {
+            entry.contrast = value
+        }
+        ddcLastKnownValues[stableID] = entry
+    }
+
+    private func recordDDCWriteVerified(_ verified: Bool, for command: UInt8, stableID: String) {
+        var entry = ddcWriteVerified[stableID] ?? (brightness: nil, contrast: nil)
+        if command == DDCVCP.brightness {
+            entry.brightness = verified
+        } else if command == DDCVCP.contrast {
+            entry.contrast = verified
+        }
+        ddcWriteVerified[stableID] = entry
     }
 
     private static func scaledDDCValue(percent: Double, maximum: UInt16) -> UInt16 {

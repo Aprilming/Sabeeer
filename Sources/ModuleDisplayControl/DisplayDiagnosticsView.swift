@@ -50,8 +50,8 @@ public enum DisplayTroubleshootingAdvisor {
         return [
             DisplayTroubleshootingItem(
                 topic: .osdDDCCI,
-                title: "在显示器 OSD 中开启 DDC/CI",
-                detail: "出现 blocked 时，请先在显示器菜单里打开 DDC/CI（或 DDC/CI 支持），并关闭厂商的节能深度锁死选项。",
+                title: "在显示器 OSD 中开启 DDC/CI 并检查模式锁定",
+                detail: "出现 blocked 时请打开 OSD 中的 DDC/CI；若诊断显示 supported 但拖动亮度/对比度无变化，通常是显示器开启了 Eco 节能、DCR 动态对比度、低蓝光或 sRGB 模式导致硬件锁定，切换为「标准/用户」模式即可解锁。",
                 isHighlighted: hasBlocked
             ),
             DisplayTroubleshootingItem(
@@ -222,27 +222,19 @@ struct DisplayDiagnosticsView: View {
                     .controlSize(.small)
                     .disabled(state.isBuiltin)
 
-                    if !state.isBuiltin {
-                        if state.supportsPowerControl {
-                            Button("测试待机/断电") {
-                                controller.testPowerAction(for: state.descriptor.displayID)
-                            }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
-                        } else {
-                            Label(
-                                "电源/休眠控制不可用（0xD6 \(state.powerControlState.rawValue)）",
-                                systemImage: "exclamationmark.triangle"
-                            )
-                            .font(.caption)
-                            .foregroundStyle(.orange)
-                        }
+                    if !state.isBuiltin, !state.supportsPowerControl {
+                        Label(
+                            "电源/休眠控制不可用（0xD6 \(state.powerControlState.rawValue)）",
+                            systemImage: "exclamationmark.triangle"
+                        )
+                        .font(.caption)
+                        .foregroundStyle(.orange)
                     }
                     Spacer()
                 }
 
                 if !state.isBuiltin, state.supportsPowerControl {
-                    sleepPolicyControls
+                    sleepPolicyControls(for: state)
                 }
             }
         }
@@ -305,35 +297,76 @@ struct DisplayDiagnosticsView: View {
         }
     }
 
-    private var sleepPolicyControls: some View {
+    private func sleepPolicyControls(for state: DisplayControlState) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             Divider()
-            HStack(spacing: 12) {
-                Picker("休眠断电模式", selection: Binding(
-                    get: { configStore.config.displayControl.sleepPowerOffMode },
-                    set: { configStore.config.displayControl.sleepPowerOffMode = $0 }
-                )) {
-                    ForEach(DisplaySleepPowerMode.allCases, id: \.self) { mode in
-                        Text(mode.displayName).tag(mode)
-                    }
+            HStack(alignment: .center, spacing: 10) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("休眠自动断电（DDC 0xD6）")
+                        .font(.callout.weight(.medium))
+                    Text("默认关闭。仅建议在锁屏后显示器反复亮屏报「无输入源」时开启；部分显示器断电后无法通过键鼠唤醒，需按实体电源键。")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
-                .pickerStyle(.menu)
+                Spacer(minLength: 8)
+                Toggle(
+                    "启用休眠自动断电",
+                    isOn: Binding(
+                        get: { configStore.config.displayControl.sleepPowerOffEnabled },
+                        set: { newValue in
+                            configStore.config.displayControl.sleepPowerOffEnabled = newValue
+                            if !newValue {
+                                configStore.config.displayControl.sleepPollingEnabled = false
+                            }
+                        }
+                    )
+                )
+                .labelsHidden()
+                .toggleStyle(.switch)
                 .controlSize(.small)
-                .frame(maxWidth: 220)
-                Spacer()
             }
-            Toggle("息屏/休眠自动断电（0xD6）", isOn: Binding(
-                get: { configStore.config.displayControl.sleepPowerOffEnabled },
-                set: { configStore.config.displayControl.sleepPowerOffEnabled = $0 }
-            ))
-            .toggleStyle(.checkbox)
-            .controlSize(.small)
-            Toggle("息屏期轮询补发关屏指令", isOn: Binding(
-                get: { configStore.config.displayControl.sleepPollingEnabled },
-                set: { configStore.config.displayControl.sleepPollingEnabled = $0 }
-            ))
-            .toggleStyle(.checkbox)
-            .controlSize(.small)
+
+            if cfg.sleepPowerOffEnabled {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 10) {
+                        Picker("休眠断电模式", selection: Binding(
+                            get: { configStore.config.displayControl.sleepPowerOffMode },
+                            set: { configStore.config.displayControl.sleepPowerOffMode = $0 }
+                        )) {
+                            ForEach(DisplaySleepPowerMode.allCases, id: \.self) { mode in
+                                Text(mode.displayName).tag(mode)
+                            }
+                        }
+                        .pickerStyle(.menu)
+                        .controlSize(.small)
+                        .frame(maxWidth: 220)
+
+                        Button("测试待机/断电") {
+                            controller.testPowerAction(for: state.descriptor.displayID)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+
+                        Spacer()
+                    }
+                    Toggle("息屏期轮询补发关屏指令", isOn: Binding(
+                        get: { configStore.config.displayControl.sleepPollingEnabled },
+                        set: { configStore.config.displayControl.sleepPollingEnabled = $0 }
+                    ))
+                    .toggleStyle(.checkbox)
+                    .controlSize(.small)
+                    Text("提示：开启后请先点击「测试待机/断电」，确认显示器可自动恢复亮屏后再长期使用。")
+                        .font(.caption2)
+                        .foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(10)
+                .background(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(Color.secondary.opacity(0.06))
+                )
+            }
         }
     }
 

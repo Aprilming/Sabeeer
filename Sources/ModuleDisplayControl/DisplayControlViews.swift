@@ -95,7 +95,9 @@ struct DisplayAdjustmentCard: View {
                             )
                             if state.showsContrastSlider {
                                 DisplayTransportBadge(
-                                    title: "对比度",
+                                    title: state.contrastTransport == .software && !state.isBuiltin
+                                        ? "对比度·Gamma兜底"
+                                        : "对比度",
                                     transport: state.contrastTransport
                                 )
                             } else if !state.isBuiltin {

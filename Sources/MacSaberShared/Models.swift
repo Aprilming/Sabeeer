@@ -2396,9 +2396,9 @@ public struct DisplayControlConfig: Codable, Equatable {
         showInMenuBar: Bool = true,
         allowSoftwareFallback: Bool = true,
         profiles: [String: DisplayProfile] = [:],
-        sleepPowerOffEnabled: Bool = true,
+        sleepPowerOffEnabled: Bool = false,
         sleepPowerOffMode: DisplaySleepPowerMode = .standby,
-        sleepPollingEnabled: Bool = true
+        sleepPollingEnabled: Bool = false
     ) {
         self.enabled = enabled
         self.showInMenuBar = showInMenuBar
@@ -2420,9 +2420,9 @@ public struct DisplayControlConfig: Codable, Equatable {
         self.showInMenuBar = try c.decodeIfPresent(Bool.self, forKey: .showInMenuBar) ?? true
         self.allowSoftwareFallback = try c.decodeIfPresent(Bool.self, forKey: .allowSoftwareFallback) ?? true
         self.profiles = try c.decodeIfPresent([String: DisplayProfile].self, forKey: .profiles) ?? [:]
-        self.sleepPowerOffEnabled = try c.decodeIfPresent(Bool.self, forKey: .sleepPowerOffEnabled) ?? true
+        self.sleepPowerOffEnabled = try c.decodeIfPresent(Bool.self, forKey: .sleepPowerOffEnabled) ?? false
         self.sleepPowerOffMode = try c.decodeIfPresent(DisplaySleepPowerMode.self, forKey: .sleepPowerOffMode) ?? .standby
-        self.sleepPollingEnabled = try c.decodeIfPresent(Bool.self, forKey: .sleepPollingEnabled) ?? true
+        self.sleepPollingEnabled = try c.decodeIfPresent(Bool.self, forKey: .sleepPollingEnabled) ?? false
     }
 
     public func profile(for stableID: String) -> DisplayProfile {
