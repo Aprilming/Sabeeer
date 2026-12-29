@@ -478,9 +478,11 @@ public struct FanSettingsView: View {
         case .constantRPM:
             return "恒定 \(first.constantRPM) RPM"
         case .sensorBased:
-            let startStr = unit.format(first.startTempCelsius)
-            let maxStr = unit.format(first.maxTempCelsius)
-            return "温控 \(startStr)–\(maxStr)"
+            let bounds = FanCurveMath.summaryTempBounds(for: first.resolvedCurvePoints)
+            let startStr = unit.format(bounds.startTemp)
+            let maxStr = unit.format(bounds.maxTemp)
+            let styleTag = first.curveStyle == .smooth ? "曲线" : "折线"
+            return "\(styleTag) \(startStr)–\(maxStr)"
         }
     }
 

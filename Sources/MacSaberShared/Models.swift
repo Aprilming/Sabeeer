@@ -1674,6 +1674,9 @@ public struct FanRuleConfig: Codable, Equatable, Hashable {
     public var sensorID: String
     public var startTempCelsius: Double
     public var maxTempCelsius: Double
+    public var curvePoints: [FanCurvePoint]
+    public var curveStyle: FanCurveStyle
+    public var curveTempStep: FanCurveTempStep
 
     public static let defaultSensorID = "virtual:cpu_avg"
 
@@ -1683,19 +1686,35 @@ public struct FanRuleConfig: Codable, Equatable, Hashable {
         constantRPM: Int = 2000,
         sensorID: String = FanRuleConfig.defaultSensorID,
         startTempCelsius: Double = 50.0,
-        maxTempCelsius: Double = 80.0
+        maxTempCelsius: Double = 80.0,
+        curvePoints: [FanCurvePoint] = [],
+        curveStyle: FanCurveStyle = .smooth,
+        curveTempStep: FanCurveTempStep = .five
     ) {
         self.fanIndex = max(0, fanIndex)
         self.mode = mode
         self.constantRPM = max(0, constantRPM)
         self.sensorID = sensorID.isEmpty ? Self.defaultSensorID : sensorID
-        let clampedStart = min(max(startTempCelsius, 20.0), 95.0)
-        self.startTempCelsius = clampedStart
-        self.maxTempCelsius = min(max(maxTempCelsius, clampedStart + 5.0), 105.0)
+        let candidatePoints = FanCurveMath.normalize(curvePoints)
+        let normalizedPoints = candidatePoints.count >= 2 ? candidatePoints : []
+        self.curvePoints = normalizedPoints
+        self.curveStyle = curveStyle
+        self.curveTempStep = curveTempStep
+        if !normalizedPoints.isEmpty {
+            let bounds = FanCurveMath.summaryTempBounds(for: normalizedPoints)
+            let clampedStart = min(max(bounds.startTemp, 20.0), 95.0)
+            self.startTempCelsius = clampedStart
+            self.maxTempCelsius = min(max(bounds.maxTemp, clampedStart + 5.0), 105.0)
+        } else {
+            let clampedStart = min(max(startTempCelsius, 20.0), 95.0)
+            self.startTempCelsius = clampedStart
+            self.maxTempCelsius = min(max(maxTempCelsius, clampedStart + 5.0), 105.0)
+        }
     }
 
     enum CodingKeys: String, CodingKey {
         case fanIndex, mode, constantRPM, sensorID, startTempCelsius, maxTempCelsius
+        case curvePoints, curveStyle, curveTempStep
     }
 
     public init(from decoder: Decoder) throws {
@@ -1705,11 +1724,37 @@ public struct FanRuleConfig: Codable, Equatable, Hashable {
         self.constantRPM = max(0, try c.decodeIfPresent(Int.self, forKey: .constantRPM) ?? 2000)
         let rawSensor = try c.decodeIfPresent(String.self, forKey: .sensorID) ?? Self.defaultSensorID
         self.sensorID = rawSensor.isEmpty ? Self.defaultSensorID : rawSensor
-        let rawStart = try c.decodeIfPresent(Double.self, forKey: .startTempCelsius) ?? 50.0
-        let clampedStart = min(max(rawStart, 20.0), 95.0)
-        self.startTempCelsius = clampedStart
-        let rawMax = try c.decodeIfPresent(Double.self, forKey: .maxTempCelsius) ?? 80.0
-        self.maxTempCelsius = min(max(rawMax, clampedStart + 5.0), 105.0)
+        let decodedPoints = try c.decodeIfPresent([FanCurvePoint].self, forKey: .curvePoints) ?? []
+        let candidatePoints = FanCurveMath.normalize(decodedPoints)
+        let normalizedPoints = candidatePoints.count >= 2 ? candidatePoints : []
+        self.curvePoints = normalizedPoints
+        self.curveStyle = try c.decodeIfPresent(FanCurveStyle.self, forKey: .curveStyle) ?? .smooth
+        self.curveTempStep = try c.decodeIfPresent(FanCurveTempStep.self, forKey: .curveTempStep) ?? .five
+        if !normalizedPoints.isEmpty {
+            let bounds = FanCurveMath.summaryTempBounds(for: normalizedPoints)
+            let clampedStart = min(max(bounds.startTemp, 20.0), 95.0)
+            self.startTempCelsius = clampedStart
+            self.maxTempCelsius = min(max(bounds.maxTemp, clampedStart + 5.0), 105.0)
+        } else {
+            let rawStart = try c.decodeIfPresent(Double.self, forKey: .startTempCelsius) ?? 50.0
+            let clampedStart = min(max(rawStart, 20.0), 95.0)
+            self.startTempCelsius = clampedStart
+            let rawMax = try c.decodeIfPresent(Double.self, forKey: .maxTempCelsius) ?? 80.0
+            self.maxTempCelsius = min(max(rawMax, clampedStart + 5.0), 105.0)
+        }
+    }
+
+    /// Always returns a valid, sorted, monotonic set of control points for curve rendering and RPM evaluation.
+    public var resolvedCurvePoints: [FanCurvePoint] {
+        let normalized = FanCurveMath.normalize(curvePoints)
+        if normalized.count >= 2 {
+            return normalized
+        }
+        return FanCurveMath.derivePoints(
+            startTempCelsius: startTempCelsius,
+            maxTempCelsius: maxTempCelsius,
+            step: curveTempStep
+        )
     }
 }
 
@@ -1739,16 +1784,18 @@ public struct FanPreset: Codable, Identifiable, Equatable, Hashable {
                         mode: .sensorBased,
                         constantRPM: 2000,
                         sensorID: FanRuleConfig.defaultSensorID,
-                        startTempCelsius: 50,
-                        maxTempCelsius: 80
+                        curvePoints: FanCurveTemplate.balanced.anchorPoints,
+                        curveStyle: .smooth,
+                        curveTempStep: .ten
                     ),
                     FanRuleConfig(
                         fanIndex: 1,
                         mode: .sensorBased,
                         constantRPM: 2000,
                         sensorID: FanRuleConfig.defaultSensorID,
-                        startTempCelsius: 50,
-                        maxTempCelsius: 80
+                        curvePoints: FanCurveTemplate.balanced.anchorPoints,
+                        curveStyle: .smooth,
+                        curveTempStep: .ten
                     ),
                 ]
             ),
@@ -1761,16 +1808,18 @@ public struct FanPreset: Codable, Identifiable, Equatable, Hashable {
                         mode: .sensorBased,
                         constantRPM: 1500,
                         sensorID: FanRuleConfig.defaultSensorID,
-                        startTempCelsius: 60,
-                        maxTempCelsius: 88
+                        curvePoints: FanCurveTemplate.quiet.anchorPoints,
+                        curveStyle: .smooth,
+                        curveTempStep: .five
                     ),
                     FanRuleConfig(
                         fanIndex: 1,
                         mode: .sensorBased,
                         constantRPM: 1500,
                         sensorID: FanRuleConfig.defaultSensorID,
-                        startTempCelsius: 60,
-                        maxTempCelsius: 88
+                        curvePoints: FanCurveTemplate.quiet.anchorPoints,
+                        curveStyle: .smooth,
+                        curveTempStep: .five
                     ),
                 ]
             ),
@@ -1783,16 +1832,18 @@ public struct FanPreset: Codable, Identifiable, Equatable, Hashable {
                         mode: .sensorBased,
                         constantRPM: 3000,
                         sensorID: FanRuleConfig.defaultSensorID,
-                        startTempCelsius: 42,
-                        maxTempCelsius: 70
+                        curvePoints: FanCurveTemplate.performance.anchorPoints,
+                        curveStyle: .smooth,
+                        curveTempStep: .five
                     ),
                     FanRuleConfig(
                         fanIndex: 1,
                         mode: .sensorBased,
                         constantRPM: 3000,
                         sensorID: FanRuleConfig.defaultSensorID,
-                        startTempCelsius: 42,
-                        maxTempCelsius: 70
+                        curvePoints: FanCurveTemplate.performance.anchorPoints,
+                        curveStyle: .smooth,
+                        curveTempStep: .five
                     ),
                 ]
             ),

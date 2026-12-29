@@ -421,8 +421,7 @@ public final class FanControlController: ObservableObject {
             }
             let rpm = Self.interpolateRPM(
                 temperatureCelsius: sensor.celsius,
-                startTemp: rule.startTempCelsius,
-                maxTemp: rule.maxTempCelsius,
+                rule: rule,
                 minRPM: fan.minRPM,
                 maxRPM: fan.maxRPM
             )
@@ -433,19 +432,50 @@ public final class FanControlController: ObservableObject {
 
     public nonisolated static func interpolateRPM(
         temperatureCelsius temp: Double,
+        rule: FanRuleConfig,
+        minRPM: Double,
+        maxRPM: Double
+    ) -> Double {
+        FanCurveMath.evaluateRPM(
+            temperatureCelsius: temp,
+            points: rule.resolvedCurvePoints,
+            style: rule.curveStyle,
+            minRPM: minRPM,
+            maxRPM: maxRPM
+        )
+    }
+
+    public nonisolated static func interpolateRPM(
+        temperatureCelsius temp: Double,
+        points: [FanCurvePoint],
+        style: FanCurveStyle = .smooth,
+        minRPM: Double,
+        maxRPM: Double
+    ) -> Double {
+        FanCurveMath.evaluateRPM(
+            temperatureCelsius: temp,
+            points: points,
+            style: style,
+            minRPM: minRPM,
+            maxRPM: maxRPM
+        )
+    }
+
+    public nonisolated static func interpolateRPM(
+        temperatureCelsius temp: Double,
         startTemp: Double,
         maxTemp: Double,
         minRPM: Double,
         maxRPM: Double
     ) -> Double {
-        if temp <= startTemp { return minRPM }
-        if temp >= maxTemp { return maxRPM }
-        let span = max(maxTemp - startTemp, 1.0)
-        let ratio = min(max((temp - startTemp) / span, 0.0), 1.0)
-        let raw = minRPM + ratio * max(maxRPM - minRPM, 0.0)
-        // Quantize to clean 25 RPM steps
-        let stepped = (raw / 25.0).rounded() * 25.0
-        return min(max(stepped, minRPM), maxRPM)
+        let derived = FanCurveMath.derivePoints(startTempCelsius: startTemp, maxTempCelsius: maxTemp)
+        return FanCurveMath.evaluateRPM(
+            temperatureCelsius: temp,
+            points: derived,
+            style: .smooth,
+            minRPM: minRPM,
+            maxRPM: maxRPM
+        )
     }
 
     // MARK: - User Actions & Preset Management
@@ -691,9 +721,11 @@ public final class FanControlController: ObservableObject {
             return "恒定 \(clamped) RPM"
         case .sensorBased:
             let sensorName = snapshot.sensor(for: rule.sensorID)?.name ?? "CPU 平均温度"
-            let startStr = cfg.temperatureUnit.format(rule.startTempCelsius)
-            let maxStr = cfg.temperatureUnit.format(rule.maxTempCelsius)
-            return "基于 \(sensorName)（\(startStr)–\(maxStr)）"
+            let bounds = FanCurveMath.summaryTempBounds(for: rule.resolvedCurvePoints)
+            let startStr = cfg.temperatureUnit.format(bounds.startTemp)
+            let maxStr = cfg.temperatureUnit.format(bounds.maxTemp)
+            let styleTag = rule.curveStyle == .smooth ? "曲线" : "折线"
+            return "基于 \(sensorName)（\(styleTag) \(startStr)–\(maxStr) · \(rule.resolvedCurvePoints.count)点）"
         }
     }
 

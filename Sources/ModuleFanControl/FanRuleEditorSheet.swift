@@ -14,8 +14,11 @@ public struct FanRuleEditorSheet: View {
     @State private var mode: FanControlMode
     @State private var constantRPM: Double
     @State private var selectedSensorID: String
-    @State private var startTempC: Double
-    @State private var maxTempC: Double
+    @State private var curvePoints: [FanCurvePoint]
+    @State private var curveStyle: FanCurveStyle
+    @State private var curveTempStep: FanCurveTempStep
+    @State private var selectedPointIndex: Int?
+    @State private var sliderBasePoints: [FanCurvePoint]? = nil
     @State private var sensorSearchText: String = ""
     @State private var showAllSensors: Bool = false
 
@@ -31,11 +34,14 @@ public struct FanRuleEditorSheet: View {
         self.onApply = onApply
 
         let clampedConst = min(max(Double(initialRule.constantRPM), fan.minRPM), fan.maxRPM)
+        let resolvedPoints = initialRule.resolvedCurvePoints
         _mode = State(initialValue: initialRule.mode)
         _constantRPM = State(initialValue: clampedConst)
         _selectedSensorID = State(initialValue: initialRule.sensorID)
-        _startTempC = State(initialValue: min(max(initialRule.startTempCelsius, 25), 90))
-        _maxTempC = State(initialValue: min(max(initialRule.maxTempCelsius, max(initialRule.startTempCelsius + 5, 45)), 100))
+        _curvePoints = State(initialValue: resolvedPoints)
+        _curveStyle = State(initialValue: initialRule.curveStyle)
+        _curveTempStep = State(initialValue: initialRule.curveTempStep)
+        _selectedPointIndex = State(initialValue: resolvedPoints.isEmpty ? nil : min(1, resolvedPoints.count - 1))
     }
 
     private var unit: FanTemperatureUnit {
@@ -63,13 +69,32 @@ public struct FanRuleEditorSheet: View {
 
     private var previewComputedRPM: Double {
         guard let sensor = selectedSensor else { return liveFan.minRPM }
-        return FanControlController.interpolateRPM(
+        return FanCurveMath.evaluateRPM(
             temperatureCelsius: sensor.celsius,
-            startTemp: startTempC,
-            maxTemp: maxTempC,
+            points: curvePoints,
+            style: curveStyle,
             minRPM: liveFan.minRPM,
             maxRPM: liveFan.maxRPM
         )
+    }
+
+    private var previewComputedPercent: Int {
+        guard let sensor = selectedSensor else { return 0 }
+        let ratio = FanCurveMath.evaluateSpeedRatio(
+            at: sensor.celsius,
+            points: curvePoints,
+            style: curveStyle
+        )
+        return Int((ratio * 100.0).rounded())
+    }
+
+    private func rpmForRatio(_ ratio: Double) -> Int {
+        let clamped = min(max(ratio, 0.0), 1.0)
+        if clamped <= 0.0001 { return liveFan.roundedMinRPM }
+        if clamped >= 0.9999 { return liveFan.roundedMaxRPM }
+        let raw = liveFan.minRPM + clamped * max(liveFan.maxRPM - liveFan.minRPM, 0.0)
+        let stepped = (raw / 25.0).rounded() * 25.0
+        return Int(min(max(stepped, liveFan.minRPM), liveFan.maxRPM).rounded())
     }
 
     public var body: some View {
@@ -101,7 +126,7 @@ public struct FanRuleEditorSheet: View {
             Divider()
 
             ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
+                VStack(alignment: .leading, spacing: 14) {
                     if !controller.canWriteFanControl {
                         HStack(spacing: 8) {
                             Image(systemName: "exclamationmark.triangle.fill")
@@ -164,13 +189,19 @@ public struct FanRuleEditorSheet: View {
                 .keyboardShortcut(.cancelAction)
 
                 Button("应用") {
+                    let normalized = FanCurveMath.normalize(curvePoints)
+                    let finalPoints = normalized.count >= 2 ? normalized : FanCurveTemplate.balanced.points(for: curveTempStep)
+                    let bounds = FanCurveMath.summaryTempBounds(for: finalPoints)
                     let rule = FanRuleConfig(
                         fanIndex: fan.index,
                         mode: mode,
                         constantRPM: Int(constantRPM.rounded()),
                         sensorID: selectedSensorID,
-                        startTempCelsius: startTempC,
-                        maxTempCelsius: max(maxTempC, startTempC + 5.0)
+                        startTempCelsius: bounds.startTemp,
+                        maxTempCelsius: bounds.maxTemp,
+                        curvePoints: finalPoints,
+                        curveStyle: curveStyle,
+                        curveTempStep: curveTempStep
                     )
                     onApply(rule)
                     dismiss()
@@ -182,7 +213,7 @@ public struct FanRuleEditorSheet: View {
             .padding(.horizontal, 20)
             .padding(.vertical, 12)
         }
-        .frame(width: 540, height: 570)
+        .frame(width: 600, height: 680)
     }
 
     // MARK: - Mode Panes
@@ -281,92 +312,11 @@ public struct FanRuleEditorSheet: View {
 
     private var sensorBasedPane: some View {
         VStack(alignment: .leading, spacing: 14) {
-            // Live curve preview chart
+            // Interactive curve card
             curveChartCard
 
-            // Temperature thresholds
-            VStack(alignment: .leading, spacing: 12) {
-                HStack {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("起始提速温度")
-                            .font(.callout.weight(.medium))
-                        Text("低于此温度时维持最低转速 (\(liveFan.roundedMinRPM) RPM)")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                    Text(unit.format(startTempC))
-                        .font(.callout.bold().monospacedDigit())
-                        .frame(width: 52, alignment: .trailing)
-                    Stepper("", value: Binding(
-                        get: { startTempC },
-                        set: { newVal in
-                            startTempC = min(max(newVal, 25), 90)
-                            if maxTempC < startTempC + 5 {
-                                maxTempC = min(startTempC + 5, 100)
-                            }
-                        }
-                    ), in: 25...90, step: 1)
-                    .labelsHidden()
-                }
-
-                Slider(
-                    value: Binding(
-                        get: { startTempC },
-                        set: { newVal in
-                            startTempC = min(max(newVal, 25), 90)
-                            if maxTempC < startTempC + 5 {
-                                maxTempC = min(startTempC + 5, 100)
-                            }
-                        }
-                    ),
-                    in: 25...90,
-                    step: 1
-                )
-
-                Divider()
-
-                HStack {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("达到满速温度")
-                            .font(.callout.weight(.medium))
-                        Text("达到或超过此温度时全速运转 (\(liveFan.roundedMaxRPM) RPM)")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                    Text(unit.format(maxTempC))
-                        .font(.callout.bold().monospacedDigit())
-                        .frame(width: 52, alignment: .trailing)
-                    Stepper("", value: Binding(
-                        get: { maxTempC },
-                        set: { newVal in
-                            maxTempC = min(max(newVal, startTempC + 5), 100)
-                        }
-                    ), in: (startTempC + 5)...100, step: 1)
-                    .labelsHidden()
-                }
-
-                Slider(
-                    value: Binding(
-                        get: { maxTempC },
-                        set: { newVal in
-                            maxTempC = min(max(newVal, startTempC + 5), 100)
-                        }
-                    ),
-                    in: (startTempC + 5)...100,
-                    step: 1
-                )
-            }
-            .padding(12)
-            .background(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .fill(Color(nsColor: .controlBackgroundColor))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .stroke(Color.secondary.opacity(0.15), lineWidth: 1)
-                    )
-            )
+            // Selected node fine-tuning & quick node strip
+            curveNodesInspectorCard
 
             // Sensor selection list
             VStack(alignment: .leading, spacing: 8) {
@@ -422,7 +372,7 @@ public struct FanRuleEditorSheet: View {
                     }
                     .padding(4)
                 }
-                .frame(height: 155)
+                .frame(height: 148)
                 .background(
                     RoundedRectangle(cornerRadius: 8, style: .continuous)
                         .fill(Color(nsColor: .textBackgroundColor))
@@ -436,115 +386,277 @@ public struct FanRuleEditorSheet: View {
     }
 
     private var curveChartCard: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Text("实时温控曲线预览")
-                    .font(.caption.weight(.semibold))
+        VStack(alignment: .leading, spacing: 10) {
+            // Top title + live sensor readout
+            HStack(spacing: 8) {
+                Text("交互式温控曲线")
+                    .font(.subheadline.weight(.semibold))
+                Text("\(curvePoints.count) 个节点")
+                    .font(.caption2.monospacedDigit())
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(Capsule().fill(Color.secondary.opacity(0.12)))
                     .foregroundStyle(.secondary)
                 Spacer()
                 if let sensor = selectedSensor {
-                    Text("\(sensor.name) \(unit.format(sensor.celsius, decimals: 1)) → \(Int(previewComputedRPM.rounded())) RPM")
+                    Text("\(sensor.name) \(unit.format(sensor.celsius, decimals: 1)) → \(Int(previewComputedRPM.rounded())) RPM (\(previewComputedPercent)%)")
                         .font(.caption.bold().monospacedDigit())
                         .foregroundStyle(Color.accentColor)
+                        .lineLimit(1)
                 }
             }
 
-            Canvas { ctx, size in
-                let padL: CGFloat = 40
-                let padR: CGFloat = 14
-                let padT: CGFloat = 12
-                let padB: CGFloat = 22
-                let plotW = max(size.width - padL - padR, 10)
-                let plotH = max(size.height - padT - padB, 10)
-
-                let minTempAxis: Double = 20.0
-                let maxTempAxis: Double = 105.0
-                let minRPMAxis: Double = liveFan.minRPM
-                let maxRPMAxis: Double = max(liveFan.maxRPM, liveFan.minRPM + 500)
-
-                func pt(temp: Double, rpm: Double) -> CGPoint {
-                    let tx = min(max((temp - minTempAxis) / (maxTempAxis - minTempAxis), 0), 1)
-                    let ty = min(max((rpm - minRPMAxis) / (maxRPMAxis - minRPMAxis), 0), 1)
-                    return CGPoint(
-                        x: padL + CGFloat(tx) * plotW,
-                        y: padT + (1.0 - CGFloat(ty)) * plotH
-                    )
+            // Toolbar: 5°C / 10°C step, smooth / linear style, grid distribution & templates
+            HStack(spacing: 8) {
+                HStack(spacing: 4) {
+                    Text("步进")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Picker("", selection: $curveTempStep) {
+                        ForEach(FanCurveTempStep.allCases, id: \.self) { step in
+                            Text(step.displayName).tag(step)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .controlSize(.small)
+                    .frame(width: 96)
                 }
 
-                // Grid lines
-                var grid = Path()
-                for frac in [0.0, 0.5, 1.0] {
-                    let y = padT + CGFloat(frac) * plotH
-                    grid.move(to: CGPoint(x: padL, y: y))
-                    grid.addLine(to: CGPoint(x: padL + plotW, y: y))
+                HStack(spacing: 4) {
+                    Text("形态")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Picker("", selection: $curveStyle) {
+                        ForEach(FanCurveStyle.allCases, id: \.self) { style in
+                            Text(style.displayName).tag(style)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .controlSize(.small)
+                    .frame(width: 152)
                 }
-                ctx.stroke(grid, with: .color(.secondary.opacity(0.18)), style: StrokeStyle(lineWidth: 1, dash: [3, 3]))
 
-                // Curve points
-                let p0 = pt(temp: minTempAxis, rpm: minRPMAxis)
-                let p1 = pt(temp: startTempC, rpm: minRPMAxis)
-                let p2 = pt(temp: maxTempC, rpm: maxRPMAxis)
-                let p3 = pt(temp: maxTempAxis, rpm: maxRPMAxis)
+                Spacer(minLength: 4)
 
-                // Shaded area under curve
-                var area = Path()
-                area.move(to: CGPoint(x: p0.x, y: padT + plotH))
-                area.addLine(to: p0)
-                area.addLine(to: p1)
-                area.addLine(to: p2)
-                area.addLine(to: p3)
-                area.addLine(to: CGPoint(x: p3.x, y: padT + plotH))
-                area.closeSubpath()
-                ctx.fill(
-                    area,
-                    with: .linearGradient(
-                        Gradient(colors: [Color.accentColor.opacity(0.28), Color.accentColor.opacity(0.03)]),
-                        startPoint: CGPoint(x: 0, y: padT),
-                        endPoint: CGPoint(x: 0, y: padT + plotH)
+                Button {
+                    sliderBasePoints = nil
+                    let resampled = FanCurveMath.resampleOnGrid(
+                        points: curvePoints,
+                        style: curveStyle,
+                        step: curveTempStep
                     )
+                    curvePoints = resampled
+                    selectedPointIndex = min(selectedPointIndex ?? 0, max(resampled.count - 1, 0))
+                } label: {
+                    Label("每 \(curveTempStep.displayName) 布点", systemImage: "point.3.connected.trianglepath.dotted")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .help("沿当前曲线在 30°C–100°C 每隔 \(curveTempStep.displayName) 生成可拖动控制点")
+
+                Menu {
+                    ForEach(FanCurveTemplate.allCases) { tpl in
+                        Button {
+                            sliderBasePoints = nil
+                            let next = tpl.points(for: curveTempStep)
+                            curvePoints = next
+                            curveStyle = .smooth
+                            selectedPointIndex = min(1, next.count - 1)
+                        } label: {
+                            Label(tpl.displayName, systemImage: tpl.symbolName)
+                        }
+                    }
+                } label: {
+                    Label("模板", systemImage: "wand.and.stars")
+                }
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+                .controlSize(.small)
+            }
+
+            // Interactive 2D curve canvas
+            FanCurveChartView(
+                points: $curvePoints,
+                selectedIndex: $selectedPointIndex,
+                curveStyle: curveStyle,
+                tempStep: curveTempStep,
+                minRPM: liveFan.minRPM,
+                maxRPM: liveFan.maxRPM,
+                unit: unit,
+                liveSensorTempCelsius: selectedSensor?.celsius
+            )
+
+            HStack(spacing: 6) {
+                Image(systemName: "hand.draw")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                Text("直接拖动圆点按 \(curveTempStep.displayName) 吸附调节温度与转速；点击空白区域添加节点；双击节点删除。")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .padding(12)
+        .background(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(Color(nsColor: .controlBackgroundColor))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .stroke(Color.secondary.opacity(0.15), lineWidth: 1)
                 )
+        )
+    }
 
-                // Curve stroke
-                var curve = Path()
-                curve.move(to: p0)
-                curve.addLine(to: p1)
-                curve.addLine(to: p2)
-                curve.addLine(to: p3)
-                ctx.stroke(curve, with: .color(.accentColor), style: StrokeStyle(lineWidth: 2.2, lineCap: .round, lineJoin: .round))
+    private var curveNodesInspectorCard: some View {
+        let activeIdx: Int? = {
+            if let idx = selectedPointIndex, curvePoints.indices.contains(idx) {
+                return idx
+            }
+            return curvePoints.isEmpty ? nil : 0
+        }()
 
-                // Start & Max anchor dots
-                for anchor in [p1, p2] {
-                    let dotRect = CGRect(x: anchor.x - 3.5, y: anchor.y - 3.5, width: 7, height: 7)
-                    ctx.fill(Path(ellipseIn: dotRect), with: .color(.accentColor))
-                }
-
-                // Live temperature marker
-                if let sensor = selectedSensor {
-                    let livePt = pt(temp: sensor.celsius, rpm: previewComputedRPM)
-                    var vline = Path()
-                    vline.move(to: CGPoint(x: livePt.x, y: padT))
-                    vline.addLine(to: CGPoint(x: livePt.x, y: padT + plotH))
-                    ctx.stroke(vline, with: .color(.orange.opacity(0.6)), style: StrokeStyle(lineWidth: 1, dash: [2, 2]))
-
-                    let halo = CGRect(x: livePt.x - 7, y: livePt.y - 7, width: 14, height: 14)
-                    ctx.fill(Path(ellipseIn: halo), with: .color(.orange.opacity(0.25)))
-                    let dot = CGRect(x: livePt.x - 4, y: livePt.y - 4, width: 8, height: 8)
-                    ctx.fill(Path(ellipseIn: dot), with: .color(.orange))
-                }
-
-                // Axis labels
-                let maxLabel = Text("\(liveFan.roundedMaxRPM)").font(.system(size: 9).monospacedDigit()).foregroundColor(.secondary)
-                let minLabel = Text("\(liveFan.roundedMinRPM)").font(.system(size: 9).monospacedDigit()).foregroundColor(.secondary)
-                ctx.draw(maxLabel, at: CGPoint(x: padL - 4, y: padT + 2), anchor: .trailing)
-                ctx.draw(minLabel, at: CGPoint(x: padL - 4, y: padT + plotH - 2), anchor: .trailing)
-
-                for t in [30.0, 50.0, 70.0, 90.0] {
-                    let xp = pt(temp: t, rpm: minRPMAxis).x
-                    let lbl = Text(unit.format(t)).font(.system(size: 9).monospacedDigit()).foregroundColor(.secondary)
-                    ctx.draw(lbl, at: CGPoint(x: xp, y: padT + plotH + 11), anchor: .center)
+        return VStack(alignment: .leading, spacing: 10) {
+            // Clickable chips for all nodes
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    ForEach(Array(curvePoints.enumerated()), id: \.offset) { idx, pt in
+                        let isSelected = idx == activeIdx
+                        let pct = Int((pt.speedRatio * 100.0).rounded())
+                        Button {
+                            sliderBasePoints = nil
+                            selectedPointIndex = idx
+                        } label: {
+                            HStack(spacing: 4) {
+                                Circle()
+                                    .fill(FanColorPalette.speedColor(ratio: pt.speedRatio))
+                                    .frame(width: 6, height: 6)
+                                Text("\(unit.format(pt.temperatureCelsius))")
+                                    .font(.caption.weight(.semibold).monospacedDigit())
+                                Text("\(pct)%")
+                                    .font(.caption2.monospacedDigit())
+                                    .foregroundStyle(isSelected ? Color.white.opacity(0.88) : .secondary)
+                            }
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(
+                                Capsule()
+                                    .fill(isSelected ? Color.accentColor : Color.secondary.opacity(0.11))
+                            )
+                            .foregroundStyle(isSelected ? .white : .primary)
+                        }
+                        .buttonStyle(.plain)
+                    }
                 }
             }
-            .frame(height: 112)
+
+            if let idx = activeIdx, curvePoints.indices.contains(idx) {
+                let pt = curvePoints[idx]
+                let stepVal = curveTempStep.celsiusValue
+                let lowerBound = idx > 0
+                    ? curvePoints[idx - 1].temperatureCelsius + FanCurveMath.minimumPointSpacingCelsius
+                    : FanCurveMath.minTemperatureCelsius
+                let upperBound = idx < curvePoints.count - 1
+                    ? curvePoints[idx + 1].temperatureCelsius - FanCurveMath.minimumPointSpacingCelsius
+                    : FanCurveMath.maxTemperatureCelsius
+                let prevCandidate = floor((pt.temperatureCelsius - 0.01) / stepVal) * stepVal
+                let nextCandidate = ceil((pt.temperatureCelsius + 0.01) / stepVal) * stepVal
+                let canDecreaseTemp = prevCandidate >= lowerBound - 0.01
+                let canIncreaseTemp = nextCandidate <= upperBound + 0.01
+
+                Divider()
+
+                HStack(spacing: 12) {
+                    // Temperature stepper by active 5°C / 10°C step
+                    HStack(spacing: 6) {
+                        Text("节点温度")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Button {
+                            guard canDecreaseTemp else { return }
+                            sliderBasePoints = nil
+                            curvePoints = FanCurveMath.updateTemperature(
+                                in: curvePoints,
+                                index: idx,
+                                targetTempCelsius: prevCandidate,
+                                step: curveTempStep
+                            )
+                        } label: {
+                            Image(systemName: "minus")
+                                .font(.system(size: 10, weight: .bold))
+                                .frame(width: 20, height: 20)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                        .disabled(!canDecreaseTemp)
+
+                        Text(unit.format(pt.temperatureCelsius))
+                            .font(.callout.bold().monospacedDigit())
+                            .frame(minWidth: 46)
+
+                        Button {
+                            guard canIncreaseTemp else { return }
+                            sliderBasePoints = nil
+                            curvePoints = FanCurveMath.updateTemperature(
+                                in: curvePoints,
+                                index: idx,
+                                targetTempCelsius: nextCandidate,
+                                step: curveTempStep
+                            )
+                        } label: {
+                            Image(systemName: "plus")
+                                .font(.system(size: 10, weight: .bold))
+                                .frame(width: 20, height: 20)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                        .disabled(!canIncreaseTemp)
+                    }
+
+                    // Speed fine slider
+                    HStack(spacing: 6) {
+                        Text("转速")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Slider(
+                            value: Binding(
+                                get: { pt.speedRatio },
+                                set: { newRatio in
+                                    let base = (sliderBasePoints?.count == curvePoints.count) ? sliderBasePoints! : curvePoints
+                                    curvePoints = FanCurveMath.updateSpeedRatio(
+                                        in: base,
+                                        index: idx,
+                                        targetSpeedRatio: newRatio
+                                    )
+                                }
+                            ),
+                            in: 0.0...1.0,
+                            onEditingChanged: { editing in
+                                sliderBasePoints = editing ? curvePoints : nil
+                            }
+                        )
+                        .frame(minWidth: 110)
+
+                        Text("\(rpmForRatio(pt.speedRatio)) RPM")
+                            .font(.caption.bold().monospacedDigit())
+                            .frame(width: 68, alignment: .trailing)
+                    }
+
+                    Button(role: .destructive) {
+                        guard curvePoints.count > 2 else { return }
+                        sliderBasePoints = nil
+                        curvePoints.remove(at: idx)
+                        selectedPointIndex = min(idx, curvePoints.count - 1)
+                    } label: {
+                        Image(systemName: "trash")
+                            .font(.caption)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(curvePoints.count <= 2)
+                    .help(curvePoints.count <= 2 ? "至少保留 2 个曲线节点" : "删除此节点")
+                }
+            }
         }
         .padding(12)
         .background(
