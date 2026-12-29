@@ -111,9 +111,11 @@ public final class UpdateService: ObservableObject {
     // MARK: - GitHub Release
 
     private func fetchLatestRelease() async throws -> SabeeerReleaseInfo {
-        try await withGitHubFallback(from: MacSaberConstants.githubLatestReleaseAPI) { url in
-            try await fetchLatestRelease(from: url)
-        }
+        let requestURL = try Self.resolveRequestURL(
+            for: MacSaberConstants.githubLatestReleaseAPI,
+            config: ConfigStore.shared.config.update
+        )
+        return try await fetchLatestRelease(from: requestURL)
     }
 
     private func fetchLatestRelease(from url: URL) async throws -> SabeeerReleaseInfo {
@@ -189,15 +191,11 @@ public final class UpdateService: ObservableObject {
         to destination: URL,
         progress: @escaping @MainActor (Double) -> Void
     ) async throws {
-        guard GitHubProxy.isGitHubURL(url) else {
-            throw UpdateError("安装包下载地址不是有效的 GitHub HTTPS 链接")
-        }
-        try await withGitHubFallback(
-            from: url,
-            onFallback: { progress(0) }
-        ) { targetURL in
-            try await performDownload(from: targetURL, to: destination, progress: progress)
-        }
+        let targetURL = try Self.resolveRequestURL(
+            for: url,
+            config: ConfigStore.shared.config.update
+        )
+        try await performDownload(from: targetURL, to: destination, progress: progress)
     }
 
     private func performDownload(
@@ -228,39 +226,48 @@ public final class UpdateService: ObservableObject {
         try Task.checkCancellation()
     }
 
-    // MARK: - GitHub Direct + HubProxy Fallback
+    // MARK: - Update Channel Resolution
 
-    /// 先请求原始 GitHub URL；失败（非用户取消）时仅回退到 HubProxy 一次，仍失败则抛出原始错误。
-    private func withGitHubFallback<T>(
-        from url: URL,
-        onFallback: () -> Void = {},
-        operation: (URL) async throws -> T
-    ) async throws -> T {
-        do {
-            return try await operation(url)
-        } catch {
-            guard !Self.isCancellation(error),
-                  let fallbackURL = GitHubProxy.acceleratedURL(for: url) else {
-                throw error
-            }
-            onFallback()
-            do {
-                return try await operation(fallbackURL)
-            } catch let fallbackError {
-                if Self.isCancellation(fallbackError) {
-                    throw fallbackError
-                }
-                throw error
-            }
+    /// 根据用户选择的更新方式解析实际请求 URL（直连、内置加速代理或自定义加速代理）。
+    public nonisolated static func resolveRequestURL(
+        for githubURL: URL,
+        config: UpdateConfig
+    ) throws -> URL {
+        guard GitHubProxy.isGitHubURL(githubURL) else {
+            throw UpdateError("下载地址不是有效的 GitHub HTTPS 链接")
         }
-    }
-
-    private static func isCancellation(_ error: Error) -> Bool {
-        if Task.isCancelled || error is CancellationError {
-            return true
+        switch config.mode {
+        case .direct:
+            return githubURL
+        case .builtIn91Kfc:
+            guard let accelerated = GitHubProxy.acceleratedURL(
+                for: githubURL,
+                proxyOrigin: GitHubProxy.acceleratorOrigin
+            ) else {
+                throw UpdateError("无法生成加速代理地址（github.91kfc.vip）")
+            }
+            return accelerated
+        case .builtInGhProxy:
+            guard let accelerated = GitHubProxy.acceleratedURL(
+                for: githubURL,
+                proxyOrigin: GitHubProxy.ghProxyOrigin
+            ) else {
+                throw UpdateError("无法生成加速代理地址（gh-proxy.com）")
+            }
+            return accelerated
+        case .custom:
+            let trimmed = config.customProxyURL.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else {
+                throw UpdateError("请先填写自定义加速代理地址（例如 https://gh-proxy.com/）")
+            }
+            guard let accelerated = GitHubProxy.acceleratedURL(
+                for: githubURL,
+                proxyOrigin: trimmed
+            ) else {
+                throw UpdateError("自定义加速代理地址无效，请填写合法的 http(s) 代理前缀（例如 https://gh-proxy.com/）")
+            }
+            return accelerated
         }
-        let nsError = error as NSError
-        return nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorCancelled
     }
 
     // MARK: - Install

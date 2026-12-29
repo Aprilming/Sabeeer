@@ -2489,11 +2489,57 @@ public struct DisplayControlConfig: Codable, Equatable {
     }
 }
 
+public enum UpdateChannelMode: String, Codable, Equatable, Hashable, CaseIterable, Identifiable {
+    case direct
+    case builtIn91Kfc
+    case builtInGhProxy
+    case custom
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .direct:
+            return "GitHub 直连"
+        case .builtIn91Kfc:
+            return "加速代理（github.91kfc.vip）"
+        case .builtInGhProxy:
+            return "加速代理（gh-proxy.com）"
+        case .custom:
+            return "自定义加速代理"
+        }
+    }
+}
+
+public struct UpdateConfig: Codable, Equatable {
+    public var mode: UpdateChannelMode
+    public var customProxyURL: String
+
+    public init(
+        mode: UpdateChannelMode = .builtIn91Kfc,
+        customProxyURL: String = ""
+    ) {
+        self.mode = mode
+        self.customProxyURL = customProxyURL
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case mode, customProxyURL
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.mode = try c.decodeIfPresent(UpdateChannelMode.self, forKey: .mode) ?? .builtIn91Kfc
+        self.customProxyURL = try c.decodeIfPresent(String.self, forKey: .customProxyURL) ?? ""
+    }
+}
+
 public struct AppConfig: Codable, Equatable {
     public var launchAtLogin: Bool
     public var openMainWindowOnLaunch: Bool
     public var showMenuBarIcon: Bool
     public var confirmBeforeQuit: Bool
+    public var update: UpdateConfig
     public var superRightClick: SuperRightClickConfig
     public var quickShelf: QuickShelfConfig
     public var clipboard: ClipboardConfig
@@ -2511,6 +2557,7 @@ public struct AppConfig: Codable, Equatable {
         openMainWindowOnLaunch: Bool = false,
         showMenuBarIcon: Bool = true,
         confirmBeforeQuit: Bool = true,
+        update: UpdateConfig = UpdateConfig(),
         superRightClick: SuperRightClickConfig = SuperRightClickConfig(),
         quickShelf: QuickShelfConfig = QuickShelfConfig(),
         clipboard: ClipboardConfig = ClipboardConfig(),
@@ -2527,6 +2574,7 @@ public struct AppConfig: Codable, Equatable {
         self.openMainWindowOnLaunch = openMainWindowOnLaunch
         self.showMenuBarIcon = showMenuBarIcon
         self.confirmBeforeQuit = confirmBeforeQuit
+        self.update = update
         self.superRightClick = superRightClick
         self.quickShelf = quickShelf
         self.clipboard = clipboard
@@ -2541,7 +2589,7 @@ public struct AppConfig: Codable, Equatable {
     }
 
     enum CodingKeys: String, CodingKey {
-        case launchAtLogin, openMainWindowOnLaunch, showMenuBarIcon, confirmBeforeQuit, superRightClick, quickShelf, clipboard, menuBar, screenshot, battery, fanControl, launchpad, menuBarCalendar, aiQuota, displayControl
+        case launchAtLogin, openMainWindowOnLaunch, showMenuBarIcon, confirmBeforeQuit, update, superRightClick, quickShelf, clipboard, menuBar, screenshot, battery, fanControl, launchpad, menuBarCalendar, aiQuota, displayControl
     }
 
     public init(from decoder: Decoder) throws {
@@ -2550,6 +2598,7 @@ public struct AppConfig: Codable, Equatable {
         self.openMainWindowOnLaunch = try c.decodeIfPresent(Bool.self, forKey: .openMainWindowOnLaunch) ?? false
         self.showMenuBarIcon = try c.decodeIfPresent(Bool.self, forKey: .showMenuBarIcon) ?? true
         self.confirmBeforeQuit = try c.decodeIfPresent(Bool.self, forKey: .confirmBeforeQuit) ?? true
+        self.update = try c.decodeIfPresent(UpdateConfig.self, forKey: .update) ?? UpdateConfig()
         self.superRightClick = try c.decodeIfPresent(SuperRightClickConfig.self, forKey: .superRightClick) ?? SuperRightClickConfig()
         self.quickShelf = try c.decodeIfPresent(QuickShelfConfig.self, forKey: .quickShelf) ?? QuickShelfConfig()
         self.clipboard = try c.decodeIfPresent(ClipboardConfig.self, forKey: .clipboard) ?? ClipboardConfig()

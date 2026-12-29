@@ -330,6 +330,19 @@ struct GeneralSettingsView: View {
 
 struct UpdateSettingsSection: View {
     @ObservedObject private var updater = UpdateService.shared
+    @ObservedObject private var store = ConfigStore.shared
+
+    private var customProxyTrimmed: String {
+        store.config.update.customProxyURL.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var normalizedCustomProxy: URL? {
+        GitHubProxy.normalizedProxyBase(customProxyTrimmed)
+    }
+
+    private var isCustomProxyInvalid: Bool {
+        store.config.update.mode == .custom && normalizedCustomProxy == nil
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -365,7 +378,53 @@ struct UpdateSettingsSection: View {
                         }
                     }
                 }
-                .disabled(updater.isBusy)
+                .disabled(updater.isBusy || isCustomProxyInvalid)
+            }
+
+            Divider()
+
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 10) {
+                    Text("更新方式")
+                        .font(.system(size: 13))
+                    Spacer()
+                    Picker("更新方式", selection: $store.config.update.mode) {
+                        ForEach(UpdateChannelMode.allCases) { mode in
+                            Text(mode.displayName).tag(mode)
+                        }
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.menu)
+                    .frame(width: 240)
+                    .disabled(updater.isBusy)
+                }
+
+                if store.config.update.mode == .custom {
+                    VStack(alignment: .leading, spacing: 4) {
+                        TextField(
+                            "输入加速代理前缀，例如 https://gh-proxy.com/",
+                            text: $store.config.update.customProxyURL
+                        )
+                        .textFieldStyle(.roundedBorder)
+                        .disabled(updater.isBusy)
+
+                        if customProxyTrimmed.isEmpty {
+                            Text("请输入 GitHub 加速代理前缀（如 https://gh-proxy.com/）")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        } else if let normalized = normalizedCustomProxy {
+                            Text("将通过 \(normalized.absoluteString)/https://github.com/... 检查并下载更新")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                        } else {
+                            Text("代理地址格式无效，请填写合法的 http(s):// 代理前缀")
+                                .font(.caption)
+                                .foregroundStyle(.orange)
+                        }
+                    }
+                }
             }
 
             switch updater.phase {
@@ -388,6 +447,7 @@ struct UpdateSettingsSection: View {
                         Task { await updater.downloadAndInstall() }
                     }
                     .buttonStyle(.borderedProminent)
+                    .disabled(isCustomProxyInvalid)
 
                     Button("查看发布页") {
                         NSWorkspace.shared.open(release.pageURL)
@@ -428,6 +488,7 @@ struct UpdateSettingsSection: View {
             }
         }
         .onAppear {
+            guard !isCustomProxyInvalid else { return }
             Task { await updater.checkIfNeeded() }
         }
     }
