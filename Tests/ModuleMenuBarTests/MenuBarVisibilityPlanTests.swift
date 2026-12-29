@@ -496,4 +496,132 @@ struct MenuBarVisibilityPlanTests {
         #expect(assertion.isActive == true)
         #expect(assertion.currentAllowedBundleIDs?.contains("app.second") == true)
     }
+
+    @Test func testClockHotZoneGeometryWithAXAndControlCenterClamp() {
+        let primary = MenuBarClockHotZoneGeometry.ScreenGeometry(
+            frame: CGRect(x: 0, y: 0, width: 1920, height: 1080),
+            visibleFrame: CGRect(x: 0, y: 0, width: 1920, height: 1050)
+        )
+        // Mirrors macOS 27 MenuBarAgent AX frames: ControlCenter at 1821..1847, Clock at 1861..1898.
+        let ccQuartz = CGRect(x: 1821, y: 0, width: 26, height: 30)
+        let clockQuartz = CGRect(x: 1861, y: 0, width: 37, height: 30)
+
+        let zones = MenuBarClockHotZoneGeometry.computeHotZones(
+            screens: [primary],
+            primaryScreenHeight: 1080,
+            axClockQuartzRect: clockQuartz,
+            axControlCenterQuartzRect: ccQuartz
+        )
+
+        #expect(zones.count == 1)
+        let zone = zones[0]
+        // 1861 - 8 = 1853, safely right of ControlCenter maxX (1847 + 2 = 1849)
+        #expect(zone.minX == 1853)
+        #expect(zone.maxX == 1920)
+        #expect(zone.minY == 1044) // 1080 - 30 - 6
+        #expect(zone.maxY == 1080)
+        // Control Center center (1834, 1065) is NOT inside the Clock hot zone.
+        #expect(zone.contains(CGPoint(x: 1834, y: 1065)) == false)
+        // Clock center (1880, 1065) and right edge (1915, 1065) ARE inside.
+        #expect(zone.contains(CGPoint(x: 1880, y: 1065)) == true)
+        #expect(zone.contains(CGPoint(x: 1915, y: 1065)) == true)
+    }
+
+    @Test func testClockHotZoneGeometryMultiScreenAndFallback() {
+        let primary = MenuBarClockHotZoneGeometry.ScreenGeometry(
+            frame: CGRect(x: 0, y: 0, width: 1920, height: 1080),
+            visibleFrame: CGRect(x: 0, y: 0, width: 1920, height: 1050)
+        )
+        let secondary = MenuBarClockHotZoneGeometry.ScreenGeometry(
+            frame: CGRect(x: 1920, y: 0, width: 2560, height: 1440),
+            visibleFrame: CGRect(x: 1920, y: 0, width: 2560, height: 1440) // auto-hidden menu bar
+        )
+        let clockQuartz = CGRect(x: 1861, y: 0, width: 37, height: 30)
+
+        let zones = MenuBarClockHotZoneGeometry.computeHotZones(
+            screens: [primary, secondary],
+            primaryScreenHeight: 1080,
+            axClockQuartzRect: clockQuartz,
+            axControlCenterQuartzRect: nil
+        )
+
+        #expect(zones.count == 2)
+        // Secondary inherits primary's clock span (1920 - 1861 = 59) + 8 = 67 from right edge.
+        let secZone = zones[1]
+        #expect(secZone.minX == CGFloat(1920 + 2560 - 67))
+        #expect(secZone.maxX == CGFloat(1920 + 2560))
+        #expect(secZone.minY == 1440 - MenuBarClockHotZoneGeometry.defaultFallbackMenuBarHeight - 6)
+        #expect(secZone.maxY == 1440)
+
+        // Fallback when AX is unavailable.
+        let fallbackZones = MenuBarClockHotZoneGeometry.computeHotZones(
+            screens: [primary],
+            primaryScreenHeight: 1080,
+            axClockQuartzRect: nil,
+            axControlCenterQuartzRect: nil,
+            fallbackWidth: 120
+        )
+        #expect(fallbackZones.count == 1)
+        #expect(fallbackZones[0].minX == CGFloat(1920 - 128))
+        #expect(fallbackZones[0].maxX == 1920)
+    }
+
+    @Test @MainActor func testClockInteractionGuardHoverAndClickLifecycle() {
+        var assertionActive = true
+        var suspendCount = 0
+        var resumeCount = 0
+        var replayCount = 0
+
+        let guardObj = MenuBarClockInteractionGuard(
+            resumeDebounceSeconds: 0.2,
+            postClickHoldSeconds: 0.4,
+            isAssertionCurrentlyActive: { assertionActive },
+            onSuspend: {
+                suspendCount += 1
+                assertionActive = false
+            },
+            onResume: {
+                resumeCount += 1
+                assertionActive = true
+            },
+            onReplayClockClick: {
+                replayCount += 1
+            }
+        )
+        guardObj.setHotZonesForTesting([CGRect(x: 1853, y: 1044, width: 67, height: 36)])
+
+        // 1. Mouse outside Clock does nothing.
+        guardObj.handleMouseMoved(at: CGPoint(x: 900, y: 500))
+        #expect(guardObj.isSuspended == false)
+        #expect(suspendCount == 0)
+
+        // 2. Mouse hovers onto Clock -> suspends assertion immediately.
+        guardObj.handleMouseMoved(at: CGPoint(x: 1880, y: 1065))
+        #expect(guardObj.isSuspended == true)
+        #expect(suspendCount == 1)
+        #expect(assertionActive == false)
+
+        // 3. Clicking Clock while already suspended does NOT replay click (macOS handles it natively).
+        guardObj.handleMouseDown(at: CGPoint(x: 1880, y: 1065), isLeftClick: true)
+        #expect(replayCount == 0)
+        #expect(suspendCount == 1)
+
+        // 4. Moving away schedules resume; completing resume re-applies assertion.
+        guardObj.handleMouseMoved(at: CGPoint(x: 1600, y: 800))
+        #expect(guardObj.isSuspended == true)
+        guardObj.completePendingResumeNow()
+        #expect(guardObj.isSuspended == false)
+        #expect(resumeCount == 1)
+        #expect(assertionActive == true)
+
+        // 5. Direct click without prior hover suspends assertion AND replays click via AX.
+        guardObj.handleMouseDown(at: CGPoint(x: 1880, y: 1065), isLeftClick: true)
+        #expect(guardObj.isSuspended == true)
+        #expect(suspendCount == 2)
+        #expect(replayCount == 1)
+
+        // 6. Clean up via stop() resets suspended flag.
+        guardObj.stop()
+        #expect(guardObj.isSuspended == false)
+    }
 }

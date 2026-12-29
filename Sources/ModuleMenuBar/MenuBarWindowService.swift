@@ -988,4 +988,88 @@ public enum MenuBarWindowService {
         }
         return false
     }
+
+    // MARK: - macOS 27 MenuBarAgent Clock Lookup
+
+    private static let clockAXIdentifier = "com.apple.menuextra.clock"
+    private static let controlCenterAXIdentifier = "com.apple.menuextra.controlcenter"
+
+    /// Locates the Clock (`com.apple.menuextra.clock`) and Control Center
+    /// (`com.apple.menuextra.controlcenter`) Accessibility items hosted by `MenuBarAgent`
+    /// on macOS 26/27 (or `ControlCenter` on earlier macOS), returning their Quartz screen frames.
+    public static func menuBarAgentClockAndControlCenterFrames() -> (clock: CGRect?, controlCenter: CGRect?) {
+        guard isAccessibilityTrusted else { return (nil, nil) }
+        var clockRect: CGRect?
+        var controlCenterRect: CGRect?
+
+        for element in menuBarSystemExtraItems() {
+            let ident = axString(element.item, kAXIdentifierAttribute) ?? ""
+            let frame = element.hostFrame.width >= 10 && element.hostFrame.height >= 10
+                ? element.hostFrame
+                : axFrame(of: element.item)
+            guard frame.width >= 10, frame.height >= 10 else { continue }
+            if ident == clockAXIdentifier {
+                clockRect = frame
+            } else if ident == controlCenterAXIdentifier {
+                controlCenterRect = frame
+            }
+            if clockRect != nil && controlCenterRect != nil {
+                break
+            }
+        }
+        return (clockRect, controlCenterRect)
+    }
+
+    /// Triggers `AXPress` directly on the system menu bar Clock item.
+    /// Used as a fallback when a click landed on the Clock before hover could release
+    /// `MBAssessmentModeAssertion`.
+    public static func pressMenuBarClockViaAccessibility() -> Bool {
+        guard isAccessibilityTrusted else { return false }
+        for element in menuBarSystemExtraItems() {
+            if axString(element.item, kAXIdentifierAttribute) == clockAXIdentifier {
+                return AXUIElementPerformAction(element.item, kAXPressAction as CFString) == .success
+            }
+        }
+        return false
+    }
+
+    private static func menuBarSystemExtraItems() -> [(item: AXUIElement, hostFrame: CGRect)] {
+        let hostBundles = ["com.apple.MenuBarAgent", "com.apple.controlcenter"]
+        var results: [(item: AXUIElement, hostFrame: CGRect)] = []
+
+        for bundleID in hostBundles {
+            for app in NSWorkspace.shared.runningApplications where app.bundleIdentifier == bundleID {
+                let axApp = AXUIElementCreateApplication(app.processIdentifier)
+                AXUIElementSetMessagingTimeout(axApp, axPressTimeoutSeconds)
+                var extrasRef: CFTypeRef?
+                guard AXUIElementCopyAttributeValue(axApp, kAXExtrasMenuBarAttribute as CFString, &extrasRef) == .success,
+                      let extras = extrasRef
+                else { continue }
+
+                var childrenRef: CFTypeRef?
+                guard AXUIElementCopyAttributeValue(extras as! AXUIElement, kAXChildrenAttribute as CFString, &childrenRef) == .success,
+                      let children = childrenRef as? [AXUIElement]
+                else { continue }
+
+                for child in children {
+                    let hostFrame = axFrame(of: child)
+                    if let ident = axString(child, kAXIdentifierAttribute), !ident.isEmpty {
+                        results.append((child, hostFrame))
+                    }
+                    // macOS 27 MenuBarAgent wraps AXMenuBarItem inside an AXGroup/AXHostingView.
+                    var subRef: CFTypeRef?
+                    if AXUIElementCopyAttributeValue(child, kAXChildrenAttribute as CFString, &subRef) == .success,
+                       let subChildren = subRef as? [AXUIElement] {
+                        for sub in subChildren {
+                            results.append((sub, hostFrame))
+                        }
+                    }
+                }
+            }
+            if !results.isEmpty {
+                break
+            }
+        }
+        return results
+    }
 }

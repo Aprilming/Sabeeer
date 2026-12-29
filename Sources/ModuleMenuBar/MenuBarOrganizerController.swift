@@ -95,6 +95,8 @@ public final class MenuBarOrganizerController: NSObject, ObservableObject {
     private var workspaceObservers: [NSObjectProtocol] = []
     private var controlWindowMoveObserver: NSObjectProtocol?
     private var globalClickMonitor: Any?
+    private var clockInteractionGuard: MenuBarClockInteractionGuard?
+    private var clockReplayTask: Task<Void, Never>?
 
     private var lastKnownControlPreferredPosition: Double?
     private var pendingMoves: [PendingMove] = []
@@ -261,6 +263,7 @@ public final class MenuBarOrganizerController: NSObject, ObservableObject {
         observeConfig()
         observeWorkspace()
         installMenuBarCmdDragMonitor()
+        installClockInteractionGuardIfNeeded()
 
         // Initial placement verification, scan, then apply visibility + multi-pass startup discovery
         // so slow login apps (Electron/WeChat/monitors) and previously-overflowed items are all captured.
@@ -307,6 +310,8 @@ public final class MenuBarOrganizerController: NSObject, ObservableObject {
 
         moveWorkerTask?.cancel()
         moveWorkerTask = nil
+        clockReplayTask?.cancel()
+        clockReplayTask = nil
         startupDiscoveryTask?.cancel()
         startupDiscoveryTask = nil
         noAXForceReapplyTask?.cancel()
@@ -338,6 +343,8 @@ public final class MenuBarOrganizerController: NSObject, ObservableObject {
         removeGlobalClickMonitor()
         removeControlWindowMoveObserver()
         removeMenuBarCmdDragMonitor()
+        clockInteractionGuard?.stop()
+        clockInteractionGuard = nil
 
         for obs in workspaceObservers {
             NSWorkspace.shared.notificationCenter.removeObserver(obs)
@@ -1154,6 +1161,10 @@ public final class MenuBarOrganizerController: NSObject, ObservableObject {
             return
         }
 
+        if clockInteractionGuard?.isSuspended == true {
+            return
+        }
+
         let plan = Self.computeNativeVisibilityPlan(
             runningBundleIDs: currentRunningBundleIDs(),
             managedItems: managedItems,
@@ -1178,6 +1189,9 @@ public final class MenuBarOrganizerController: NSObject, ObservableObject {
     ) async -> Bool {
         guard usesNativeVisibilityControl else {
             applyVisibilityForCurrentState(extraAllowedBundleIDs: extraAllowedBundleIDs)
+            return true
+        }
+        if clockInteractionGuard?.isSuspended == true {
             return true
         }
         let plan = Self.computeNativeVisibilityPlan(
@@ -1210,7 +1224,8 @@ public final class MenuBarOrganizerController: NSObject, ObservableObject {
     /// Also retries activation if an earlier boot-time activation failed (`!isActive`).
     private func syncAllowedNonHiddenRunningAppsIfNeeded() async {
         guard usesNativeVisibilityControl,
-              hasAppliedInitialVisibility
+              hasAppliedInitialVisibility,
+              clockInteractionGuard?.isSuspended != true
         else { return }
 
         let plan = Self.computeNativeVisibilityPlan(
@@ -1646,6 +1661,38 @@ public final class MenuBarOrganizerController: NSObject, ObservableObject {
         }
     }
 
+    private func installClockInteractionGuardIfNeeded() {
+        guard usesNativeVisibilityControl else { return }
+        clockInteractionGuard?.stop()
+        let guardObj = MenuBarClockInteractionGuard(
+            isAssertionCurrentlyActive: {
+                MenuBarVisibilityAssertion.shared.isActive
+            },
+            onSuspend: {
+                MenuBarVisibilityAssertion.shared.restoreAll()
+            },
+            onResume: { [weak self] in
+                guard let self, self.isStarted else { return }
+                self.applyVisibilityForCurrentState()
+            },
+            onReplayClockClick: { [weak self] in
+                self?.replayClockClickAfterSuspend()
+            }
+        )
+        guardObj.start()
+        clockInteractionGuard = guardObj
+    }
+
+    private func replayClockClickAfterSuspend() {
+        clockReplayTask?.cancel()
+        clockReplayTask = Task { @MainActor [weak self] in
+            // Give MenuBarAgent / ControlCenter a brief moment to process assertion invalidation.
+            try? await Task.sleep(nanoseconds: 45_000_000)
+            guard let self, self.isStarted, !Task.isCancelled else { return }
+            _ = MenuBarWindowService.pressMenuBarClockViaAccessibility()
+        }
+    }
+
     // MARK: - Triggering Hidden Item From Floating Panel
 
     public func triggerHiddenItem(_ item: MenuBarStatusItemInfo, rightClick: Bool) {
@@ -1893,6 +1940,7 @@ public final class MenuBarOrganizerController: NSObject, ObservableObject {
                 )
                 self.applyVisibilityForCurrentState(forceReapply: forceReapply)
             }
+            self.clockInteractionGuard?.refreshHotZones()
             self.drainPendingRefreshCompletions()
         }
     }
