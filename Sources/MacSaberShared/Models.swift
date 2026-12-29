@@ -2511,26 +2511,65 @@ public enum UpdateChannelMode: String, Codable, Equatable, Hashable, CaseIterabl
     }
 }
 
+public enum UpdateCheckInterval: String, Codable, Equatable, Hashable, CaseIterable, Identifiable {
+    case daily
+    case weekly
+    case manual
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .daily:
+            return "每天检查一次"
+        case .weekly:
+            return "每 7 天检查一次"
+        case .manual:
+            return "仅手动检查"
+        }
+    }
+
+    /// Interval in seconds between automatic checks, or `nil` when manual-only.
+    public var intervalSeconds: TimeInterval? {
+        switch self {
+        case .daily:
+            return 24 * 60 * 60
+        case .weekly:
+            return 7 * 24 * 60 * 60
+        case .manual:
+            return nil
+        }
+    }
+}
+
 public struct UpdateConfig: Codable, Equatable {
     public var mode: UpdateChannelMode
     public var customProxyURL: String
+    public var checkInterval: UpdateCheckInterval
+    public var autoInstall: Bool
 
     public init(
         mode: UpdateChannelMode = .builtIn91Kfc,
-        customProxyURL: String = ""
+        customProxyURL: String = "",
+        checkInterval: UpdateCheckInterval = .daily,
+        autoInstall: Bool = true
     ) {
         self.mode = mode
         self.customProxyURL = customProxyURL
+        self.checkInterval = checkInterval
+        self.autoInstall = autoInstall
     }
 
     enum CodingKeys: String, CodingKey {
-        case mode, customProxyURL
+        case mode, customProxyURL, checkInterval, autoInstall
     }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         self.mode = try c.decodeIfPresent(UpdateChannelMode.self, forKey: .mode) ?? .builtIn91Kfc
         self.customProxyURL = try c.decodeIfPresent(String.self, forKey: .customProxyURL) ?? ""
+        self.checkInterval = try c.decodeIfPresent(UpdateCheckInterval.self, forKey: .checkInterval) ?? .daily
+        self.autoInstall = try c.decodeIfPresent(Bool.self, forKey: .autoInstall) ?? true
     }
 }
 

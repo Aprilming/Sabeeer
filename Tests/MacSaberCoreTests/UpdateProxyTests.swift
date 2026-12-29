@@ -97,13 +97,105 @@ struct UpdateProxyTests {
         let legacyJSON = Data("{\"launchAtLogin\":true}".utf8)
         let decoded = try JSONDecoder().decode(AppConfig.self, from: legacyJSON)
         #expect(decoded.launchAtLogin == true)
-        #expect(decoded.update == UpdateConfig(mode: .builtIn91Kfc, customProxyURL: ""))
+        #expect(decoded.update == UpdateConfig(
+            mode: .builtIn91Kfc,
+            customProxyURL: "",
+            checkInterval: .daily,
+            autoInstall: true
+        ))
+    }
+
+    @Test func updateConfigDecodesLegacyJSONWithoutIntervalOrAutoInstall() throws {
+        let legacyUpdateJSON = Data("{\"mode\":\"direct\",\"customProxyURL\":\"\"}".utf8)
+        let decoded = try JSONDecoder().decode(UpdateConfig.self, from: legacyUpdateJSON)
+        #expect(decoded.mode == .direct)
+        #expect(decoded.checkInterval == .daily)
+        #expect(decoded.autoInstall == true)
     }
 
     @Test func updateConfigRoundTrip() throws {
-        let original = UpdateConfig(mode: .custom, customProxyURL: "https://my-proxy.example.com/")
+        let original = UpdateConfig(
+            mode: .custom,
+            customProxyURL: "https://my-proxy.example.com/",
+            checkInterval: .weekly,
+            autoInstall: false
+        )
         let data = try JSONEncoder().encode(original)
         let decoded = try JSONDecoder().decode(UpdateConfig.self, from: data)
         #expect(decoded == original)
+    }
+
+    @Test func scheduledCheckPolicyRespectsIntervalAndCustomProxy() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+
+        let dailyConfig = UpdateConfig(mode: .builtIn91Kfc, checkInterval: .daily)
+        #expect(UpdateService.shouldRunScheduledCheck(config: dailyConfig, lastCheckAt: nil, now: now) == true)
+        #expect(UpdateService.shouldRunScheduledCheck(
+            config: dailyConfig,
+            lastCheckAt: now.addingTimeInterval(-23 * 3600),
+            now: now
+        ) == false)
+        #expect(UpdateService.shouldRunScheduledCheck(
+            config: dailyConfig,
+            lastCheckAt: now.addingTimeInterval(-24 * 3600),
+            now: now
+        ) == true)
+
+        let weeklyConfig = UpdateConfig(mode: .direct, checkInterval: .weekly)
+        #expect(UpdateService.shouldRunScheduledCheck(
+            config: weeklyConfig,
+            lastCheckAt: now.addingTimeInterval(-3 * 24 * 3600),
+            now: now
+        ) == false)
+        #expect(UpdateService.shouldRunScheduledCheck(
+            config: weeklyConfig,
+            lastCheckAt: now.addingTimeInterval(-7 * 24 * 3600),
+            now: now
+        ) == true)
+
+        let manualConfig = UpdateConfig(mode: .direct, checkInterval: .manual)
+        #expect(UpdateService.shouldRunScheduledCheck(config: manualConfig, lastCheckAt: nil, now: now) == false)
+
+        let invalidCustomConfig = UpdateConfig(mode: .custom, customProxyURL: "", checkInterval: .daily)
+        #expect(UpdateService.shouldRunScheduledCheck(config: invalidCustomConfig, lastCheckAt: nil, now: now) == false)
+    }
+
+    @Test func autoInstallPromptPolicyRespectsSourceToggleAndDismissedVersion() {
+        #expect(UpdateService.shouldPromptAutoInstall(
+            source: .scheduled,
+            autoInstallEnabled: true,
+            releaseVersion: "1.0.33",
+            dismissedVersion: nil
+        ) == true)
+
+        #expect(UpdateService.shouldPromptAutoInstall(
+            source: .scheduled,
+            autoInstallEnabled: false,
+            releaseVersion: "1.0.33",
+            dismissedVersion: nil
+        ) == false)
+
+        #expect(UpdateService.shouldPromptAutoInstall(
+            source: .manual,
+            autoInstallEnabled: true,
+            releaseVersion: "1.0.33",
+            dismissedVersion: nil
+        ) == false)
+
+        #expect(UpdateService.shouldPromptAutoInstall(
+            source: .scheduled,
+            autoInstallEnabled: true,
+            releaseVersion: "1.0.33",
+            dismissedVersion: "1.0.33"
+        ) == false)
+
+        #expect(UpdateService.shouldPromptAutoInstall(
+            source: .scheduled,
+            autoInstallEnabled: true,
+            releaseVersion: "1.0.34",
+            dismissedVersion: "1.0.33"
+        ) == true)
+
+        #expect(UpdateService.autoInstallCountdownSeconds == 5)
     }
 }

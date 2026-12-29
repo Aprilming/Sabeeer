@@ -361,10 +361,15 @@ struct UpdateSettingsSection: View {
                             .font(.caption)
                             .foregroundStyle(statusColor)
                     }
+                    if let lastCheckText {
+                        Text(lastCheckText)
+                            .font(.caption2)
+                            .foregroundStyle(.tertiary)
+                    }
                 }
                 Spacer()
                 Button {
-                    Task { await updater.checkForUpdates() }
+                    Task { await updater.checkForUpdates(source: .manual) }
                 } label: {
                     HStack(spacing: 6) {
                         if updater.phase == .checking {
@@ -384,6 +389,28 @@ struct UpdateSettingsSection: View {
             Divider()
 
             VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 10) {
+                    Text("自动检查频率")
+                        .font(.system(size: 13))
+                    Spacer()
+                    Picker("自动检查频率", selection: $store.config.update.checkInterval) {
+                        ForEach(UpdateCheckInterval.allCases) { interval in
+                            Text(interval.displayName).tag(interval)
+                        }
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.menu)
+                    .frame(width: 240)
+                }
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Toggle("检测到新版本时自动安装", isOn: $store.config.update.autoInstall)
+                        .disabled(store.config.update.checkInterval == .manual)
+                    Text("自动检查发现新版本时弹出提示，5 秒内未拒绝将自动下载并安装")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
                 HStack(spacing: 10) {
                     Text("更新方式")
                         .font(.system(size: 13))
@@ -492,6 +519,20 @@ struct UpdateSettingsSection: View {
             Task { await updater.checkIfNeeded() }
         }
     }
+
+    private var lastCheckText: String? {
+        guard let date = updater.lastCheckAt else { return nil }
+        let formatted = Self.lastCheckFormatter.string(from: date)
+        return "上次检查：\(formatted)"
+    }
+
+    private static let lastCheckFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "zh_CN")
+        formatter.dateStyle = .short
+        formatter.timeStyle = .short
+        return formatter
+    }()
 
     private var statusText: String {
         switch updater.phase {

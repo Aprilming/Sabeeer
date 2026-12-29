@@ -23,6 +23,12 @@ public struct UpdateError: LocalizedError {
 @MainActor
 public final class UpdateService: ObservableObject {
     public static let shared = UpdateService()
+    public nonisolated static let autoInstallCountdownSeconds: Int = 5
+
+    public enum CheckSource: Equatable, Sendable {
+        case manual
+        case scheduled
+    }
 
     public enum Phase: Equatable {
         case idle
@@ -34,13 +40,31 @@ public final class UpdateService: ObservableObject {
         case failed(String)
     }
 
-    @Published public private(set) var phase: Phase = .idle
+    private static let lastCheckAtDefaultsKey = "com.ming.sabeeer.update.lastCheckAt"
+    private static let dismissedAutoInstallVersionKey = "com.ming.sabeeer.update.dismissedAutoInstallVersion"
+    private static let schedulerPollIntervalSeconds: TimeInterval = 60 * 60
 
-    private var hasAttemptedAutoCheck = false
+    @Published public private(set) var phase: Phase = .idle
+    @Published public private(set) var lastCheckAt: Date?
+
+    /// Invoked when a scheduled check finds a new version and `config.update.autoInstall` is enabled.
+    public var onAutoInstallPromptRequested: ((SabeeerReleaseInfo) -> Void)?
+    /// Invoked when a download/install starts so any active countdown prompt can dismiss itself.
+    public var onAutoInstallPromptDismissedExternally: (() -> Void)?
+
     private var nextDownloadAttemptID: UInt64 = 0
     private var activeDownloadAttemptID: UInt64?
+    private var schedulerTimer: Timer?
+    private var initialCheckTask: Task<Void, Never>?
+    private var configCancellable: AnyCancellable?
+    private var isSchedulerRunning = false
 
-    private init() {}
+    private init() {
+        if let timestamp = UserDefaults.standard.object(forKey: Self.lastCheckAtDefaultsKey) as? Double,
+           timestamp > 0 {
+            self.lastCheckAt = Date(timeIntervalSince1970: timestamp)
+        }
+    }
 
     public var currentVersion: String {
         (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "0.0.0"
@@ -63,30 +87,127 @@ public final class UpdateService: ObservableObject {
         }
     }
 
-    public func checkIfNeeded() async {
-        guard !hasAttemptedAutoCheck else { return }
-        hasAttemptedAutoCheck = true
-        await checkForUpdates()
+    public var dismissedAutoInstallVersion: String? {
+        UserDefaults.standard.string(forKey: Self.dismissedAutoInstallVersionKey)
     }
 
-    public func checkForUpdates() async {
+    public func markAutoInstallDismissed(for version: String) {
+        UserDefaults.standard.set(version, forKey: Self.dismissedAutoInstallVersionKey)
+    }
+
+    public nonisolated static func shouldRunScheduledCheck(
+        config: UpdateConfig,
+        lastCheckAt: Date?,
+        now: Date = Date()
+    ) -> Bool {
+        guard let intervalSeconds = config.checkInterval.intervalSeconds else {
+            return false
+        }
+        if config.mode == .custom {
+            let trimmed = config.customProxyURL.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard GitHubProxy.normalizedProxyBase(trimmed) != nil else { return false }
+        }
+        guard let lastCheckAt else { return true }
+        return now.timeIntervalSince(lastCheckAt) >= intervalSeconds
+    }
+
+    public nonisolated static func shouldPromptAutoInstall(
+        source: CheckSource,
+        autoInstallEnabled: Bool,
+        releaseVersion: String,
+        dismissedVersion: String?
+    ) -> Bool {
+        guard source == .scheduled, autoInstallEnabled else { return false }
+        return dismissedVersion != releaseVersion
+    }
+
+    public func startAutoCheckScheduler() {
+        guard !isSchedulerRunning else { return }
+        isSchedulerRunning = true
+
+        initialCheckTask?.cancel()
+        initialCheckTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 5_000_000_000)
+            guard let self, !Task.isCancelled else { return }
+            await self.checkIfNeeded()
+        }
+
+        schedulerTimer?.invalidate()
+        schedulerTimer = Timer.scheduledTimer(
+            withTimeInterval: Self.schedulerPollIntervalSeconds,
+            repeats: true
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                await self?.checkIfNeeded()
+            }
+        }
+
+        configCancellable?.cancel()
+        configCancellable = ConfigStore.shared.$config
+            .map(\.update.checkInterval)
+            .removeDuplicates()
+            .dropFirst()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    await self?.checkIfNeeded()
+                }
+            }
+    }
+
+    public func stopAutoCheckScheduler() {
+        isSchedulerRunning = false
+        initialCheckTask?.cancel()
+        initialCheckTask = nil
+        schedulerTimer?.invalidate()
+        schedulerTimer = nil
+        configCancellable?.cancel()
+        configCancellable = nil
+    }
+
+    public func checkIfNeeded() async {
         guard !isBusy else { return }
+        guard Self.shouldRunScheduledCheck(
+            config: ConfigStore.shared.config.update,
+            lastCheckAt: lastCheckAt
+        ) else { return }
+        await checkForUpdates(source: .scheduled)
+    }
+
+    public func checkForUpdates(source: CheckSource = .manual) async {
+        guard !isBusy else { return }
+        let previousPhase = phase
         phase = .checking
-        hasAttemptedAutoCheck = true
         do {
             let release = try await fetchLatestRelease()
+            recordCheckTime(Date())
             if Self.compareVersions(release.version, currentVersion) > 0 {
                 phase = .available(release)
+                if Self.shouldPromptAutoInstall(
+                    source: source,
+                    autoInstallEnabled: ConfigStore.shared.config.update.autoInstall,
+                    releaseVersion: release.version,
+                    dismissedVersion: dismissedAutoInstallVersion
+                ) {
+                    onAutoInstallPromptRequested?(release)
+                }
             } else {
                 phase = .upToDate(latest: release.version)
             }
         } catch {
-            phase = .failed("检查更新失败：\(error.localizedDescription)")
+            if source == .scheduled {
+                // Silent failure on background scheduled checks (e.g. offline after wake);
+                // keep previous non-checking phase so we don't alarm the user.
+                phase = previousPhase == .checking ? .idle : previousPhase
+            } else {
+                phase = .failed("检查更新失败：\(error.localizedDescription)")
+            }
         }
     }
 
     public func downloadAndInstall() async {
         guard case .available(let release) = phase else { return }
+        onAutoInstallPromptDismissedExternally?()
         phase = .downloading(progress: 0)
         let tempDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("SabeeerUpdate-\(UUID().uuidString)", isDirectory: true)
@@ -106,6 +227,11 @@ public final class UpdateService: ObservableObject {
             try? FileManager.default.removeItem(at: tempDir)
             phase = .failed("更新失败：\(error.localizedDescription)")
         }
+    }
+
+    private func recordCheckTime(_ date: Date) {
+        lastCheckAt = date
+        UserDefaults.standard.set(date.timeIntervalSince1970, forKey: Self.lastCheckAtDefaultsKey)
     }
 
     // MARK: - GitHub Release

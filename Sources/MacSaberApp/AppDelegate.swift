@@ -162,9 +162,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         } else if ConfigStore.shared.config.openMainWindowOnLaunch {
             openSettingsWindow()
         }
+
+        setupAutoUpdateScheduler()
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        UpdateService.shared.stopAutoCheckScheduler()
+        UpdateAutoInstallPromptController.shared.dismiss()
         registry.stopAll()
         ConfigStore.shared.flushSaveSync()
         LaunchpadStore.shared.flushLayoutSaveSync()
@@ -391,7 +395,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     @objc private func handleCheckForUpdates() {
         settingsNavigation.selection = .general
         openSettingsWindow()
-        Task { await UpdateService.shared.checkForUpdates() }
+        Task { await UpdateService.shared.checkForUpdates(source: .manual) }
+    }
+
+    private func setupAutoUpdateScheduler() {
+        let updater = UpdateService.shared
+        updater.onAutoInstallPromptRequested = { release in
+            UpdateAutoInstallPromptController.shared.present(
+                release: release,
+                currentVersion: updater.currentVersion,
+                onConfirmInstall: {
+                    Task { await updater.downloadAndInstall() }
+                },
+                onDecline: {
+                    updater.markAutoInstallDismissed(for: release.version)
+                }
+            )
+        }
+        updater.onAutoInstallPromptDismissedExternally = {
+            UpdateAutoInstallPromptController.shared.dismissIfStillCountingDown()
+        }
+        updater.startAutoCheckScheduler()
     }
 
     @objc private func handleOpenProjectURL() {
