@@ -111,6 +111,40 @@ public struct ClipboardSettingsView: View {
 
                 Divider()
 
+                // Accessibility Permission (always visible at top)
+                GroupBox("权限状态") {
+                    HStack(spacing: 10) {
+                        Image(systemName: isAccessibilityTrusted ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                            .foregroundStyle(isAccessibilityTrusted ? .green : .orange)
+                            .font(.title3)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(isAccessibilityTrusted ? "辅助功能权限：已授权" : "辅助功能权限：未授权")
+                                .font(.callout.weight(.medium))
+                            Text(
+                                isAccessibilityTrusted
+                                    ? "已授予辅助功能权限，可直接模拟 ⌘V 自动粘贴到当前活动应用。"
+                                    : "需要授予「辅助功能」权限才能直接自动粘贴（未授权时仅复制到剪贴板）。"
+                            )
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        if !isAccessibilityTrusted {
+                            Button("授权权限") {
+                                ClipboardStore.requestAccessibilityPermission(openSystemSettings: true)
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
+                        }
+                        Button("刷新状态") {
+                            isAccessibilityTrusted = ClipboardStore.isAccessibilityTrusted
+                        }
+                        .buttonStyle(.link)
+                        .controlSize(.small)
+                    }
+                    .padding(6)
+                }
+
                 // Basic & Hotkey
                 GroupBox("基础设置") {
                     VStack(alignment: .leading, spacing: 12) {
@@ -169,39 +203,11 @@ public struct ClipboardSettingsView: View {
                     .padding(6)
                 }
 
-                // Paste Behavior & Accessibility
+                // Paste Behavior
                 GroupBox("粘贴行为") {
                     VStack(alignment: .leading, spacing: 12) {
                         Toggle("选中后直接粘贴到当前活动应用", isOn: $configStore.config.clipboard.pasteDirectly)
                         Toggle("默认粘贴为纯文本（关闭时按 ⇧↩ 或右键可粘贴为纯文本）", isOn: $configStore.config.clipboard.plainTextByDefault)
-
-                        if configStore.config.clipboard.pasteDirectly {
-                            HStack(spacing: 8) {
-                                Image(systemName: isAccessibilityTrusted ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
-                                    .foregroundStyle(isAccessibilityTrusted ? .green : .orange)
-                                Text(
-                                    isAccessibilityTrusted
-                                        ? "已授予辅助功能权限，可直接模拟 ⌘V 自动粘贴。"
-                                        : "需要授予「辅助功能」权限才能直接自动粘贴（否则仅复制到剪贴板）。"
-                                )
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                Spacer()
-                                if !isAccessibilityTrusted {
-                                    Button("授权权限") {
-                                        ClipboardStore.requestAccessibilityPermission(openSystemSettings: true)
-                                    }
-                                    .buttonStyle(.bordered)
-                                    .controlSize(.small)
-                                }
-                                Button("刷新状态") {
-                                    isAccessibilityTrusted = ClipboardStore.isAccessibilityTrusted
-                                }
-                                .buttonStyle(.link)
-                                .controlSize(.small)
-                            }
-                            .padding(.top, 2)
-                        }
                     }
                     .padding(6)
                 }

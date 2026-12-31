@@ -151,25 +151,25 @@ public struct FanSettingsView: View {
                         )
                     }
 
-                    // Section 1: Fans
+                    // Section 1: SMC Helper Management (Privileged Helper Permission)
+                    sectionHeader(title: "SMC 控制插件与安全保护（权限状态）", symbol: "lock.shield", badgeColor: .teal)
+                    helperManagementCard
+
+                    // Section 2: Fans
                     sectionHeader(title: "风扇转速与控制", symbol: "fanblades.fill", badgeColor: .blue)
                     fansCard
 
-                    // Section 2: Presets
+                    // Section 3: Presets
                     sectionHeader(title: "温控预设方案", symbol: "slider.horizontal.3", badgeColor: .purple)
                     presetsCard
 
-                    // Section 3: Temperature Sensors
+                    // Section 4: Temperature Sensors
                     sectionHeader(title: "实时温度传感器", symbol: "thermometer.medium", badgeColor: .orange)
                     sensorsCard
 
-                    // Section 4: Menu Bar & General
+                    // Section 5: Menu Bar & General
                     sectionHeader(title: "菜单栏显示与通用设置", symbol: "menubar.rectangle", badgeColor: .pink)
                     menuBarAndGeneralCard
-
-                    // Section 5: SMC Helper Management
-                    sectionHeader(title: "SMC 控制插件与安全保护", symbol: "cpu", badgeColor: .teal)
-                    helperManagementCard
                 }
                 .padding(20)
             }

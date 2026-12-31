@@ -33,6 +33,9 @@ public struct CalendarSettingsView: View {
             Divider()
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
+                    sectionHeader(title: "权限状态", symbol: "lock.shield", badgeColor: .orange)
+                    permissionCard
+
                     switch selectedTab {
                     case .general:
                         generalTab
@@ -146,9 +149,6 @@ public struct CalendarSettingsView: View {
 
     @ViewBuilder
     private var eventsTab: some View {
-        sectionHeader(title: "权限", symbol: "lock.shield", badgeColor: .orange)
-        permissionCard
-
         sectionHeader(title: "日历与提醒事项", symbol: "calendar", badgeColor: .red)
         calendarListCard
 

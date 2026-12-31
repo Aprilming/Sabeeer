@@ -19,6 +19,12 @@ private struct SidebarModuleRow: View {
     let moduleID: String
     let symbolName: String
     let displayName: String
+    let onModulesChanged: () -> Void
+
+    private var isAvailable: Bool {
+        let _ = configStore.config
+        return registry.modules.first(where: { $0.id == moduleID })?.isAvailable ?? false
+    }
 
     private var isActive: Bool {
         let _ = configStore.config
@@ -26,18 +32,35 @@ private struct SidebarModuleRow: View {
         return module.isAvailable && module.isEnabled
     }
 
+    private var unavailableReason: String? {
+        let _ = configStore.config
+        return registry.modules.first(where: { $0.id == moduleID })?.unavailableReason
+    }
+
     var body: some View {
         let active = isActive
+        let available = isAvailable
         HStack(spacing: 8) {
             Image(systemName: symbolName)
                 .foregroundStyle(active ? Color.accentColor : Color.secondary)
                 .frame(width: 18)
             Text(displayName)
-            Spacer()
-            Circle()
-                .fill(active ? Color.green : Color.secondary.opacity(0.35))
-                .frame(width: 7, height: 7)
+                .foregroundStyle(active ? Color.primary : Color.secondary)
+                .lineLimit(1)
+            Spacer(minLength: 4)
+            Toggle("", isOn: Binding(
+                get: { isActive },
+                set: { newValue in
+                    registry.setEnabled(newValue, for: moduleID)
+                    onModulesChanged()
+                }
+            ))
+            .labelsHidden()
+            .toggleStyle(.switch)
+            .controlSize(.mini)
+            .disabled(!available)
         }
+        .help(available ? (active ? "已启用 \(displayName)" : "已关闭 \(displayName)") : (unavailableReason ?? "当前设备不可用"))
     }
 }
 
@@ -52,9 +75,10 @@ struct SettingsWindowView: View {
         NavigationSplitView {
             List(selection: $navigation.selection) {
                 Section("Sabeeer") {
-                    Label("通用与概览", systemImage: "gearshape")
+                    Label("通用设置", systemImage: "gearshape")
                         .tag(SettingsSelection.general)
                 }
+                .collapsible(false)
 
                 Section("已安装工具模块") {
                     ForEach(registry.modules, id: \.id) { module in
@@ -62,20 +86,20 @@ struct SettingsWindowView: View {
                             registry: registry,
                             moduleID: module.id,
                             symbolName: module.symbolName,
-                            displayName: module.displayName
+                            displayName: module.displayName,
+                            onModulesChanged: onModulesChanged
                         )
                         .tag(SettingsSelection.module(module.id))
                     }
                 }
+                .collapsible(false)
             }
             .listStyle(.sidebar)
-            .navigationSplitViewColumnWidth(min: 190, ideal: 210, max: 250)
+            .navigationSplitViewColumnWidth(min: 205, ideal: 220, max: 260)
         } detail: {
             switch navigation.selection {
             case .general, .none:
-                GeneralSettingsView(registry: registry, onModulesChanged: onModulesChanged) { moduleID in
-                    navigation.selection = .module(moduleID)
-                }
+                GeneralSettingsView()
             case .module(let id):
                 if let module = registry.modules.first(where: { $0.id == id }) {
                     module.makeSettingsView()
@@ -90,9 +114,6 @@ struct SettingsWindowView: View {
 
 struct GeneralSettingsView: View {
     @ObservedObject private var store = ConfigStore.shared
-    @ObservedObject var registry: ModuleRegistry
-    let onModulesChanged: () -> Void
-    let onSelectModule: (String) -> Void
 
     @State private var loginError: String?
 
@@ -161,62 +182,6 @@ struct GeneralSettingsView: View {
                                 NSWorkspace.shared.open(MacSaberConstants.appSupportDirectory)
                             }
                             .buttonStyle(.link)
-                        }
-                    }
-                    .padding(6)
-                }
-
-                // Module Dashboard
-                GroupBox("工具模块总览") {
-                    VStack(spacing: 10) {
-                        ForEach(registry.modules, id: \.id) { module in
-                            HStack(spacing: 12) {
-                                Image(systemName: module.symbolName)
-                                    .font(.title2)
-                                    .foregroundStyle(module.isEnabled ? Color.accentColor : Color.secondary)
-                                    .frame(width: 32)
-
-                                VStack(alignment: .leading, spacing: 2) {
-                                    HStack(spacing: 6) {
-                                        Text(module.displayName)
-                                            .font(.headline)
-                                        if !module.isAvailable {
-                                            Text("不可用")
-                                                .font(.system(size: 10, weight: .medium))
-                                                .foregroundStyle(Color.orange)
-                                                .padding(.horizontal, 6)
-                                                .padding(.vertical, 1.5)
-                                                .background(Capsule().fill(Color.orange.opacity(0.14)))
-                                        }
-                                    }
-                                    Text(module.unavailableReason ?? module.subtitle)
-                                        .font(.caption)
-                                        .foregroundStyle(module.isAvailable ? Color.secondary : Color.orange)
-                                }
-
-                                Spacer()
-
-                                Button("配置") {
-                                    onSelectModule(module.id)
-                                }
-                                .buttonStyle(.bordered)
-
-                                Toggle("", isOn: Binding(
-                                    get: { module.isAvailable && module.isEnabled },
-                                    set: { newValue in
-                                        registry.setEnabled(newValue, for: module.id)
-                                        onModulesChanged()
-                                    }
-                                ))
-                                .labelsHidden()
-                                .toggleStyle(.switch)
-                                .disabled(!module.isAvailable)
-                            }
-                            .padding(.vertical, 4)
-
-                            if module.id != registry.modules.last?.id {
-                                Divider()
-                            }
                         }
                     }
                     .padding(6)

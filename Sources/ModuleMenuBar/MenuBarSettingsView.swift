@@ -105,9 +105,7 @@ public struct MenuBarSettingsView: View {
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
-                    if !isAccessibilityTrusted {
-                        accessibilityBanner
-                    }
+                    accessibilityBanner
 
                     if let msg = controller.lastStatusMessage {
                         HStack(spacing: 8) {
@@ -162,46 +160,47 @@ public struct MenuBarSettingsView: View {
     // MARK: - Accessibility Banner
 
     private var accessibilityBanner: some View {
-        HStack(spacing: 10) {
-            Image(systemName: "exclamationmark.triangle.fill")
-                .foregroundStyle(.orange)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(
-                    controller.usesNativeVisibilityControl
-                        ? "需要「辅助功能」权限以从下方面板点击隐藏图标"
-                        : "需要「辅助功能」权限以在设置中拖动图标并从下方面板点击"
-                )
-                    .font(.subheadline.weight(.medium))
-                Text(
-                    controller.usesNativeVisibilityControl
-                        ? "未授权时仍可正常隐藏与本行展开菜单栏图标。"
-                        : "未授权时仍可点击「展开分隔线」后在菜单栏按住 ⌘ 手动拖动图标。"
-                )
+        GroupBox("权限状态") {
+            HStack(spacing: 10) {
+                Image(systemName: isAccessibilityTrusted ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                    .foregroundStyle(isAccessibilityTrusted ? .green : .orange)
+                    .font(.title3)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(isAccessibilityTrusted ? "辅助功能权限：已授权" : "辅助功能权限：未授权")
+                        .font(.callout.weight(.medium))
+                    Text(
+                        isAccessibilityTrusted
+                            ? (controller.usesNativeVisibilityControl
+                                ? "已支持从下方面板直接点击隐藏菜单栏图标。"
+                                : "已支持在设置中拖动图标并从下方面板直接点击隐藏图标。")
+                            : (controller.usesNativeVisibilityControl
+                                ? "需要「辅助功能」权限以从下方面板点击隐藏图标（未授权时仍可正常隐藏与本行展开）。"
+                                : "需要「辅助功能」权限以在设置中拖动图标并从下方面板点击（未授权时可展开分隔线后按住 ⌘ 手动拖动）。")
+                    )
                     .font(.caption)
                     .foregroundStyle(.secondary)
-            }
-            Spacer()
-            Button("授权权限") {
-                MenuBarWindowService.requestAccessibilityPermission(openSystemSettings: true)
-            }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
+                }
+                Spacer()
+                if !isAccessibilityTrusted {
+                    Button("授权权限") {
+                        MenuBarWindowService.requestAccessibilityPermission(openSystemSettings: true)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                }
 
-            Button("刷新状态") {
-                isAccessibilityTrusted = MenuBarWindowService.isAccessibilityTrusted
-                controller.refreshItems(userInitiated: true)
+                Button("刷新状态") {
+                    isAccessibilityTrusted = MenuBarWindowService.isAccessibilityTrusted
+                    controller.refreshItems(userInitiated: true)
+                }
+                .buttonStyle(.link)
+                .controlSize(.small)
             }
-            .buttonStyle(.link)
-            .controlSize(.small)
+            .padding(6)
         }
-        .padding(12)
-        .background(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .fill(Color.orange.opacity(0.1))
-        )
         .overlay(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .stroke(Color.orange.opacity(0.3), lineWidth: 1)
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .stroke(isAccessibilityTrusted ? Color.clear : Color.orange.opacity(0.3), lineWidth: 1)
         )
     }
 

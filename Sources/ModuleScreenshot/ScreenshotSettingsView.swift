@@ -32,6 +32,7 @@ public struct ScreenshotSettingsView: View {
     @State private var selectedTab: ScreenshotSettingsTab = .history
     @State private var kindFilter: HistoryKindFilter = .all
     @State private var hasScreenPermission = ScreenCaptureEngine.hasScreenRecordingPermission
+    @State private var hasAccessibilityPermission = AXIsProcessTrusted()
     @State private var feedbackMessage: String?
     @State private var showClearConfirmation = false
 
@@ -78,9 +79,7 @@ public struct ScreenshotSettingsView: View {
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
-                    if !hasScreenPermission {
-                        permissionBanner
-                    }
+                    permissionStatusCard
 
                     if let msg = feedbackMessage {
                         HStack(spacing: 8) {
@@ -113,10 +112,12 @@ public struct ScreenshotSettingsView: View {
         }
         .onAppear {
             hasScreenPermission = ScreenCaptureEngine.hasScreenRecordingPermission
+            hasAccessibilityPermission = AXIsProcessTrusted()
             historyStore.pruneIfNeeded()
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             hasScreenPermission = ScreenCaptureEngine.hasScreenRecordingPermission
+            hasAccessibilityPermission = AXIsProcessTrusted()
         }
         .alert("清空全部截图记录？", isPresented: $showClearConfirmation) {
             Button("取消", role: .cancel) {}
@@ -656,38 +657,75 @@ public struct ScreenshotSettingsView: View {
         }
     }
 
-    private var permissionBanner: some View {
-        HStack(spacing: 10) {
-            Image(systemName: "exclamationmark.triangle.fill")
-                .foregroundStyle(.orange)
-            VStack(alignment: .leading, spacing: 2) {
-                Text("需要「录屏与系统录音」权限才能截图和录屏")
-                    .font(.subheadline.weight(.medium))
-                Text("请在系统设置中勾选 Sabeeer，授权后如未立即生效可重启 Sabeeer。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-            Spacer()
-            Button("授权权限") {
-                ScreenCaptureEngine.requestScreenRecordingPermission(openSystemSettings: true)
-            }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
+    private var permissionStatusCard: some View {
+        let allGranted = hasScreenPermission && hasAccessibilityPermission
+        return GroupBox("权限状态") {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 10) {
+                    Image(systemName: hasScreenPermission ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                        .foregroundStyle(hasScreenPermission ? .green : .orange)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(hasScreenPermission ? "录屏与系统录音权限：已授权" : "录屏与系统录音权限：未授权")
+                            .font(.callout.weight(.medium))
+                        Text(
+                            hasScreenPermission
+                                ? "已具备区域截图、贴图、长截图与录屏所需的屏幕录制权限。"
+                                : "需要「录屏与系统录音」权限才能截图和录屏，授权后如未立即生效可重启 Sabeeer。"
+                        )
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    if !hasScreenPermission {
+                        Button("授权权限") {
+                            ScreenCaptureEngine.requestScreenRecordingPermission(openSystemSettings: true)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                    }
+                }
 
-            Button("刷新状态") {
-                hasScreenPermission = ScreenCaptureEngine.hasScreenRecordingPermission
+                Divider()
+
+                HStack(spacing: 10) {
+                    Image(systemName: hasAccessibilityPermission ? "checkmark.circle.fill" : "info.circle.fill")
+                        .foregroundStyle(hasAccessibilityPermission ? .green : .secondary)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(hasAccessibilityPermission ? "辅助功能权限（长截图自动滚屏）：已授权" : "辅助功能权限（长截图自动滚屏）：未授权")
+                            .font(.callout.weight(.medium))
+                        Text(
+                            hasAccessibilityPermission
+                                ? "长截图支持自动滚动页面拼接。"
+                                : "可选权限：未授权时仍可正常截图与手动滚轮拼接长截图。"
+                        )
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    if !hasAccessibilityPermission {
+                        Button("授权权限") {
+                            let opts = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
+                            _ = AXIsProcessTrustedWithOptions(opts)
+                            if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+                                NSWorkspace.shared.open(url)
+                            }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+                    Button("刷新状态") {
+                        hasScreenPermission = ScreenCaptureEngine.hasScreenRecordingPermission
+                        hasAccessibilityPermission = AXIsProcessTrusted()
+                    }
+                    .buttonStyle(.link)
+                    .controlSize(.small)
+                }
             }
-            .buttonStyle(.link)
-            .controlSize(.small)
+            .padding(6)
         }
-        .padding(12)
-        .background(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .fill(Color.orange.opacity(0.1))
-        )
         .overlay(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .stroke(Color.orange.opacity(0.3), lineWidth: 1)
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .stroke(allGranted ? Color.clear : Color.orange.opacity(0.3), lineWidth: 1)
         )
     }
 

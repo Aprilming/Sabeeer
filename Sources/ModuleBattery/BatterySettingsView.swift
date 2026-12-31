@@ -99,27 +99,27 @@ public struct BatterySettingsView: View {
                         )
                     }
 
-                    // Card 1: 启动与显示 / 菜单栏显示
+                    // Card 1: 控制插件与引擎状态（管理员权限）
+                    sectionHeader(title: "控制插件与引擎（权限状态）", symbol: "lock.shield", badgeColor: .blue)
+                    helperManagementCard
+                        .disabled(!snap.hasBattery)
+                        .opacity(snap.hasBattery ? 1.0 : 0.55)
+
+                    // Card 2: 启动与显示 / 菜单栏显示
                     sectionHeader(title: "菜单栏与显示", symbol: "menubar.rectangle", badgeColor: .pink)
                     menuBarDisplayCard
                         .disabled(!snap.hasBattery)
                         .opacity(snap.hasBattery ? 1.0 : 0.55)
 
-                    // Card 2: 自定义控制
+                    // Card 3: 自定义控制
                     sectionHeader(title: "自定义控制", symbol: "command", badgeColor: .orange)
                     customControlCard
                         .disabled(!snap.hasBattery)
                         .opacity(snap.hasBattery ? 1.0 : 0.55)
 
-                    // Card 3: 电池与控制
+                    // Card 4: 电池与控制
                     sectionHeader(title: "电池与控制", symbol: "slider.horizontal.3", badgeColor: .purple)
                     batteryAndControlCard
-
-                    // Card 4: 控制插件与引擎状态
-                    sectionHeader(title: "控制插件与引擎", symbol: "cpu", badgeColor: .blue)
-                    helperManagementCard
-                        .disabled(!snap.hasBattery)
-                        .opacity(snap.hasBattery ? 1.0 : 0.55)
                 }
                 .padding(20)
             }
