@@ -10,7 +10,30 @@ public final class BatteryStatusBarController: NSObject, NSPopoverDelegate {
     public var onOpenSettings: (() -> Void)?
     public var onMenuStateChanged: (() -> Void)?
 
+    private struct StatusBarRenderKey: Equatable {
+        let percentage: Int
+        let isCharging: Bool
+        let mode: BatteryControlMode
+        let style: BatteryMenuBarStyle
+        let colored: Bool
+        let powerWattsRounded: Int?
+
+        init(cfg: BatteryConfig, snap: BatterySnapshot, mode: BatteryControlMode) {
+            self.percentage = min(max(snap.percentage, 0), 100)
+            self.isCharging = snap.isCharging
+            self.mode = mode
+            self.style = cfg.menuBarStyle
+            self.colored = cfg.coloredMenuBarIcon
+            if cfg.menuBarStyle == .batteryAndPower && abs(snap.chargingPowerWatts) >= 0.1 {
+                self.powerWattsRounded = Int(abs(snap.chargingPowerWatts).rounded())
+            } else {
+                self.powerWattsRounded = nil
+            }
+        }
+    }
+
     private var statusItem: NSStatusItem?
+    private var lastRenderKey: StatusBarRenderKey?
     private var popover: NSPopover?
     private let outsideClickMonitor = PopoverOutsideClickMonitor()
     private var cancellables: Set<AnyCancellable> = []
@@ -92,6 +115,7 @@ public final class BatteryStatusBarController: NSObject, NSPopoverDelegate {
             button.setAccessibilityLabel("Sabeeer 电池电量与充电控制")
         }
         statusItem = item
+        lastRenderKey = nil
     }
 
     private func removeStatusItem() {
@@ -99,10 +123,15 @@ public final class BatteryStatusBarController: NSObject, NSPopoverDelegate {
             NSStatusBar.system.removeStatusItem(item)
             statusItem = nil
         }
+        lastRenderKey = nil
     }
 
     private func updateStatusItemAppearance(cfg: BatteryConfig, snap: BatterySnapshot, mode: BatteryControlMode) {
         guard let button = statusItem?.button else { return }
+
+        let renderKey = StatusBarRenderKey(cfg: cfg, snap: snap, mode: mode)
+        guard renderKey != lastRenderKey else { return }
+        lastRenderKey = renderKey
 
         let image = Self.renderStatusBarImage(
             snapshot: snap,

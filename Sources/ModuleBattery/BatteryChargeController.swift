@@ -190,11 +190,12 @@ public final class BatteryChargeController: ObservableObject {
         registerSleepWakeObservers()
         appEnergyMonitor.start()
 
-        pollTimer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { [weak self] _ in
+        pollTimer = Timer.scheduledTimer(withTimeInterval: 5.0, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 self?.tick()
             }
         }
+        pollTimer?.tolerance = 1.0
 
         // Debounce rapid slider changes slightly so we don't spam SMC/PowerUI during drag
         configCancellable = ConfigStore.shared.$config

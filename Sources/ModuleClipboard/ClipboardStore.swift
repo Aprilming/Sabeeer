@@ -82,12 +82,14 @@ public final class ClipboardStore: ObservableObject {
     public func startMonitoring() {
         stopMonitoring()
         lastChangeCount = NSPasteboard.general.changeCount
-        // Timer runs on RunLoop.main; use MainActor.assumeIsolated directly instead of allocating a Task every 350ms.
-        timer = Timer.scheduledTimer(withTimeInterval: 0.35, repeats: true) { [weak self] _ in
+        // Timer runs on RunLoop.main; use MainActor.assumeIsolated directly instead of allocating a Task every tick.
+        // Set tolerance so macOS can coalesce timer wakeups and save energy.
+        timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated {
                 self?.checkPasteboard()
             }
         }
+        timer?.tolerance = 0.2
         if let timer {
             RunLoop.main.add(timer, forMode: .common)
         }

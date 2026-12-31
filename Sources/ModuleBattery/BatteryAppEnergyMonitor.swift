@@ -195,6 +195,17 @@ public final class BatteryAppEnergyMonitor: ObservableObject {
         let primaryPIDByApp: [BatteryAppEnergyClassifier.AppGroupKey: pid_t]
     }
 
+    private struct CachedRunningAppMeta {
+        let bundlePath: String?
+        let localizedName: String?
+        let isRegular: Bool
+    }
+
+    private struct CachedProcessPath: Sendable {
+        let startAbsTime: UInt64
+        let path: String
+    }
+
     private var timer: Timer?
     private var isStarted = false
     private var isPopoverVisible = false
@@ -203,8 +214,9 @@ public final class BatteryAppEnergyMonitor: ObservableObject {
     private var previousTimestamp: Date?
     private var recentIntervals: [IntervalRecord] = []
     private var iconCache: [String: NSImage] = [:]
+    private var runningAppMetaCache: [pid_t: CachedRunningAppMeta] = [:]
 
-    private let maxRollingWindowSeconds: TimeInterval = 18.0
+    private let maxRollingWindowSeconds: TimeInterval = 24.0
     private let maxDisplayedApps = 20
 
     public init() {}
@@ -222,6 +234,7 @@ public final class BatteryAppEnergyMonitor: ObservableObject {
         timer?.invalidate()
         timer = nil
         isSampling = false
+        runningAppMetaCache.removeAll()
     }
 
     public func setPopoverVisible(_ visible: Bool) {
@@ -257,36 +270,68 @@ public final class BatteryAppEnergyMonitor: ObservableObject {
 
     private func scheduleTimer() {
         timer?.invalidate()
-        let interval: TimeInterval = isPopoverVisible ? 2.0 : 5.0
-        timer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
+        let interval: TimeInterval = isPopoverVisible ? 3.0 : 15.0
+        let scheduled = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 self?.sampleNow()
             }
         }
+        scheduled.tolerance = isPopoverVisible ? 0.4 : 3.0
+        timer = scheduled
     }
 
     private func sampleNow() {
         guard isStarted, !isSampling else { return }
         isSampling = true
 
-        // Snapshot running app names & main PIDs on MainActor (fast, in-memory)
+        // Snapshot running app names & main PIDs on MainActor using a per-PID cache so we don't
+        // re-query AppKit/LaunchServices bundleURL & localizedName for ~100 unchanged apps every tick.
         var runningAppNameByBundlePath: [String: String] = [:]
         var mainPIDByBundlePath: [String: pid_t] = [:]
-        for app in NSWorkspace.shared.runningApplications {
-            if let path = app.bundleURL?.path {
-                if let name = app.localizedName, !name.isEmpty {
+        let runningApps = NSWorkspace.shared.runningApplications
+        var livePIDs = Set<pid_t>(minimumCapacity: runningApps.count)
+
+        for app in runningApps {
+            let pid = app.processIdentifier
+            livePIDs.insert(pid)
+            let meta: CachedRunningAppMeta
+            if let cached = runningAppMetaCache[pid] {
+                meta = cached
+            } else {
+                let built = CachedRunningAppMeta(
+                    bundlePath: app.bundleURL?.path,
+                    localizedName: app.localizedName,
+                    isRegular: app.activationPolicy == .regular
+                )
+                runningAppMetaCache[pid] = built
+                meta = built
+            }
+
+            if let path = meta.bundlePath {
+                if let name = meta.localizedName, !name.isEmpty {
                     runningAppNameByBundlePath[path] = name
                 }
-                if app.activationPolicy == .regular || mainPIDByBundlePath[path] == nil {
-                    mainPIDByBundlePath[path] = app.processIdentifier
+                if meta.isRegular || mainPIDByBundlePath[path] == nil {
+                    mainPIDByBundlePath[path] = pid
                 }
             }
         }
+        if runningAppMetaCache.count > livePIDs.count + 32 {
+            runningAppMetaCache = runningAppMetaCache.filter { livePIDs.contains($0.key) }
+        }
 
-        Task { [weak self] in
+        // Reuse executable paths for still-alive PIDs with identical startAbsTime to avoid ~900
+        // redundant proc_pidpath syscalls and String allocations per sample.
+        var cachedPaths: [pid_t: CachedProcessPath] = [:]
+        cachedPaths.reserveCapacity(previousSnapshot.count)
+        for (pid, sample) in previousSnapshot {
+            cachedPaths[pid] = CachedProcessPath(startAbsTime: sample.startAbsTime, path: sample.executablePath)
+        }
+
+        Task { [weak self, cachedPaths] in
             let now = Date()
             let samples = await Task.detached(priority: .utility) {
-                Self.captureProcessSamples()
+                Self.captureProcessSamples(cachedPaths: cachedPaths)
             }.value
 
             guard let self, self.isStarted else { return }
@@ -336,46 +381,48 @@ public final class BatteryAppEnergyMonitor: ObservableObject {
             }
         }
 
-        let totalCumMWh: Double = cumEnergyNJ.values.reduce(0.0) { acc, nj in
-            acc + (Double(nj) / 1e9) / 3.6
-        }
-        let totalCumFallback: Double = cumCPUSeconds.keys.reduce(0.0) { acc, key in
-            let cpu = cumCPUSeconds[key] ?? 0
-            let w = cumWakeups[key] ?? 0
-            return acc + cpu + w * 0.0002
-        }
-
-        let builtCumulative: [AppEnergyUsage] = procCountByApp.keys.compactMap { key in
-            let mWh = (Double(cumEnergyNJ[key] ?? 0) / 1e9) / 3.6
-            let fallbackScore = (cumCPUSeconds[key] ?? 0) + (cumWakeups[key] ?? 0) * 0.0002
-            let metric = anyHardwareEnergy ? mWh : fallbackScore
-            guard metric > 0.01 else { return nil }
-
-            let denom = anyHardwareEnergy ? totalCumMWh : totalCumFallback
-            let share = denom > 0 ? (metric / denom) * 100.0 : 0
-            return AppEnergyUsage(
-                id: key.id,
-                displayName: key.displayName,
-                bundlePath: key.bundlePath,
-                primaryPID: primaryPIDByApp[key],
-                processCount: procCountByApp[key] ?? 1,
-                watts: 0,
-                energyMilliwattHours: mWh,
-                energyImpact: fallbackScore,
-                cpuPercent: 0,
-                sharePercent: share,
-                isHardwareEnergy: anyHardwareEnergy
-            )
-        }
-        .sorted { lhs, rhs in
-            if anyHardwareEnergy {
-                return lhs.energyMilliwattHours > rhs.energyMilliwattHours
+        if isPopoverVisible {
+            let totalCumMWh: Double = cumEnergyNJ.values.reduce(0.0) { acc, nj in
+                acc + (Double(nj) / 1e9) / 3.6
             }
-            return lhs.energyImpact > rhs.energyImpact
-        }
+            let totalCumFallback: Double = cumCPUSeconds.keys.reduce(0.0) { acc, key in
+                let cpu = cumCPUSeconds[key] ?? 0
+                let w = cumWakeups[key] ?? 0
+                return acc + cpu + w * 0.0002
+            }
 
-        cumulativeItems = Array(builtCumulative.prefix(maxDisplayedApps))
-        totalCumulativeMWh = totalCumMWh
+            let builtCumulative: [AppEnergyUsage] = procCountByApp.keys.compactMap { key in
+                let mWh = (Double(cumEnergyNJ[key] ?? 0) / 1e9) / 3.6
+                let fallbackScore = (cumCPUSeconds[key] ?? 0) + (cumWakeups[key] ?? 0) * 0.0002
+                let metric = anyHardwareEnergy ? mWh : fallbackScore
+                guard metric > 0.01 else { return nil }
+
+                let denom = anyHardwareEnergy ? totalCumMWh : totalCumFallback
+                let share = denom > 0 ? (metric / denom) * 100.0 : 0
+                return AppEnergyUsage(
+                    id: key.id,
+                    displayName: key.displayName,
+                    bundlePath: key.bundlePath,
+                    primaryPID: primaryPIDByApp[key],
+                    processCount: procCountByApp[key] ?? 1,
+                    watts: 0,
+                    energyMilliwattHours: mWh,
+                    energyImpact: fallbackScore,
+                    cpuPercent: 0,
+                    sharePercent: share,
+                    isHardwareEnergy: anyHardwareEnergy
+                )
+            }
+            .sorted { lhs, rhs in
+                if anyHardwareEnergy {
+                    return lhs.energyMilliwattHours > rhs.energyMilliwattHours
+                }
+                return lhs.energyImpact > rhs.energyImpact
+            }
+
+            cumulativeItems = Array(builtCumulative.prefix(maxDisplayedApps))
+            totalCumulativeMWh = totalCumMWh
+        }
 
         // 2. Compute interval delta for real-time rolling window
         if let prevTime = previousTimestamp {
@@ -419,10 +466,14 @@ public final class BatteryAppEnergyMonitor: ObservableObject {
                 let cutoff = now.addingTimeInterval(-maxRollingWindowSeconds)
                 recentIntervals.removeAll { $0.timestamp < cutoff }
 
-                rebuildRealtimeItems(anyHardwareEnergy: anyHardwareEnergy)
-                isWarmingUp = false
+                if isPopoverVisible {
+                    rebuildRealtimeItems(anyHardwareEnergy: anyHardwareEnergy)
+                }
+                if isWarmingUp {
+                    isWarmingUp = false
+                }
             }
-        } else {
+        } else if isPopoverVisible {
             // Schedule a quick follow-up sample 1.2s after the very first sample so realtime populates fast
             Task { @MainActor [weak self] in
                 try? await Task.sleep(nanoseconds: 1_200_000_000)
@@ -432,7 +483,9 @@ public final class BatteryAppEnergyMonitor: ObservableObject {
 
         previousSnapshot = current
         previousTimestamp = now
-        lastUpdated = now
+        if isPopoverVisible {
+            lastUpdated = now
+        }
     }
 
     private func rebuildRealtimeItems(anyHardwareEnergy: Bool) {
@@ -524,7 +577,9 @@ public final class BatteryAppEnergyMonitor: ObservableObject {
 
     // MARK: - Low-Level Darwin Process Sampling
 
-    private nonisolated static func captureProcessSamples() -> [pid_t: BatteryAppEnergyClassifier.ProcessSample] {
+    private nonisolated static func captureProcessSamples(
+        cachedPaths: [pid_t: CachedProcessPath] = [:]
+    ) -> [pid_t: BatteryAppEnergyClassifier.ProcessSample] {
         var capacity = 2048
         var pids = [pid_t](repeating: 0, count: capacity)
         var bytes = proc_listallpids(&pids, Int32(capacity * MemoryLayout<pid_t>.stride))
@@ -556,10 +611,15 @@ public final class BatteryAppEnergyMonitor: ObservableObject {
             }
             guard ret == 0 else { continue }
 
-            pathBuffer[0] = 0
-            let pathLen = proc_pidpath(pid, &pathBuffer, UInt32(pathBuffer.count))
-            guard pathLen > 0 else { continue }
-            let path = String(cString: pathBuffer)
+            let path: String
+            if let cached = cachedPaths[pid], cached.startAbsTime == info.ri_proc_start_abstime {
+                path = cached.path
+            } else {
+                pathBuffer[0] = 0
+                let pathLen = proc_pidpath(pid, &pathBuffer, UInt32(pathBuffer.count))
+                guard pathLen > 0 else { continue }
+                path = String(cString: pathBuffer)
+            }
 
             result[pid] = BatteryAppEnergyClassifier.ProcessSample(
                 pid: pid,

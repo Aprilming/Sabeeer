@@ -282,12 +282,13 @@ public final class MenuBarOrganizerController: NSObject, ObservableObject {
             }
         }
 
-        backgroundScanTimer = Timer.scheduledTimer(withTimeInterval: 8.0, repeats: true) { [weak self] _ in
+        backgroundScanTimer = Timer.scheduledTimer(withTimeInterval: 30.0, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 guard let self, !self.isExpanded, !self.isReorganizing else { return }
                 self.scanForNewItemsIfNeeded()
             }
         }
+        backgroundScanTimer?.tolerance = 5.0
     }
 
     private func scheduleStartupFollowUpScans() {

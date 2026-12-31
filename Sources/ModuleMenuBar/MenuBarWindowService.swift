@@ -43,7 +43,41 @@ public enum MenuBarWindowService {
         let bundleIdentifier: String?
         let localizedName: String
         let icon: NSImage?
+        let isProhibited: Bool
     }
+
+    private struct CachedAppMeta {
+        let bundleIdentifier: String?
+        let localizedName: String
+        let isProhibited: Bool
+    }
+
+    private final class ProhibitedAXCache: @unchecked Sendable {
+        private let lock = NSLock()
+        private var nonMenuBarPIDs: Set<pid_t> = []
+
+        func contains(_ pid: pid_t) -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return nonMenuBarPIDs.contains(pid)
+        }
+
+        func insert(_ pid: pid_t) {
+            lock.lock()
+            nonMenuBarPIDs.insert(pid)
+            lock.unlock()
+        }
+
+        func prune(keeping livePIDs: Set<pid_t>) {
+            lock.lock()
+            if nonMenuBarPIDs.count > livePIDs.count + 32 {
+                nonMenuBarPIDs.formIntersection(livePIDs)
+            }
+            lock.unlock()
+        }
+    }
+
+    private static let prohibitedAXCache = ProhibitedAXCache()
 
     private struct BadgeIconSet: @unchecked Sendable {
         let icons: [String: NSImage]
@@ -59,6 +93,7 @@ public enum MenuBarWindowService {
     }
 
     @MainActor private static var cachedAppIcons: [String: NSImage] = [:]
+    @MainActor private static var cachedAppMeta: [pid_t: CachedAppMeta] = [:]
     @MainActor private static var cachedBadgeIcons: BadgeIconSet?
 
     public static var isAccessibilityTrusted: Bool {
@@ -269,17 +304,35 @@ public enum MenuBarWindowService {
 
         var appsByPID: [pid_t: RunningAppSnapshot] = [:]
         var apps: [RunningAppSnapshot] = []
-        for app in NSWorkspace.shared.runningApplications {
+        let runningApps = NSWorkspace.shared.runningApplications
+        var livePIDs: Set<pid_t>? = onlyPIDs == nil ? Set<pid_t>(minimumCapacity: runningApps.count) : nil
+
+        for app in runningApps {
             let pid = app.processIdentifier
+            livePIDs?.insert(pid)
             if let onlyPIDs, !onlyPIDs.contains(pid) {
                 continue
             }
-            let bundleID = app.bundleIdentifier
+
+            let meta: CachedAppMeta
+            if let existing = cachedAppMeta[pid] {
+                meta = existing
+            } else {
+                let built = CachedAppMeta(
+                    bundleIdentifier: app.bundleIdentifier,
+                    localizedName: app.localizedName ?? "",
+                    isProhibited: app.activationPolicy == .prohibited
+                )
+                cachedAppMeta[pid] = built
+                meta = built
+            }
+
+            let bundleID = meta.bundleIdentifier
             let cacheKey = bundleID ?? "pid:\(pid)"
             var icon = cachedAppIcons[cacheKey]
             // Only regular/accessory apps can own visible menu bar status items; skip expensive icon
             // lookups for background agents (.prohibited) unless specifically targeted.
-            if icon == nil, app.activationPolicy != .prohibited || onlyPIDs != nil {
+            if icon == nil, !meta.isProhibited || onlyPIDs != nil {
                 icon = app.icon
                 if let icon {
                     cachedAppIcons[cacheKey] = icon
@@ -288,11 +341,15 @@ public enum MenuBarWindowService {
             let snapshot = RunningAppSnapshot(
                 pid: pid,
                 bundleIdentifier: bundleID,
-                localizedName: app.localizedName ?? "",
-                icon: icon
+                localizedName: meta.localizedName,
+                icon: icon,
+                isProhibited: meta.isProhibited
             )
             apps.append(snapshot)
             appsByPID[pid] = snapshot
+        }
+        if let livePIDs, cachedAppMeta.count > livePIDs.count + 32 {
+            cachedAppMeta = cachedAppMeta.filter { livePIDs.contains($0.key) }
         }
         if cachedAppIcons.count > 300 {
             cachedAppIcons.removeAll()
@@ -563,15 +620,28 @@ public enum MenuBarWindowService {
         let ownPID = ProcessInfo.processInfo.processIdentifier
         var results: [MenuBarStatusItemInfo] = []
 
+        let livePIDs = Set(context.appsByPID.keys)
+        prohibitedAXCache.prune(keeping: livePIDs)
+
         for app in context.apps {
             if isCancelled() { return [] }
             let pid = app.pid
+            let isNonAppleProhibited = app.isProhibited && !(app.bundleIdentifier?.hasPrefix("com.apple.") ?? false)
+            if isNonAppleProhibited && prohibitedAXCache.contains(pid) {
+                continue
+            }
+
             let axApp = AXUIElementCreateApplication(pid)
             AXUIElementSetMessagingTimeout(axApp, axScanTimeoutSeconds)
             var extrasRef: CFTypeRef?
             guard AXUIElementCopyAttributeValue(axApp, kAXExtrasMenuBarAttribute as CFString, &extrasRef) == .success,
                   let extras = extrasRef
-            else { continue }
+            else {
+                if isNonAppleProhibited {
+                    prohibitedAXCache.insert(pid)
+                }
+                continue
+            }
 
             var childrenRef: CFTypeRef?
             guard AXUIElementCopyAttributeValue(extras as! AXUIElement, kAXChildrenAttribute as CFString, &childrenRef) == .success,
@@ -582,15 +652,23 @@ public enum MenuBarWindowService {
             let ownerName = app.localizedName
             let bundleID = app.bundleIdentifier
 
-            // 按屏幕 X 排序，保证同一 App 多个状态项的序号稳定
-            let orderedChildren = children.sorted { axFrame(of: $0).minX < axFrame(of: $1).minX }
-            for child in orderedChildren {
+            // 预取并缓存每个子项的 frame，避免排序比较器和循环体重复发跨进程 AX IPC
+            var framedChildren: [(element: AXUIElement, bounds: CGRect)] = []
+            framedChildren.reserveCapacity(children.count)
+            for child in children {
                 if isCancelled() { return [] }
                 let bounds = axFrame(of: child)
                 // Skip spacer windows or tiny invisible 0-4px placeholders
                 guard bounds.width >= 6, bounds.width <= maxStatusItemWidth,
                       bounds.height >= 10, bounds.height <= 48
                 else { continue }
+                framedChildren.append((child, bounds))
+            }
+            // 按屏幕 X 排序，保证同一 App 多个状态项的序号稳定
+            framedChildren.sort { $0.bounds.minX < $1.bounds.minX }
+
+            for (child, bounds) in framedChildren {
+                if isCancelled() { return [] }
 
                 let title = axString(child, kAXTitleAttribute) ?? ""
                 let desc = axString(child, kAXDescriptionAttribute) ?? ""
