@@ -487,7 +487,13 @@ public final class ClipboardPanelController: NSObject, NSMenuDelegate {
     private func handleKeyDown(_ event: NSEvent) -> Bool {
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
         let keyCode = event.keyCode
-        let isEditingTextField = (panel?.firstResponder is NSTextView)
+        let activeTextView = panel?.firstResponder as? NSTextView
+        let isEditingTextField = (activeTextView != nil)
+
+        // Let active IME composition handle keys (Escape, Return, arrows, etc.) natively
+        if let activeTextView, activeTextView.hasMarkedText() {
+            return false
+        }
 
         // Escape
         if keyCode == 53 {
@@ -515,17 +521,16 @@ public final class ClipboardPanelController: NSObject, NSMenuDelegate {
             return false
         }
 
-        // Arrow keys (work even when search field is focused so user can filter & pick seamlessly!)
-        let cfg = ConfigStore.shared.config.clipboard
-        let isHorizontalEdge = (cfg.displayStyle == .edgeDock && cfg.edgePosition.isHorizontal)
-
+        // Arrow keys:
+        // - When editing the search field, Left/Right move the text cursor natively.
+        // - Up/Down still navigate items so the user can pick results while searching.
         if keyCode == 123 { // Left
-            if !isEditingTextField || isHorizontalEdge {
+            if !isEditingTextField {
                 viewModel.moveSelection(by: -1)
                 return true
             }
         } else if keyCode == 124 { // Right
-            if !isEditingTextField || isHorizontalEdge {
+            if !isEditingTextField {
                 viewModel.moveSelection(by: 1)
                 return true
             }
