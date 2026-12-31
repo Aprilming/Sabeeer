@@ -26,6 +26,7 @@ public struct BatteryPopoverView: View {
 
     @State private var selectedTab: BatteryPopoverTab = .appEnergy
     @State private var energyWindow: BatteryAppEnergyWindow = .realtime
+    @State private var selectedAppID: String?
     @State private var hoveredAppID: String?
     @State private var showControlInfo = false
     @State private var showUninstallConfirm = false
@@ -67,6 +68,11 @@ public struct BatteryPopoverView: View {
         .padding(.horizontal, 16)
         .padding(.vertical, 14)
         .frame(width: 296)
+        .onChange(of: selectedTab) { newTab in
+            if newTab != .appEnergy {
+                selectedAppID = nil
+            }
+        }
         .alert("确认卸载充电控制插件？", isPresented: $showUninstallConfirm) {
             Button("取消", role: .cancel) {}
             Button("卸载并恢复默认充电", role: .destructive) {
@@ -104,6 +110,16 @@ public struct BatteryPopoverView: View {
     }
 
     private var appEnergyTabView: some View {
+        Group {
+            if let appID = selectedAppID {
+                appEnergyDetailView(appID: appID)
+            } else {
+                appEnergyListView
+            }
+        }
+    }
+
+    private var appEnergyListView: some View {
         VStack(alignment: .leading, spacing: 10) {
             // Compact battery + system power summary strip
             HStack(spacing: 8) {
@@ -279,6 +295,10 @@ public struct BatteryPopoverView: View {
                         .font(.system(size: 11).monospacedDigit())
                         .foregroundStyle(.secondary)
                         .frame(width: 30, alignment: .trailing)
+
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 9, weight: .semibold))
+                        .foregroundStyle(hoveredAppID == item.id ? Color.secondary : Color.secondary.opacity(0.4))
                 }
 
                 GeometryReader { geo in
@@ -299,11 +319,22 @@ public struct BatteryPopoverView: View {
             RoundedRectangle(cornerRadius: 6, style: .continuous)
                 .fill(hoveredAppID == item.id ? Color.secondary.opacity(0.12) : Color.clear)
         )
+        .contentShape(Rectangle())
+        .onTapGesture {
+            withAnimation(.easeInOut(duration: 0.16)) {
+                selectedAppID = item.id
+            }
+        }
         .onHover { hovering in
             hoveredAppID = hovering ? item.id : (hoveredAppID == item.id ? nil : hoveredAppID)
         }
-        .help(appTooltip(for: item))
+        .help("点击查看 \(item.displayName) 耗电详情")
         .contextMenu {
+            Button("查看详情") {
+                withAnimation(.easeInOut(duration: 0.16)) {
+                    selectedAppID = item.id
+                }
+            }
             if let pid = item.primaryPID, let app = NSRunningApplication(processIdentifier: pid) {
                 Button("切换到 \(item.displayName)") {
                     app.activate(options: [.activateIgnoringOtherApps])
@@ -317,6 +348,264 @@ public struct BatteryPopoverView: View {
         }
     }
 
+    private func appEnergyDetailView(appID: String) -> some View {
+        let detail = energyMonitor.detail(forAppID: appID, window: energyWindow)
+
+        return VStack(alignment: .leading, spacing: 10) {
+            // Back bar + app title
+            HStack(spacing: 6) {
+                Button {
+                    withAnimation(.easeInOut(duration: 0.16)) {
+                        selectedAppID = nil
+                    }
+                } label: {
+                    HStack(spacing: 3) {
+                        Image(systemName: "chevron.left")
+                            .font(.system(size: 11, weight: .semibold))
+                        Text("返回")
+                            .font(.system(size: 12, weight: .medium))
+                    }
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 3)
+                    .background(
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .fill(Color.secondary.opacity(0.10))
+                    )
+                }
+                .buttonStyle(.plain)
+
+                if let detail {
+                    Image(nsImage: energyMonitor.icon(forAppID: detail.id, displayName: detail.displayName, bundlePath: detail.bundlePath))
+                        .resizable()
+                        .interpolation(.high)
+                        .frame(width: 18, height: 18)
+                        .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
+
+                    Text(detail.displayName)
+                        .font(.system(size: 13, weight: .semibold))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
+
+                Spacer(minLength: 4)
+
+                Button {
+                    energyMonitor.refreshNow()
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 22, height: 22)
+                }
+                .buttonStyle(.plain)
+                .help("立即刷新")
+            }
+
+            if let detail {
+                // 2x2 summary metrics grid
+                LazyVGrid(
+                    columns: [
+                        GridItem(.flexible(), spacing: 6),
+                        GridItem(.flexible(), spacing: 6),
+                    ],
+                    spacing: 6
+                ) {
+                    detailMetricCard(
+                        title: "实时功耗",
+                        value: detail.isHardwareEnergy
+                            ? AppEnergyUsage.formatPower(watts: detail.realtimeWatts)
+                            : String(format: "%.1f%%", detail.cpuPercent),
+                        subtitle: "占应用 \(formatSharePercent(detail.realtimeSharePercent))"
+                    )
+                    detailMetricCard(
+                        title: "累计能耗",
+                        value: detail.isHardwareEnergy
+                            ? AppEnergyUsage.formatEnergy(milliwattHours: detail.cumulativeMWh)
+                            : "按 CPU 估算",
+                        subtitle: "占累计 \(formatSharePercent(detail.cumulativeSharePercent))"
+                    )
+                    detailMetricCard(
+                        title: "CPU 占用",
+                        value: String(format: "%.1f%%", detail.cpuPercent),
+                        subtitle: "唤醒 \(AppEnergyUsage.formatWakeups(detail.wakeupsPerSec))"
+                    )
+                    detailMetricCard(
+                        title: "物理内存",
+                        value: AppEnergyUsage.formatMemory(bytes: detail.totalMemoryBytes),
+                        subtitle: "共 \(detail.processes.count) 个进程"
+                    )
+                }
+
+                // Process list header + window toggle
+                HStack(spacing: 6) {
+                    Text("进程明细")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(.secondary)
+
+                    Spacer()
+
+                    Button {
+                        energyWindow = (energyWindow == .realtime) ? .cumulative : .realtime
+                    } label: {
+                        Text(energyWindow == .realtime ? "按实时功耗" : "按累计能耗")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(
+                                RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                    .fill(Color.secondary.opacity(0.10))
+                            )
+                    }
+                    .buttonStyle(.plain)
+                    .help("切换实时功耗 / 累计能耗排序")
+                }
+                .padding(.top, 2)
+
+                ScrollView(.vertical, showsIndicators: true) {
+                    LazyVStack(spacing: 4) {
+                        ForEach(detail.processes) { proc in
+                            processDetailRow(proc)
+                        }
+                    }
+                    .padding(.trailing, 2)
+                }
+                .frame(height: 176)
+
+                Divider()
+                    .padding(.vertical, 1)
+
+                // Quick actions
+                HStack(spacing: 8) {
+                    if let pid = detail.primaryPID, let app = NSRunningApplication(processIdentifier: pid) {
+                        Button("切换应用") {
+                            app.activate(options: [.activateIgnoringOtherApps])
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+
+                    if let revealPath = detail.bundlePath ?? detail.processes.first?.executablePath {
+                        Button("访达中显示") {
+                            NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: revealPath)])
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+
+                    Spacer()
+
+                    Button {
+                        onOpenSettings()
+                    } label: {
+                        Image(systemName: "gearshape")
+                            .font(.system(size: 14))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 24, height: 24)
+                    }
+                    .buttonStyle(.plain)
+                    .help("打开电池与充电设置")
+                }
+            } else {
+                VStack(spacing: 10) {
+                    Image(systemName: "checkmark.circle")
+                        .font(.system(size: 24))
+                        .foregroundStyle(.secondary)
+                    Text("该应用已退出或暂无数据")
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(.secondary)
+                    Button("返回列表") {
+                        withAnimation(.easeInOut(duration: 0.16)) {
+                            selectedAppID = nil
+                        }
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+                .frame(maxWidth: .infinity)
+                .frame(height: 330)
+            }
+        }
+    }
+
+    private func detailMetricCard(title: String, value: String, subtitle: String) -> some View {
+        VStack(alignment: .leading, spacing: 2.5) {
+            Text(title)
+                .font(.system(size: 10.5))
+                .foregroundStyle(.secondary)
+            Text(value)
+                .font(.system(size: 13.5, weight: .semibold).monospacedDigit())
+                .foregroundStyle(.primary.opacity(0.92))
+                .lineLimit(1)
+            Text(subtitle)
+                .font(.system(size: 10).monospacedDigit())
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 9)
+        .padding(.vertical, 7)
+        .background(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(Color.secondary.opacity(0.10))
+        )
+    }
+
+    private func processDetailRow(_ proc: ProcessEnergyDetail) -> some View {
+        let valueText = energyWindow == .realtime ? proc.realtimeValueText : proc.cumulativeValueText
+
+        return VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: 6) {
+                Text(proc.name)
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(.primary.opacity(0.9))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+
+                Spacer(minLength: 4)
+
+                Text(valueText)
+                    .font(.system(size: 11.5, weight: .medium).monospacedDigit())
+                    .foregroundStyle(.primary.opacity(0.88))
+            }
+
+            HStack(spacing: 4) {
+                Text("PID \(proc.pid)")
+                Text("·")
+                Text(String(format: "CPU %.1f%%", proc.cpuPercent))
+                Text("·")
+                Text(AppEnergyUsage.formatMemory(bytes: proc.memoryBytes))
+                Spacer(minLength: 0)
+            }
+            .font(.system(size: 10).monospacedDigit())
+            .foregroundStyle(.secondary)
+            .lineLimit(1)
+        }
+        .padding(.horizontal, 7)
+        .padding(.vertical, 5)
+        .background(
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                .fill(Color.secondary.opacity(0.08))
+        )
+        .contextMenu {
+            Button("复制 PID (\(proc.pid))") {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString("\(proc.pid)", forType: .string)
+            }
+            Button("在访达中显示可执行文件") {
+                NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: proc.executablePath)])
+            }
+        }
+    }
+
+    private func formatSharePercent(_ share: Double) -> String {
+        if share < 0.5 && share > 0 {
+            return "<1%"
+        }
+        return "\(Int(share.rounded()))%"
+    }
+
     private func energyBarColor(for sharePercent: Double) -> Color {
         if sharePercent >= 45 {
             return .orange
@@ -325,23 +614,6 @@ public struct BatteryPopoverView: View {
             return Color(red: 0.92, green: 0.62, blue: 0.16)
         }
         return Color(red: 0.30, green: 0.67, blue: 0.24)
-    }
-
-    private func appTooltip(for item: AppEnergyUsage) -> String {
-        var parts: [String] = [item.displayName]
-        if energyWindow == .realtime {
-            parts.append("功耗: \(item.realtimeValueText)")
-            if item.cpuPercent >= 0.1 {
-                parts.append(String(format: "CPU: %.1f%%", item.cpuPercent))
-            }
-        } else {
-            parts.append("累计能耗: \(item.cumulativeValueText)")
-        }
-        parts.append("占比: \(item.shareText)")
-        if item.processCount > 1 {
-            parts.append("含 \(item.processCount) 个进程")
-        }
-        return parts.joined(separator: " · ")
     }
 
     // MARK: - Tab 2: Battery Status & Charging Control (Original View)

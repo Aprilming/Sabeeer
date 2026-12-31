@@ -69,6 +69,71 @@ public struct AppEnergyUsage: Identifiable, Equatable, Sendable {
         }
         return String(format: "%.0f mWh", milliwattHours)
     }
+
+    public static func formatMemory(bytes: UInt64) -> String {
+        let mb = Double(bytes) / (1024.0 * 1024.0)
+        if mb < 1.0 {
+            let kb = Double(bytes) / 1024.0
+            return String(format: "%.0f KB", max(0, kb))
+        }
+        if mb >= 1024.0 {
+            return String(format: "%.2f GB", mb / 1024.0)
+        }
+        return String(format: "%.0f MB", mb)
+    }
+
+    public static func formatWakeups(_ wakeupsPerSec: Double) -> String {
+        if wakeupsPerSec < 0.5 {
+            return "0 次/秒"
+        }
+        if wakeupsPerSec >= 1000.0 {
+            return String(format: "%.1fk 次/秒", wakeupsPerSec / 1000.0)
+        }
+        return String(format: "%.0f 次/秒", wakeupsPerSec)
+    }
+}
+
+public struct ProcessEnergyDetail: Identifiable, Equatable, Sendable {
+    public var id: pid_t { pid }
+    public let pid: pid_t
+    public let name: String
+    public let executablePath: String
+    public let watts: Double
+    public let energyMilliwattHours: Double
+    public let cpuPercent: Double
+    public let wakeupsPerSec: Double
+    public let memoryBytes: UInt64
+    public let isHardwareEnergy: Bool
+
+    public var realtimeValueText: String {
+        if isHardwareEnergy {
+            return AppEnergyUsage.formatPower(watts: watts)
+        }
+        return String(format: "%.1f%%", cpuPercent)
+    }
+
+    public var cumulativeValueText: String {
+        if isHardwareEnergy {
+            return AppEnergyUsage.formatEnergy(milliwattHours: energyMilliwattHours)
+        }
+        return String(format: "%.1f%%", cpuPercent)
+    }
+}
+
+public struct AppEnergyDetail: Equatable, Sendable {
+    public let id: String
+    public let displayName: String
+    public let bundlePath: String?
+    public let primaryPID: pid_t?
+    public let isHardwareEnergy: Bool
+    public let realtimeWatts: Double
+    public let realtimeSharePercent: Double
+    public let cumulativeMWh: Double
+    public let cumulativeSharePercent: Double
+    public let cpuPercent: Double
+    public let wakeupsPerSec: Double
+    public let totalMemoryBytes: UInt64
+    public let processes: [ProcessEnergyDetail]
 }
 
 /// Pure helper functions for process-to-app grouping and energy math (unit-testable).
@@ -80,6 +145,7 @@ public enum BatteryAppEnergyClassifier {
         public let cpuTimeAbs: UInt64
         public let idleWakeups: UInt64
         public let startAbsTime: UInt64
+        public let physFootprintBytes: UInt64
 
         public init(
             pid: pid_t,
@@ -87,7 +153,8 @@ public enum BatteryAppEnergyClassifier {
             energyNanojoules: UInt64,
             cpuTimeAbs: UInt64,
             idleWakeups: UInt64,
-            startAbsTime: UInt64
+            startAbsTime: UInt64,
+            physFootprintBytes: UInt64 = 0
         ) {
             self.pid = pid
             self.executablePath = executablePath
@@ -95,6 +162,7 @@ public enum BatteryAppEnergyClassifier {
             self.cpuTimeAbs = cpuTimeAbs
             self.idleWakeups = idleWakeups
             self.startAbsTime = startAbsTime
+            self.physFootprintBytes = physFootprintBytes
         }
     }
 
@@ -206,6 +274,12 @@ public final class BatteryAppEnergyMonitor: ObservableObject {
         let path: String
     }
 
+    private struct ProcessDeltaMetric {
+        let watts: Double
+        let cpuPercent: Double
+        let wakeupsPerSec: Double
+    }
+
     private var timer: Timer?
     private var isStarted = false
     private var isPopoverVisible = false
@@ -215,6 +289,10 @@ public final class BatteryAppEnergyMonitor: ObservableObject {
     private var recentIntervals: [IntervalRecord] = []
     private var iconCache: [String: NSImage] = [:]
     private var runningAppMetaCache: [pid_t: CachedRunningAppMeta] = [:]
+    private var latestPIDsByAppID: [String: [pid_t]] = [:]
+    private var latestAppKeyByID: [String: BatteryAppEnergyClassifier.AppGroupKey] = [:]
+    private var latestPrimaryPIDByAppID: [String: pid_t] = [:]
+    private var latestProcessDeltas: [pid_t: ProcessDeltaMetric] = [:]
 
     private let maxRollingWindowSeconds: TimeInterval = 24.0
     private let maxDisplayedApps = 20
@@ -235,6 +313,10 @@ public final class BatteryAppEnergyMonitor: ObservableObject {
         timer = nil
         isSampling = false
         runningAppMetaCache.removeAll()
+        latestPIDsByAppID.removeAll()
+        latestAppKeyByID.removeAll()
+        latestPrimaryPIDByAppID.removeAll()
+        latestProcessDeltas.removeAll()
     }
 
     public func setPopoverVisible(_ visible: Bool) {
@@ -253,19 +335,120 @@ public final class BatteryAppEnergyMonitor: ObservableObject {
     }
 
     public func icon(for item: AppEnergyUsage) -> NSImage {
-        if let cached = iconCache[item.id] {
+        icon(forAppID: item.id, displayName: item.displayName, bundlePath: item.bundlePath)
+    }
+
+    public func icon(forAppID id: String, displayName: String, bundlePath: String?) -> NSImage {
+        if let cached = iconCache[id] {
             return cached
         }
         let img: NSImage
-        if let bundlePath = item.bundlePath {
+        if let bundlePath {
             img = NSWorkspace.shared.icon(forFile: bundlePath)
         } else {
-            img = NSImage(systemSymbolName: "terminal.fill", accessibilityDescription: item.displayName)
+            img = NSImage(systemSymbolName: "terminal.fill", accessibilityDescription: displayName)
                 ?? NSWorkspace.shared.icon(forFile: "/bin/zsh")
         }
         img.size = NSSize(width: 20, height: 20)
-        iconCache[item.id] = img
+        iconCache[id] = img
         return img
+    }
+
+    /// Builds a live per-process detail breakdown for the clicked app on demand (zero background cost).
+    public func detail(forAppID appID: String, window: BatteryAppEnergyWindow) -> AppEnergyDetail? {
+        guard let pids = latestPIDsByAppID[appID], !pids.isEmpty else {
+            return nil
+        }
+
+        let realtimeItem = realtimeItems.first(where: { $0.id == appID })
+        let cumulativeItem = cumulativeItems.first(where: { $0.id == appID })
+        let appKey = latestAppKeyByID[appID]
+
+        let displayName = realtimeItem?.displayName ?? cumulativeItem?.displayName ?? appKey?.displayName ?? appID
+        let bundlePath = realtimeItem?.bundlePath ?? cumulativeItem?.bundlePath ?? appKey?.bundlePath
+        let primaryPID = realtimeItem?.primaryPID ?? cumulativeItem?.primaryPID ?? latestPrimaryPIDByAppID[appID]
+        let hw = isHardwareEnergyAvailable
+
+        var totalMemory: UInt64 = 0
+        var sumProcWatts: Double = 0
+        var sumProcCPU: Double = 0
+        var sumProcWakeups: Double = 0
+        var sumProcMWh: Double = 0
+        var processDetails: [ProcessEnergyDetail] = []
+        processDetails.reserveCapacity(pids.count)
+
+        for pid in pids {
+            guard let sample = previousSnapshot[pid] else { continue }
+            let delta = latestProcessDeltas[pid]
+            let procWatts = delta?.watts ?? 0
+            let procCPU = delta?.cpuPercent ?? 0
+            let procWakeups = delta?.wakeupsPerSec ?? 0
+            let procMWh = (Double(sample.energyNanojoules) / 1e9) / 3.6
+            let procName = (sample.executablePath as NSString).lastPathComponent
+
+            totalMemory &+= sample.physFootprintBytes
+            sumProcWatts += procWatts
+            sumProcCPU += procCPU
+            sumProcWakeups += procWakeups
+            sumProcMWh += procMWh
+
+            processDetails.append(
+                ProcessEnergyDetail(
+                    pid: pid,
+                    name: procName.isEmpty ? displayName : procName,
+                    executablePath: sample.executablePath,
+                    watts: procWatts,
+                    energyMilliwattHours: procMWh,
+                    cpuPercent: procCPU,
+                    wakeupsPerSec: procWakeups,
+                    memoryBytes: sample.physFootprintBytes,
+                    isHardwareEnergy: hw
+                )
+            )
+        }
+
+        guard !processDetails.isEmpty else { return nil }
+
+        processDetails.sort { lhs, rhs in
+            switch window {
+            case .realtime:
+                if hw && abs(lhs.watts - rhs.watts) > 0.0005 {
+                    return lhs.watts > rhs.watts
+                }
+                if abs(lhs.cpuPercent - rhs.cpuPercent) > 0.05 {
+                    return lhs.cpuPercent > rhs.cpuPercent
+                }
+                return lhs.memoryBytes > rhs.memoryBytes
+            case .cumulative:
+                if hw && abs(lhs.energyMilliwattHours - rhs.energyMilliwattHours) > 0.05 {
+                    return lhs.energyMilliwattHours > rhs.energyMilliwattHours
+                }
+                return lhs.memoryBytes > rhs.memoryBytes
+            }
+        }
+
+        let effectiveWatts = realtimeItem?.watts ?? sumProcWatts
+        let effectiveRealtimeShare = realtimeItem?.sharePercent
+            ?? (totalRealtimeWatts > 0 ? (effectiveWatts / totalRealtimeWatts) * 100.0 : 0)
+        let effectiveMWh = cumulativeItem?.energyMilliwattHours ?? sumProcMWh
+        let effectiveCumShare = cumulativeItem?.sharePercent
+            ?? (totalCumulativeMWh > 0 ? (effectiveMWh / totalCumulativeMWh) * 100.0 : 0)
+
+        return AppEnergyDetail(
+            id: appID,
+            displayName: displayName,
+            bundlePath: bundlePath,
+            primaryPID: primaryPID,
+            isHardwareEnergy: hw,
+            realtimeWatts: effectiveWatts,
+            realtimeSharePercent: effectiveRealtimeShare,
+            cumulativeMWh: effectiveMWh,
+            cumulativeSharePercent: effectiveCumShare,
+            cpuPercent: realtimeItem?.cpuPercent ?? sumProcCPU,
+            wakeupsPerSec: sumProcWakeups,
+            totalMemoryBytes: totalMemory,
+            processes: processDetails
+        )
     }
 
     private func scheduleTimer() {
@@ -363,6 +546,9 @@ public final class BatteryAppEnergyMonitor: ObservableObject {
         var cumWakeups: [BatteryAppEnergyClassifier.AppGroupKey: Double] = [:]
         var procCountByApp: [BatteryAppEnergyClassifier.AppGroupKey: Int] = [:]
         var primaryPIDByApp: [BatteryAppEnergyClassifier.AppGroupKey: pid_t] = [:]
+        var pidsByAppID: [String: [pid_t]] = [:]
+        var appKeyByID: [String: BatteryAppEnergyClassifier.AppGroupKey] = [:]
+        var primaryPIDByAppID: [String: pid_t] = [:]
 
         for sample in current.values {
             guard let key = BatteryAppEnergyClassifier.classify(
@@ -379,6 +565,20 @@ public final class BatteryAppEnergyMonitor: ObservableObject {
             } else if primaryPIDByApp[key] == nil {
                 primaryPIDByApp[key] = sample.pid
             }
+
+            if isPopoverVisible {
+                pidsByAppID[key.id, default: []].append(sample.pid)
+                appKeyByID[key.id] = key
+                if let p = primaryPIDByApp[key] {
+                    primaryPIDByAppID[key.id] = p
+                }
+            }
+        }
+
+        if isPopoverVisible {
+            latestPIDsByAppID = pidsByAppID
+            latestAppKeyByID = appKeyByID
+            latestPrimaryPIDByAppID = primaryPIDByAppID
         }
 
         if isPopoverVisible {
@@ -431,6 +631,10 @@ public final class BatteryAppEnergyMonitor: ObservableObject {
                 var dEnergy: [BatteryAppEnergyClassifier.AppGroupKey: UInt64] = [:]
                 var dCPU: [BatteryAppEnergyClassifier.AppGroupKey: Double] = [:]
                 var dWakeups: [BatteryAppEnergyClassifier.AppGroupKey: Double] = [:]
+                var procDeltas: [pid_t: ProcessDeltaMetric] = [:]
+                if isPopoverVisible {
+                    procDeltas.reserveCapacity(current.count)
+                }
 
                 for (pid, cur) in current {
                     guard let prev = previousSnapshot[pid], prev.startAbsTime == cur.startAbsTime else { continue }
@@ -439,16 +643,33 @@ public final class BatteryAppEnergyMonitor: ObservableObject {
                         runningAppNameByBundlePath: runningAppNameByBundlePath
                     ) else { continue }
 
+                    var deltaNJ: UInt64 = 0
                     if cur.energyNanojoules >= prev.energyNanojoules {
-                        dEnergy[key, default: 0] &+= (cur.energyNanojoules - prev.energyNanojoules)
+                        deltaNJ = cur.energyNanojoules - prev.energyNanojoules
+                        dEnergy[key, default: 0] &+= deltaNJ
                     }
+                    var cpuSec: Double = 0
                     if cur.cpuTimeAbs >= prev.cpuTimeAbs {
-                        let cpuSec = Double(cur.cpuTimeAbs - prev.cpuTimeAbs) * timebaseSecondsPerTick
+                        cpuSec = Double(cur.cpuTimeAbs - prev.cpuTimeAbs) * timebaseSecondsPerTick
                         dCPU[key, default: 0] += cpuSec
                     }
+                    var wakeups: Double = 0
                     if cur.idleWakeups >= prev.idleWakeups {
-                        dWakeups[key, default: 0] += Double(cur.idleWakeups - prev.idleWakeups)
+                        wakeups = Double(cur.idleWakeups - prev.idleWakeups)
+                        dWakeups[key, default: 0] += wakeups
                     }
+
+                    if isPopoverVisible {
+                        procDeltas[pid] = ProcessDeltaMetric(
+                            watts: (Double(deltaNJ) / 1e9) / dt,
+                            cpuPercent: (cpuSec / dt) * 100.0,
+                            wakeupsPerSec: wakeups / dt
+                        )
+                    }
+                }
+
+                if isPopoverVisible {
+                    latestProcessDeltas = procDeltas
                 }
 
                 let record = IntervalRecord(
@@ -627,7 +848,8 @@ public final class BatteryAppEnergyMonitor: ObservableObject {
                 energyNanojoules: info.ri_energy_nj,
                 cpuTimeAbs: info.ri_user_time &+ info.ri_system_time,
                 idleWakeups: info.ri_pkg_idle_wkups,
-                startAbsTime: info.ri_proc_start_abstime
+                startAbsTime: info.ri_proc_start_abstime,
+                physFootprintBytes: info.ri_phys_footprint
             )
         }
 

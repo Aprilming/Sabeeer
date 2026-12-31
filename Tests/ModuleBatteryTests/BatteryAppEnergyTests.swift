@@ -70,6 +70,14 @@ struct BatteryAppEnergyTests {
         #expect(AppEnergyUsage.formatEnergy(milliwattHours: 0.4) == "<1 mWh")
         #expect(AppEnergyUsage.formatEnergy(milliwattHours: 404.2) == "404 mWh")
         #expect(AppEnergyUsage.formatEnergy(milliwattHours: 1450.0) == "1.45 Wh")
+
+        #expect(AppEnergyUsage.formatMemory(bytes: 512 * 1024) == "512 KB")
+        #expect(AppEnergyUsage.formatMemory(bytes: 256 * 1024 * 1024) == "256 MB")
+        #expect(AppEnergyUsage.formatMemory(bytes: 2 * 1024 * 1024 * 1024) == "2.00 GB")
+
+        #expect(AppEnergyUsage.formatWakeups(0.2) == "0 次/秒")
+        #expect(AppEnergyUsage.formatWakeups(42.4) == "42 次/秒")
+        #expect(AppEnergyUsage.formatWakeups(1500.0) == "1.5k 次/秒")
     }
 
     @Test func fallbackEnergyImpactCalculation() {
