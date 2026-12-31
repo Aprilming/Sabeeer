@@ -51,7 +51,9 @@ private struct SidebarModuleRow: View {
             Toggle("", isOn: Binding(
                 get: { isActive },
                 set: { newValue in
-                    registry.setEnabled(newValue, for: moduleID)
+                    withAnimation(.easeInOut(duration: 0.18)) {
+                        registry.setEnabled(newValue, for: moduleID)
+                    }
                     onModulesChanged()
                 }
             ))
@@ -60,7 +62,7 @@ private struct SidebarModuleRow: View {
             .controlSize(.mini)
             .disabled(!available)
         }
-        .help(available ? (active ? "已启用 \(displayName)" : "已关闭 \(displayName)") : (unavailableReason ?? "当前设备不可用"))
+        .help(available ? (active ? "已启用 \(displayName)（可拖动排序）" : "已关闭 \(displayName)（可拖动排序）") : (unavailableReason ?? "当前设备不可用"))
     }
 }
 
@@ -70,8 +72,49 @@ struct SettingsWindowView: View {
     @ObservedObject var navigation: SettingsNavigationState
     let onModulesChanged: () -> Void
 
+    private var orderedModules: [any ToolModule] {
+        let byID = Dictionary(uniqueKeysWithValues: registry.modules.map { ($0.id, $0) })
+        var seen = Set<String>()
+        var result: [any ToolModule] = []
+        result.reserveCapacity(registry.modules.count)
+
+        for id in configStore.config.sidebarModuleOrder {
+            if let module = byID[id], seen.insert(id).inserted {
+                result.append(module)
+            }
+        }
+        for module in registry.modules where seen.insert(module.id).inserted {
+            result.append(module)
+        }
+        return result
+    }
+
+    private var enabledModules: [any ToolModule] {
+        let _ = configStore.config
+        return orderedModules.filter { $0.isAvailable && $0.isEnabled }
+    }
+
+    private var disabledModules: [any ToolModule] {
+        let _ = configStore.config
+        return orderedModules.filter { !($0.isAvailable && $0.isEnabled) }
+    }
+
+    private func moveModules(inEnabledSection: Bool, from source: IndexSet, to destination: Int) {
+        var enabledIDs = enabledModules.map(\.id)
+        var disabledIDs = disabledModules.map(\.id)
+        if inEnabledSection {
+            enabledIDs.move(fromOffsets: source, toOffset: destination)
+        } else {
+            disabledIDs.move(fromOffsets: source, toOffset: destination)
+        }
+        configStore.config.sidebarModuleOrder = enabledIDs + disabledIDs
+    }
+
     var body: some View {
         let _ = configStore.config
+        let activeModules = enabledModules
+        let inactiveModules = disabledModules
+
         NavigationSplitView {
             List(selection: $navigation.selection) {
                 Section("Sabeeer") {
@@ -80,19 +123,43 @@ struct SettingsWindowView: View {
                 }
                 .collapsible(false)
 
-                Section("已安装工具模块") {
-                    ForEach(registry.modules, id: \.id) { module in
-                        SidebarModuleRow(
-                            registry: registry,
-                            moduleID: module.id,
-                            symbolName: module.symbolName,
-                            displayName: module.displayName,
-                            onModulesChanged: onModulesChanged
-                        )
-                        .tag(SettingsSelection.module(module.id))
+                if !activeModules.isEmpty {
+                    Section("已开启") {
+                        ForEach(activeModules, id: \.id) { module in
+                            SidebarModuleRow(
+                                registry: registry,
+                                moduleID: module.id,
+                                symbolName: module.symbolName,
+                                displayName: module.displayName,
+                                onModulesChanged: onModulesChanged
+                            )
+                            .tag(SettingsSelection.module(module.id))
+                        }
+                        .onMove { source, destination in
+                            moveModules(inEnabledSection: true, from: source, to: destination)
+                        }
                     }
+                    .collapsible(false)
                 }
-                .collapsible(false)
+
+                if !inactiveModules.isEmpty {
+                    Section("已关闭") {
+                        ForEach(inactiveModules, id: \.id) { module in
+                            SidebarModuleRow(
+                                registry: registry,
+                                moduleID: module.id,
+                                symbolName: module.symbolName,
+                                displayName: module.displayName,
+                                onModulesChanged: onModulesChanged
+                            )
+                            .tag(SettingsSelection.module(module.id))
+                        }
+                        .onMove { source, destination in
+                            moveModules(inEnabledSection: false, from: source, to: destination)
+                        }
+                    }
+                    .collapsible(false)
+                }
             }
             .listStyle(.sidebar)
             .navigationSplitViewColumnWidth(min: 205, ideal: 220, max: 260)

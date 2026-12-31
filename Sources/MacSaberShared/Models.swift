@@ -2578,6 +2578,7 @@ public struct AppConfig: Codable, Equatable {
     public var openMainWindowOnLaunch: Bool
     public var showMenuBarIcon: Bool
     public var confirmBeforeQuit: Bool
+    public var sidebarModuleOrder: [String]
     public var update: UpdateConfig
     public var superRightClick: SuperRightClickConfig
     public var quickShelf: QuickShelfConfig
@@ -2596,6 +2597,7 @@ public struct AppConfig: Codable, Equatable {
         openMainWindowOnLaunch: Bool = false,
         showMenuBarIcon: Bool = true,
         confirmBeforeQuit: Bool = true,
+        sidebarModuleOrder: [String] = [],
         update: UpdateConfig = UpdateConfig(),
         superRightClick: SuperRightClickConfig = SuperRightClickConfig(),
         quickShelf: QuickShelfConfig = QuickShelfConfig(),
@@ -2613,6 +2615,7 @@ public struct AppConfig: Codable, Equatable {
         self.openMainWindowOnLaunch = openMainWindowOnLaunch
         self.showMenuBarIcon = showMenuBarIcon
         self.confirmBeforeQuit = confirmBeforeQuit
+        self.sidebarModuleOrder = sidebarModuleOrder
         self.update = update
         self.superRightClick = superRightClick
         self.quickShelf = quickShelf
@@ -2628,7 +2631,7 @@ public struct AppConfig: Codable, Equatable {
     }
 
     enum CodingKeys: String, CodingKey {
-        case launchAtLogin, openMainWindowOnLaunch, showMenuBarIcon, confirmBeforeQuit, update, superRightClick, quickShelf, clipboard, menuBar, screenshot, battery, fanControl, launchpad, menuBarCalendar, aiQuota, displayControl
+        case launchAtLogin, openMainWindowOnLaunch, showMenuBarIcon, confirmBeforeQuit, sidebarModuleOrder, update, superRightClick, quickShelf, clipboard, menuBar, screenshot, battery, fanControl, launchpad, menuBarCalendar, aiQuota, displayControl
     }
 
     public init(from decoder: Decoder) throws {
@@ -2637,6 +2640,7 @@ public struct AppConfig: Codable, Equatable {
         self.openMainWindowOnLaunch = try c.decodeIfPresent(Bool.self, forKey: .openMainWindowOnLaunch) ?? false
         self.showMenuBarIcon = try c.decodeIfPresent(Bool.self, forKey: .showMenuBarIcon) ?? true
         self.confirmBeforeQuit = try c.decodeIfPresent(Bool.self, forKey: .confirmBeforeQuit) ?? true
+        self.sidebarModuleOrder = try c.decodeIfPresent([String].self, forKey: .sidebarModuleOrder) ?? []
         self.update = try c.decodeIfPresent(UpdateConfig.self, forKey: .update) ?? UpdateConfig()
         self.superRightClick = try c.decodeIfPresent(SuperRightClickConfig.self, forKey: .superRightClick) ?? SuperRightClickConfig()
         self.quickShelf = try c.decodeIfPresent(QuickShelfConfig.self, forKey: .quickShelf) ?? QuickShelfConfig()
