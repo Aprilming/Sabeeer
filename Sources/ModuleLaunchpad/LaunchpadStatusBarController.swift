@@ -25,7 +25,7 @@ public final class LaunchpadStatusBarController: NSObject {
             let img = NSImage(systemSymbolName: "square.grid.3x3.fill", accessibilityDescription: "经典启动台")
             img?.isTemplate = true
             button.image = img
-            button.toolTip = "经典启动台（左键呼出，右键菜单）"
+            button.toolTip = nil
             button.target = self
             button.action = #selector(handleButtonClick(_:))
             button.sendAction(on: [.leftMouseUp, .rightMouseUp])

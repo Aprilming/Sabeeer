@@ -21,10 +21,10 @@ public final class FanStatusBarController: NSObject, NSPopoverDelegate {
 
     private var statusItem: NSStatusItem?
     private var popover: NSPopover?
+    private let outsideClickMonitor = PopoverOutsideClickMonitor()
     private var cancellables: Set<AnyCancellable> = []
     private var isStarted = false
     private var lastDisplayKey: DisplayKey?
-    private var lastToolTip: String?
 
     private static let autosaveName = "com.ming.sabeeer.fan.statusitem"
 
@@ -111,7 +111,6 @@ public final class FanStatusBarController: NSObject, NSPopoverDelegate {
             NSStatusBar.system.removeStatusItem(item)
             statusItem = nil
             lastDisplayKey = nil
-            lastToolTip = nil
             if let savedPos {
                 UserDefaults.standard.set(savedPos, forKey: prefKey)
             }
@@ -141,20 +140,7 @@ public final class FanStatusBarController: NSObject, NSPopoverDelegate {
             button.image = image
             button.title = ""
         }
-
-        var parts: [String] = []
-        if let fan {
-            parts.append("\(fan.name) \(fan.rpmText)")
-        }
-        if let sensor {
-            parts.append("\(sensor.name) \(cfg.temperatureUnit.format(sensor.celsius))")
-        }
-        parts.append("预设：\(controller.activePresetDisplayName)")
-        let tip = parts.joined(separator: " · ") + "（左键展开面板，右键快速切换预设）"
-        if tip != lastToolTip {
-            lastToolTip = tip
-            button.toolTip = tip
-        }
+        button.toolTip = nil
     }
 
     /// Buckets temperature by the actual color thresholds used by `FanColorPalette.temperatureNSColor`
@@ -208,9 +194,13 @@ public final class FanStatusBarController: NSObject, NSPopoverDelegate {
         pop.show(relativeTo: anchor.bounds, of: anchor, preferredEdge: .minY)
         pop.contentViewController?.view.window?.makeKey()
         pop.sabeeerClearInitialFocus()
+        outsideClickMonitor.start(popover: pop, anchorView: anchor) { [weak self] in
+            self?.closePopover()
+        }
     }
 
     public func closePopover() {
+        outsideClickMonitor.stop()
         popover?.performClose(nil)
         popover = nil
     }
@@ -220,6 +210,7 @@ public final class FanStatusBarController: NSObject, NSPopoverDelegate {
     }
 
     public func popoverDidClose(_ notification: Notification) {
+        outsideClickMonitor.stop()
         popover = nil
     }
 

@@ -566,15 +566,14 @@ struct MenuBarVisibilityPlanTests {
         #expect(fallbackZones[0].maxX == 1920)
     }
 
-    @Test @MainActor func testClockInteractionGuardHoverAndClickLifecycle() {
+    @Test @MainActor func testClockInteractionGuardClickOnlyLifecycle() {
         var assertionActive = true
         var suspendCount = 0
         var resumeCount = 0
         var replayCount = 0
 
         let guardObj = MenuBarClockInteractionGuard(
-            resumeDebounceSeconds: 0.2,
-            postClickHoldSeconds: 0.4,
+            postClickHoldSeconds: 0.35,
             isAssertionCurrentlyActive: { assertionActive },
             onSuspend: {
                 suspendCount += 1
@@ -590,37 +589,39 @@ struct MenuBarVisibilityPlanTests {
         )
         guardObj.setHotZonesForTesting([CGRect(x: 1853, y: 1044, width: 67, height: 36)])
 
-        // 1. Mouse outside Clock does nothing.
-        guardObj.handleMouseMoved(at: CGPoint(x: 900, y: 500))
+        // 1. Click outside Clock does nothing.
+        guardObj.handleMouseDown(at: CGPoint(x: 900, y: 500), isLeftClick: true)
+        #expect(guardObj.isSuspended == false)
+        #expect(suspendCount == 0)
+        #expect(replayCount == 0)
+
+        // 2. Right-click on Clock does nothing.
+        guardObj.handleMouseDown(at: CGPoint(x: 1880, y: 1065), isLeftClick: false)
         #expect(guardObj.isSuspended == false)
         #expect(suspendCount == 0)
 
-        // 2. Mouse hovers onto Clock -> suspends assertion immediately.
-        guardObj.handleMouseMoved(at: CGPoint(x: 1880, y: 1065))
+        // 3. Left-click on Clock suspends assertion AND replays click via AX.
+        guardObj.handleMouseDown(at: CGPoint(x: 1880, y: 1065), isLeftClick: true)
         #expect(guardObj.isSuspended == true)
         #expect(suspendCount == 1)
+        #expect(replayCount == 1)
         #expect(assertionActive == false)
 
-        // 3. Clicking Clock while already suspended does NOT replay click (macOS handles it natively).
+        // 4. Rapid second left-click while already suspended does NOT replay again.
         guardObj.handleMouseDown(at: CGPoint(x: 1880, y: 1065), isLeftClick: true)
-        #expect(replayCount == 0)
-        #expect(suspendCount == 1)
-
-        // 4. Moving away schedules resume; completing resume re-applies assertion.
-        guardObj.handleMouseMoved(at: CGPoint(x: 1600, y: 800))
         #expect(guardObj.isSuspended == true)
+        #expect(suspendCount == 1)
+        #expect(replayCount == 1)
+
+        // 5. Completing resume re-applies assertion.
         guardObj.completePendingResumeNow()
         #expect(guardObj.isSuspended == false)
         #expect(resumeCount == 1)
         #expect(assertionActive == true)
 
-        // 5. Direct click without prior hover suspends assertion AND replays click via AX.
+        // 6. Clean up via stop() resets suspended flag.
         guardObj.handleMouseDown(at: CGPoint(x: 1880, y: 1065), isLeftClick: true)
         #expect(guardObj.isSuspended == true)
-        #expect(suspendCount == 2)
-        #expect(replayCount == 1)
-
-        // 6. Clean up via stop() resets suspended flag.
         guardObj.stop()
         #expect(guardObj.isSuspended == false)
     }

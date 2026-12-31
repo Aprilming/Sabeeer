@@ -99,43 +99,39 @@ enum MenuBarClockHotZoneGeometry {
     }
 }
 
-/// Temporarily suspends `MBAssessmentModeAssertion` while the pointer interacts with the macOS
-/// menu bar Clock so clicking the Clock opens Notification Center normally on macOS 26/27.
+/// Temporarily suspends `MBAssessmentModeAssertion` ONLY when the user clicks the macOS
+/// menu bar Clock so clicking the Clock opens Notification Center normally on macOS 26/27,
+/// without ever disturbing or shifting the menu bar on pointer hover/movement.
 ///
 /// Why this is needed:
 /// Holding `MBAssessmentModeAssertion` puts `MenuBarAgent` / `ControlCenter` into assessment
 /// visibility-restriction mode, which causes ControlCenter to dismiss Clock clicks instead of
-/// forwarding them to Notification Center. Releasing the assertion while the pointer is on the
-/// Clock restores 100% native Clock behavior (left-click Notification Center, Option-click Focus)
-/// without requiring Accessibility permissions for normal hover-then-click use.
+/// forwarding them to Notification Center. Releasing the assertion on `leftMouseDown` inside
+/// the Clock zone, replaying the Clock press via Accessibility, and resuming after a short
+/// hold restores Clock clicks while keeping the menu bar completely stationary during hover.
 @MainActor
 final class MenuBarClockInteractionGuard {
     private(set) var isSuspended: Bool = false
     private(set) var cachedHotZones: [CGRect] = []
 
-    private let resumeDebounceSeconds: TimeInterval
     private let postClickHoldSeconds: TimeInterval
     private let onSuspend: () -> Void
     private let onResume: () -> Void
     private let isAssertionCurrentlyActive: () -> Bool
     private let onReplayClockClick: () -> Void
 
-    private var mouseMoveMonitor: Any?
     private var mouseClickMonitor: Any?
     private var screenObserver: NSObjectProtocol?
     private var resumeTimer: Timer?
-    private var holdUntil: Date = .distantPast
     private var isStarted = false
 
     init(
-        resumeDebounceSeconds: TimeInterval = 0.25,
-        postClickHoldSeconds: TimeInterval = 0.45,
+        postClickHoldSeconds: TimeInterval = 0.35,
         isAssertionCurrentlyActive: @escaping () -> Bool,
         onSuspend: @escaping () -> Void,
         onResume: @escaping () -> Void,
         onReplayClockClick: @escaping () -> Void = {}
     ) {
-        self.resumeDebounceSeconds = resumeDebounceSeconds
         self.postClickHoldSeconds = postClickHoldSeconds
         self.isAssertionCurrentlyActive = isAssertionCurrentlyActive
         self.onSuspend = onSuspend
@@ -148,31 +144,16 @@ final class MenuBarClockInteractionGuard {
         isStarted = true
         refreshHotZones()
 
-        mouseMoveMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.mouseMoved]) { [weak self] _ in
+        mouseClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown]) { [weak self] _ in
             guard let self else { return }
             let loc = NSEvent.mouseLocation
             if Thread.isMainThread {
                 MainActor.assumeIsolated {
-                    self.handleMouseMoved(at: loc)
+                    self.handleMouseDown(at: loc, isLeftClick: true)
                 }
             } else {
                 Task { @MainActor [weak self] in
-                    self?.handleMouseMoved(at: loc)
-                }
-            }
-        }
-
-        mouseClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] event in
-            guard let self else { return }
-            let loc = NSEvent.mouseLocation
-            let isLeftClick = event.type == .leftMouseDown
-            if Thread.isMainThread {
-                MainActor.assumeIsolated {
-                    self.handleMouseDown(at: loc, isLeftClick: isLeftClick)
-                }
-            } else {
-                Task { @MainActor [weak self] in
-                    self?.handleMouseDown(at: loc, isLeftClick: isLeftClick)
+                    self?.handleMouseDown(at: loc, isLeftClick: true)
                 }
             }
         }
@@ -191,10 +172,6 @@ final class MenuBarClockInteractionGuard {
     func stop() {
         isStarted = false
 
-        if let mouseMoveMonitor {
-            NSEvent.removeMonitor(mouseMoveMonitor)
-            self.mouseMoveMonitor = nil
-        }
         if let mouseClickMonitor {
             NSEvent.removeMonitor(mouseClickMonitor)
             self.mouseClickMonitor = nil
@@ -206,7 +183,6 @@ final class MenuBarClockInteractionGuard {
         resumeTimer?.invalidate()
         resumeTimer = nil
         isSuspended = false
-        holdUntil = .distantPast
     }
 
     func refreshHotZones() {
@@ -229,38 +205,18 @@ final class MenuBarClockInteractionGuard {
         cachedHotZones = zones
     }
 
-    func handleMouseMoved(at location: CGPoint, now: Date = Date()) {
-        let inZone = cachedHotZones.contains { $0.contains(location) }
-        if inZone {
-            resumeTimer?.invalidate()
-            resumeTimer = nil
-            if !isSuspended && isAssertionCurrentlyActive() {
-                isSuspended = true
-                onSuspend()
-            }
-        } else if isSuspended {
-            let remainingHold = max(0, holdUntil.timeIntervalSince(now))
-            let delay = max(resumeDebounceSeconds, remainingHold)
-            scheduleResume(after: delay)
-        }
-    }
-
-    func handleMouseDown(at location: CGPoint, isLeftClick: Bool, now: Date = Date()) {
-        guard cachedHotZones.contains(where: { $0.contains(location) }) else { return }
-
-        let targetHold = now.addingTimeInterval(postClickHoldSeconds)
-        if targetHold > holdUntil {
-            holdUntil = targetHold
-        }
-        resumeTimer?.invalidate()
-        resumeTimer = nil
+    func handleMouseDown(at location: CGPoint, isLeftClick: Bool) {
+        guard isLeftClick, cachedHotZones.contains(where: { $0.contains(location) }) else { return }
 
         if !isSuspended && isAssertionCurrentlyActive() {
             isSuspended = true
             onSuspend()
-            if isLeftClick {
-                onReplayClockClick()
-            }
+            onReplayClockClick()
+            scheduleResume(after: postClickHoldSeconds)
+        } else if isSuspended {
+            // Already suspended (e.g. rapid second click on Clock): extend hold window,
+            // let macOS handle the click natively without replaying AXPress.
+            scheduleResume(after: postClickHoldSeconds)
         }
     }
 
@@ -270,23 +226,17 @@ final class MenuBarClockInteractionGuard {
         resumeTimer = nil
         guard isSuspended else { return }
         isSuspended = false
-        holdUntil = .distantPast
         onResume()
     }
 
     private func scheduleResume(after delay: TimeInterval) {
-        guard resumeTimer == nil else { return }
+        resumeTimer?.invalidate()
         resumeTimer = Timer.scheduledTimer(withTimeInterval: delay, repeats: false) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.resumeTimer = nil
                 guard self.isSuspended else { return }
-                // If the pointer moved back onto the Clock before the timer fired, stay suspended.
-                if self.cachedHotZones.contains(where: { $0.contains(NSEvent.mouseLocation) }) {
-                    return
-                }
                 self.isSuspended = false
-                self.holdUntil = .distantPast
                 self.onResume()
             }
         }

@@ -308,7 +308,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             let img = NSImage(systemSymbolName: "wrench.and.screwdriver.fill", accessibilityDescription: "Sabeeer")
             img?.isTemplate = true
             button.image = img
-            button.toolTip = "Sabeeer — macOS 瑞士军刀"
+            button.toolTip = nil
         }
         statusItem = item
         rebuildMenu()

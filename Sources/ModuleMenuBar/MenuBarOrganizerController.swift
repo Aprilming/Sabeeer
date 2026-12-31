@@ -447,7 +447,7 @@ public final class MenuBarOrganizerController: NSObject, ObservableObject {
             button.target = self
             button.action = #selector(handleControlButtonClick(_:))
             button.sendAction(on: [.leftMouseUp, .rightMouseUp])
-            button.toolTip = "Sabeeer 菜单栏收纳（左键展开/收起，右键菜单）"
+            button.toolTip = nil
             button.setAccessibilityLabel("菜单栏收纳")
 
             let hoverView = HoverTrackingView(frame: button.bounds)
@@ -652,9 +652,7 @@ public final class MenuBarOrganizerController: NSObject, ObservableObject {
             if let button = separator.button {
                 button.image = Self.makeSeparatorDividerImage(doubleLine: isAlwaysHidden)
                 button.title = ""
-                button.toolTip = isAlwaysHidden
-                    ? "永久隐藏分隔线：左侧图标始终隐藏"
-                    : "分隔线：按住 ⌘ 将图标拖到左侧隐藏，拖到右侧常显"
+                button.toolTip = nil
                 button.isEnabled = false
             }
         case .temporarilyRevealed:

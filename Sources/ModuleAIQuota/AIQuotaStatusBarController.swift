@@ -10,6 +10,7 @@ public final class AIQuotaStatusBarController: NSObject, NSPopoverDelegate {
 
     private var statusItem: NSStatusItem?
     private var popover: NSPopover?
+    private let outsideClickMonitor = PopoverOutsideClickMonitor()
     private var cancellables = Set<AnyCancellable>()
     private var isStarted = false
 
@@ -93,9 +94,13 @@ public final class AIQuotaStatusBarController: NSObject, NSPopoverDelegate {
         pop.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
         NSApp.activate(ignoringOtherApps: true)
         pop.sabeeerClearInitialFocus()
+        outsideClickMonitor.start(popover: pop, anchorView: button) { [weak self] in
+            self?.closePopover()
+        }
     }
 
     public func closePopover() {
+        outsideClickMonitor.stop()
         popover?.performClose(nil)
         popover = nil
     }
@@ -105,6 +110,7 @@ public final class AIQuotaStatusBarController: NSObject, NSPopoverDelegate {
     }
 
     public func popoverDidClose(_ notification: Notification) {
+        outsideClickMonitor.stop()
         popover = nil
     }
 
@@ -170,12 +176,10 @@ public final class AIQuotaStatusBarController: NSObject, NSPopoverDelegate {
         button.image = img
 
         let titleText: String
-        let tooltipText: String
 
         if let p = provider {
             if store.loadingIDs.contains(p.id) && store.snapshots[p.id] == nil {
                 titleText = " \(p.shortName) …"
-                tooltipText = "\(p.name)：查询中..."
             } else if let snap = store.snapshots[p.id] {
                 let errSuffix = store.errors[p.id] != nil ? " !" : ""
                 if let pct = snap.primaryPercent {
@@ -185,28 +189,20 @@ public final class AIQuotaStatusBarController: NSObject, NSPopoverDelegate {
                 } else {
                     titleText = " \(p.shortName)\(errSuffix)"
                 }
-                if let err = store.errors[p.id] {
-                    tooltipText = "\(p.name)（上次成功：\(snap.updatedTimeText)）\n⚠️ 最近刷新失败：\(err)\n\(snap.summaryText)"
-                } else {
-                    tooltipText = "\(p.name)（更新于 \(snap.updatedTimeText)）\n\(snap.summaryText)"
-                }
-            } else if let err = store.errors[p.id] {
+            } else if store.errors[p.id] != nil {
                 titleText = " \(p.shortName) !"
-                tooltipText = "\(p.name)：\(err)"
             } else {
                 titleText = " \(p.shortName) --"
-                tooltipText = "\(p.name)：点击查看全部或手动刷新"
             }
         } else {
             titleText = " AI"
-            tooltipText = "AI 额度查询：点击查看或前往设置启用查询源"
         }
 
         let attrs: [NSAttributedString.Key: Any] = [
             .font: NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .medium),
         ]
         button.attributedTitle = NSAttributedString(string: titleText, attributes: attrs)
-        button.toolTip = tooltipText
+        button.toolTip = nil
     }
 
     @objc private func handleStatusItemClick(_ sender: NSButton) {

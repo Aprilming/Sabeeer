@@ -12,6 +12,7 @@ public final class DisplayStatusBarController: NSObject, NSPopoverDelegate {
 
     private var statusItem: NSStatusItem?
     private var popover: NSPopover?
+    private let outsideClickMonitor = PopoverOutsideClickMonitor()
     private var cancellables: Set<AnyCancellable> = []
     private var isStarted = false
 
@@ -110,16 +111,7 @@ public final class DisplayStatusBarController: NSObject, NSPopoverDelegate {
         configured?.isTemplate = true
         button.image = configured
         button.title = ""
-
-        let displays = controller.displays
-        if displays.isEmpty {
-            button.toolTip = "显示器管理（未检测到显示器）"
-        } else {
-            let summary = displays.map { state in
-                "\(state.descriptor.name) \(state.brightnessPercentText)/\(state.contrastPercentText)"
-            }.joined(separator: " · ")
-            button.toolTip = "\(summary)（左键展开面板，右键快捷菜单）"
-        }
+        button.toolTip = nil
     }
 
     @objc private func handleStatusItemClick(_ sender: NSButton) {
@@ -162,9 +154,13 @@ public final class DisplayStatusBarController: NSObject, NSPopoverDelegate {
         pop.show(relativeTo: anchor.bounds, of: anchor, preferredEdge: .minY)
         pop.contentViewController?.view.window?.makeKey()
         pop.sabeeerClearInitialFocus()
+        outsideClickMonitor.start(popover: pop, anchorView: anchor) { [weak self] in
+            self?.closePopover()
+        }
     }
 
     public func closePopover() {
+        outsideClickMonitor.stop()
         popover?.performClose(nil)
         popover = nil
     }
@@ -174,6 +170,7 @@ public final class DisplayStatusBarController: NSObject, NSPopoverDelegate {
     }
 
     public func popoverDidClose(_ notification: Notification) {
+        outsideClickMonitor.stop()
         popover = nil
     }
 

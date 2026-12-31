@@ -12,6 +12,7 @@ public final class BatteryStatusBarController: NSObject, NSPopoverDelegate {
 
     private var statusItem: NSStatusItem?
     private var popover: NSPopover?
+    private let outsideClickMonitor = PopoverOutsideClickMonitor()
     private var cancellables: Set<AnyCancellable> = []
     private var isStarted = false
 
@@ -111,7 +112,7 @@ public final class BatteryStatusBarController: NSObject, NSPopoverDelegate {
         )
         button.image = image
         button.title = ""
-        button.toolTip = "电池 \(snap.percentageText) · \(mode.displayTitle)（左键查看详情，右键快捷菜单）"
+        button.toolTip = nil
     }
 
     @objc private func handleStatusItemClick(_ sender: NSButton) {
@@ -152,9 +153,13 @@ public final class BatteryStatusBarController: NSObject, NSPopoverDelegate {
         pop.show(relativeTo: anchor.bounds, of: anchor, preferredEdge: .minY)
         pop.contentViewController?.view.window?.makeKey()
         pop.sabeeerClearInitialFocus()
+        outsideClickMonitor.start(popover: pop, anchorView: anchor) { [weak self] in
+            self?.closePopover()
+        }
     }
 
     public func closePopover() {
+        outsideClickMonitor.stop()
         popover?.performClose(nil)
         popover = nil
     }
@@ -164,6 +169,7 @@ public final class BatteryStatusBarController: NSObject, NSPopoverDelegate {
     }
 
     public func popoverDidClose(_ notification: Notification) {
+        outsideClickMonitor.stop()
         popover = nil
     }
 

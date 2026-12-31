@@ -13,6 +13,7 @@ public final class CalendarStatusBarController: NSObject, NSPopoverDelegate {
     private var statusItem: NSStatusItem?
     private var popover: NSPopover?
     private var keyMonitor: Any?
+    private let outsideClickMonitor = PopoverOutsideClickMonitor()
     private var cancellables: Set<AnyCancellable> = []
     private var isStarted = false
 
@@ -114,7 +115,7 @@ public final class CalendarStatusBarController: NSObject, NSPopoverDelegate {
         let appearance = CalendarMenuBarRenderer.appearance(for: controller.now, config: config)
         button.image = appearance.image
         button.attributedTitle = appearance.title
-        button.toolTip = appearance.tooltip
+        button.toolTip = nil
         button.setAccessibilityLabel(appearance.accessibilityLabel)
     }
 
@@ -174,6 +175,9 @@ public final class CalendarStatusBarController: NSObject, NSPopoverDelegate {
         pop.contentViewController?.view.window?.makeKey()
         pop.sabeeerClearInitialFocus()
         installKeyMonitor()
+        outsideClickMonitor.start(popover: pop, anchorView: anchor) { [weak self] in
+            self?.closePopover()
+        }
     }
 
     public func popoverDidShow(_ notification: Notification) {
@@ -206,6 +210,7 @@ public final class CalendarStatusBarController: NSObject, NSPopoverDelegate {
 
     private func cleanupPopover() {
         removeKeyMonitor()
+        outsideClickMonitor.stop()
         popover = nil
         controller.handlePopoverClosed()
     }
