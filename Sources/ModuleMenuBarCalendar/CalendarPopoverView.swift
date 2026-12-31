@@ -13,6 +13,11 @@ public struct CalendarPopoverView: View {
     private let contentWidth: CGFloat = 258
     private let calendarHorizontalPadding: CGFloat = 10
     private let agendaTimeColumnWidth: CGFloat = 58
+    private let maxAgendaHeight: CGFloat = 200
+    private let maxNotesHeight: CGFloat = 72
+
+    @State private var agendaContentHeight: CGFloat = 0
+    @State private var notesContentHeight: CGFloat = 0
 
     public init(
         controller: CalendarController,
@@ -309,6 +314,9 @@ public struct CalendarPopoverView: View {
 
     private var agendaView: some View {
         let sections = controller.agendaSections()
+        let estimatedHeight = estimatedAgendaHeight(for: sections)
+        let targetHeight = min(max(agendaContentHeight > 1 ? agendaContentHeight : estimatedHeight, 44), maxAgendaHeight)
+
         return Group {
             if sections.isEmpty {
                 Text(cfg.eventListDays == 0 ? "事件列表已关闭，可在设置中调整显示天数" : "暂无日程")
@@ -317,19 +325,42 @@ public struct CalendarPopoverView: View {
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 16)
             } else {
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 10) {
+                ScrollView(.vertical, showsIndicators: true) {
+                    VStack(alignment: .leading, spacing: 10) {
                         ForEach(sections) { section in
                             agendaSectionView(section)
                         }
                     }
+                    .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.horizontal, 11)
                     .padding(.top, 2)
                     .padding(.bottom, 8)
+                    .background(
+                        GeometryReader { proxy in
+                            Color.clear.preference(
+                                key: CalendarAgendaHeightPreferenceKey.self,
+                                value: proxy.size.height
+                            )
+                        }
+                    )
                 }
-                .frame(maxHeight: 180)
+                .frame(height: targetHeight)
+                .onPreferenceChange(CalendarAgendaHeightPreferenceKey.self) { height in
+                    guard height > 1, abs(height - agendaContentHeight) > 0.5 else { return }
+                    agendaContentHeight = height
+                }
             }
         }
+    }
+
+    private func estimatedAgendaHeight(for sections: [CalendarDaySection]) -> CGFloat {
+        var total: CGFloat = 12
+        for (idx, section) in sections.enumerated() {
+            if idx > 0 { total += 10 }
+            total += 18
+            total += CGFloat(max(section.items.count, 1)) * 28
+        }
+        return min(max(total, 44), maxAgendaHeight)
     }
 
     private func agendaSectionView(_ section: CalendarDaySection) -> some View {
@@ -563,14 +594,28 @@ public struct CalendarPopoverView: View {
             }
 
             if let notes = item.notes, !notes.isEmpty {
-                ScrollView {
+                let targetNotesHeight = min(max(notesContentHeight > 1 ? notesContentHeight : 32, 22), maxNotesHeight)
+                ScrollView(.vertical, showsIndicators: true) {
                     Text(notes)
                         .font(.system(size: 11.5))
                         .foregroundStyle(.secondary)
                         .frame(maxWidth: .infinity, alignment: .leading)
+                        .fixedSize(horizontal: false, vertical: true)
                         .textSelection(.enabled)
+                        .background(
+                            GeometryReader { proxy in
+                                Color.clear.preference(
+                                    key: CalendarNotesHeightPreferenceKey.self,
+                                    value: proxy.size.height
+                                )
+                            }
+                        )
                 }
-                .frame(maxHeight: 56)
+                .frame(height: targetNotesHeight)
+                .onPreferenceChange(CalendarNotesHeightPreferenceKey.self) { height in
+                    guard height > 1, abs(height - notesContentHeight) > 0.5 else { return }
+                    notesContentHeight = height
+                }
             }
 
             HStack {
@@ -1219,5 +1264,19 @@ private struct CalendarDayCellView: View {
             )
         )
         .help(helpText)
+    }
+}
+
+private struct CalendarAgendaHeightPreferenceKey: PreferenceKey {
+    static var defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        value = max(value, nextValue())
+    }
+}
+
+private struct CalendarNotesHeightPreferenceKey: PreferenceKey {
+    static var defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        value = max(value, nextValue())
     }
 }
