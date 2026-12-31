@@ -57,6 +57,8 @@ public final class BatteryChargeController: ObservableObject {
     @Published public var feedbackMessage: String?
     @Published public var errorMessage: String?
 
+    public let appEnergyMonitor = BatteryAppEnergyMonitor()
+
     private let telemetry = BatteryTelemetryReader()
     private var isRefreshingSnapshot = false
     private let helperClient = BatteryHelperClient.shared
@@ -186,6 +188,7 @@ public final class BatteryChargeController: ObservableObject {
         refreshHelperStatusAndEvaluate()
         registerPowerSourceCallback()
         registerSleepWakeObservers()
+        appEnergyMonitor.start()
 
         pollTimer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { [weak self] _ in
             Task { @MainActor in
@@ -210,6 +213,7 @@ public final class BatteryChargeController: ObservableObject {
 
         pollTimer?.invalidate()
         pollTimer = nil
+        appEnergyMonitor.stop()
         isRefreshingSnapshot = false
         isBusyWithHelper = false
         helperDrainTask?.cancel()

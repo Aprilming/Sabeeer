@@ -132,6 +132,7 @@ public final class BatteryStatusBarController: NSObject, NSPopoverDelegate {
         guard let anchor = button ?? statusItem?.button else { return }
 
         controller.refreshSnapshot()
+        controller.appEnergyMonitor.setPopoverVisible(true)
         let contentView = BatteryPopoverView(
             controller: controller,
             onOpenSettings: { [weak self] in
@@ -160,6 +161,7 @@ public final class BatteryStatusBarController: NSObject, NSPopoverDelegate {
 
     public func closePopover() {
         outsideClickMonitor.stop()
+        controller.appEnergyMonitor.setPopoverVisible(false)
         popover?.performClose(nil)
         popover = nil
     }
@@ -170,6 +172,7 @@ public final class BatteryStatusBarController: NSObject, NSPopoverDelegate {
 
     public func popoverDidClose(_ notification: Notification) {
         outsideClickMonitor.stop()
+        controller.appEnergyMonitor.setPopoverVisible(false)
         popover = nil
     }
 

@@ -159,5 +159,10 @@ let package = Package(
             dependencies: ["ModuleFanControl", "MacSaberShared", "MacSaberCore"],
             path: "Tests/ModuleFanControlTests"
         ),
+        .testTarget(
+            name: "ModuleBatteryTests",
+            dependencies: ["ModuleBattery", "MacSaberShared", "MacSaberCore"],
+            path: "Tests/ModuleBatteryTests"
+        ),
     ]
 )
